@@ -1,0 +1,12 @@
+[package]
+name = "kabi-types"
+description = "Tipos, collations UCA y sql_mode de MySQL 8.4."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

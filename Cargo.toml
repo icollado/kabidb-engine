@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kabi-sim",
+    "crates/kabi-runtime",
+    "crates/kabi-types",
+    "crates/kabi-storage",
+    "crates/kabi-raft",
+    "crates/kabi-txn",
+    "crates/kabi-sql",
+    "crates/kabi-proc",
+    "crates/kabi-agent",
+    "crates/kabi-wire",
+    "crates/kabi-client",
+    "crates/kabi-tests",
+    "crates/kabi-server",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+kabi-sim = { path = "crates/kabi-sim" }
+kabi-runtime = { path = "crates/kabi-runtime" }
+kabi-types = { path = "crates/kabi-types" }
+kabi-storage = { path = "crates/kabi-storage" }
+kabi-raft = { path = "crates/kabi-raft" }
+kabi-txn = { path = "crates/kabi-txn" }
+kabi-sql = { path = "crates/kabi-sql" }
+kabi-proc = { path = "crates/kabi-proc" }
+kabi-agent = { path = "crates/kabi-agent" }
+kabi-wire = { path = "crates/kabi-wire" }
+kabi-client = { path = "crates/kabi-client" }
+kabi-tests = { path = "crates/kabi-tests" }
+kabi-server = { path = "crates/kabi-server" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

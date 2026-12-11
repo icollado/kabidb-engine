@@ -1,0 +1,13 @@
+[package]
+name = "kabi-raft"
+description = "Multi-Raft, colocación de réplicas, learners y cambios de membresía."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kabi-storage.workspace = true

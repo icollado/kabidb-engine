@@ -1,0 +1,12 @@
+[package]
+name = "kabi-runtime"
+description = "Runtime de producción: un hilo por núcleo e io_uring, con la misma interfaz que kabi-sim."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

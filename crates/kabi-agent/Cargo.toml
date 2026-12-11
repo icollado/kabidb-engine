@@ -1,0 +1,14 @@
+[package]
+name = "kabi-agent"
+description = "Agente de tareas, planes de mantenimiento y eventos."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kabi-sql.workspace = true
+kabi-proc.workspace = true

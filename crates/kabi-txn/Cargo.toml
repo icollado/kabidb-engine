@@ -1,0 +1,15 @@
+[package]
+name = "kabi-txn"
+description = "HLC, intenciones de escritura, commits en paralelo, bloqueos y detector de interbloqueos."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kabi-types.workspace = true
+kabi-storage.workspace = true
+kabi-raft.workspace = true

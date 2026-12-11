@@ -1,0 +1,13 @@
+[package]
+name = "kabi-storage"
+description = "Buffer manager, B+tree, almacén de versiones MVCC y checkpoints."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kabi-types.workspace = true

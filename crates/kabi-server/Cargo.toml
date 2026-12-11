@@ -1,0 +1,24 @@
+[package]
+name = "kabi-server"
+description = "Binario del nodo KabiDB: configuración, arranque y métricas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kabid"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+kabi-runtime.workspace = true
+kabi-storage.workspace = true
+kabi-raft.workspace = true
+kabi-txn.workspace = true
+kabi-sql.workspace = true
+kabi-proc.workspace = true
+kabi-agent.workspace = true
+kabi-wire.workspace = true
