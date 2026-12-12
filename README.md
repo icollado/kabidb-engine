@@ -10,8 +10,8 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
-> Estado: fase 0. Simulador determinista y prototipo de Raft, verificado con 100.000
-> semillas de fallos simulados.
+> Estado: fase 0. Simulador determinista, prototipo de Raft y prototipo de buffer
+> manager, verificados con 100.000 semillas de fallos simulados cada uno.
 
 ## Crates
 
@@ -51,6 +51,19 @@ ejecución depende solo de su semilla, así que cualquier fallo se reproduce exa
 cargo test -p kabi-raft --test simulation                                   # 64 semillas
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation    # 10.000 semillas
 KABI_SIM_SEED=1234 cargo test -p kabi-raft --test simulation -- --nocapture # reproducir una
+```
+
+El buffer manager (`kabi-storage`) sigue el diseño de LeanStore, con páginas de tamaño
+variable como Umbra. Las referencias a páginas hijas se *swizzlean* en memoria, las
+páginas pasan por una cola de enfriamiento antes de salir, y se cumple la regla WAL. Se
+prueba con un pool pequeño, caídas que pierden escrituras en cualquier orden o las
+rompen por sectores, y `fsync` fallidos. Un modelo de referencia comprueba que nunca se
+pierde una página sincronizada, que ninguna página llega a disco por delante del log y
+que toda página rota se detecta por su CRC.
+
+```bash
+cargo test -p kabi-storage --test buffer_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim
 ```
 
 ## Licencia

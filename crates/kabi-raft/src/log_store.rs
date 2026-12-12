@@ -6,9 +6,9 @@
 //!
 //! Fase 0: el fichero crece sin límite. La compactación llegará con los snapshots.
 
-use crate::crc::crc32c;
 use crate::{Entry, PersistOp, Term};
 use kabi_env::{Disk, NodeId};
+use kabi_storage::crc::crc32c;
 use std::io;
 
 const HEADER: usize = 8;

@@ -4,7 +4,9 @@
 //! se repite exactamente con la misma semilla. Las piezas son:
 //!
 //! - [`SimDisk`]: disco que pierde lo no sincronizado si el nodo cae, puede romper la
-//!   última escritura a medias y puede hacer fallar un `fsync`.
+//!   última escritura a medias y puede hacer fallar un `fsync`. Con
+//!   [`SimDisk::crash_reordered`] pierde escrituras en cualquier orden y las rompe por
+//!   sectores, como un disco real con escrituras en su sitio.
 //! - [`Network`]: red con retraso, pérdida, duplicados, desorden y particiones.
 //! - [`EventQueue`]: cola de eventos ordenada por tiempo virtual.
 //! - [`SimClock`]: reloj virtual.

@@ -1,0 +1,650 @@
+//! Buffer manager al estilo LeanStore, con páginas de tamaño variable como Umbra.
+//!
+//! # Idea
+//!
+//! Los gestores clásicos traducen cada acceso `PageId → marco` en una tabla hash
+//! compartida. Aquí no hay tabla: las páginas forman un árbol y cada página guarda las
+//! referencias a sus hijas (*swips*). Cuando una hija está en memoria, su *swip* se
+//! **swizzlea**: deja de contener el `PageId` y pasa a contener el índice del marco, con
+//! el bit 63 encendido. Bajar por el árbol en caliente cuesta lo mismo que seguir un
+//! puntero.
+//!
+//! # Desalojo
+//!
+//! 1. Se elige una página al azar. Si tiene hijas en memoria, se baja a una de ellas,
+//!    porque una página solo se puede enfriar cuando todas sus hijas están frías.
+//! 2. Se **enfría**: su *swip* en la madre vuelve a contener el `PageId` y la página pasa
+//!    a la cola FIFO de enfriamiento, sin salir de memoria.
+//! 3. Si alguien vuelve a necesitarla mientras se enfría, se recupera de la cola sin
+//!    leer disco.
+//! 4. Al llegar al frente de la cola, se escribe si está sucia y se libera su marco.
+//!
+//! # Modelo de ejecución
+//!
+//! Un `BufferManager` pertenece a un solo núcleo (diseño *thread-per-core*), así que no
+//! hay latches. Los marcos se fijan con [`BufferManager::fix_child`] y se sueltan con
+//! [`BufferManager::unfix`]; un marco fijado nunca se enfría.
+//!
+//! # Durabilidad
+//!
+//! El log (en el motor completo, el de Raft) es el WAL. Regla WAL: una página con LSN
+//! `L` solo se escribe en disco cuando el log es duradero hasta `L`
+//! ([`BufferManager::set_durable_lsn`]). Una escritura sin `sync` basta para desalojar;
+//! [`BufferManager::checkpoint`] escribe las páginas sucias permitidas y sincroniza. Una
+//! página rota por una caída se detecta por su CRC ([`Error::Corrupt`]) y se repara
+//! desde otra réplica o desde el log, fuera de este módulo.
+//!
+//! # Límites del prototipo
+//!
+//! - E/S síncrona; io_uring y escrituras en segundo plano vendrán con `kabi-runtime`.
+//! - La asignación de páginas (qué números están libres) la lleva quien llama.
+//! - Los marcos se piden al asignador de memoria; Umbra reserva memoria virtual por clase.
+
+use crate::page::{self, HOT, Invalid, Lsn, PageId};
+use kabi_env::{Disk, Rng};
+use std::collections::{BTreeMap, VecDeque};
+use std::{fmt, io};
+
+/// Configuración del buffer manager.
+#[derive(Debug, Clone)]
+pub struct BufferConfig {
+    /// Tamaño de las páginas de clase 0. Potencia de dos, al menos 128 bytes.
+    pub base_page_size: usize,
+    /// Número de clases de tamaño; habrá un disco por clase.
+    pub classes: u8,
+    /// Memoria máxima para marcos, en bytes.
+    pub memory_budget: usize,
+    /// Porcentaje del presupuesto que se intenta mantener en la cola de enfriamiento.
+    pub cooling_percent: u8,
+}
+
+/// Índice de un marco en memoria. Solo es válido mientras el marco está fijado.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct FrameId(u32);
+
+/// Errores del buffer manager.
+#[derive(Debug)]
+pub enum Error {
+    /// Fallo de E/S. Si fue al escribir o sincronizar, el gestor queda envenenado.
+    Io(io::Error),
+    /// La página está en disco pero rota o es de otra posición.
+    Corrupt(PageId),
+    /// La página nunca llegó a disco.
+    Missing(PageId),
+    /// No hay memoria: todo está fijado o sucio por encima del LSN duradero.
+    PoolFull,
+    /// Un `write` o `sync` falló antes; hay que reiniciar y recuperar, no reintentar.
+    Poisoned,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "error de E/S: {e}"),
+            Error::Corrupt(p) => write!(f, "página {p:?} corrupta"),
+            Error::Missing(p) => write!(f, "página {p:?} ausente en disco"),
+            Error::PoolFull => write!(f, "buffer pool lleno"),
+            Error::Poisoned => write!(f, "buffer manager envenenado por un fallo de E/S"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Resultado del buffer manager.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Contadores de actividad.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Stats {
+    /// Páginas leídas de disco.
+    pub loads: u64,
+    /// Páginas escritas en disco.
+    pub writes: u64,
+    /// Páginas enviadas a la cola de enfriamiento.
+    pub cooled: u64,
+    /// Páginas recuperadas de la cola de enfriamiento sin leer disco.
+    pub reheated: u64,
+    /// Marcos liberados.
+    pub evicted: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Hot,
+    Cooling,
+}
+
+#[derive(Debug)]
+struct Frame {
+    buf: Box<[u8]>,
+    pid: PageId,
+    fixes: u32,
+    dirty: bool,
+    state: State,
+    /// Madre y posición del *swip* que apunta aquí, mientras está caliente.
+    parent: Option<(FrameId, usize)>,
+    /// Hijas cuyo *swip* en esta página está swizzleado.
+    hot_children: u32,
+    root: bool,
+    /// Generación de la entrada vigente en la cola de enfriamiento.
+    generation: u64,
+}
+
+/// Buffer manager de un núcleo. Ver la documentación del módulo.
+#[derive(Debug)]
+pub struct BufferManager<D> {
+    cfg: BufferConfig,
+    disks: Vec<D>,
+    rng: Rng,
+    frames: Vec<Option<Frame>>,
+    free: Vec<u32>,
+    used: usize,
+    roots: BTreeMap<PageId, FrameId>,
+    cooling: BTreeMap<PageId, FrameId>,
+    cooling_queue: VecDeque<(FrameId, u64)>,
+    cooling_bytes: usize,
+    next_generation: u64,
+    durable_lsn: Lsn,
+    poisoned: bool,
+    stats: Stats,
+}
+
+impl<D: Disk> BufferManager<D> {
+    /// Crea un buffer manager vacío con un disco por clase de tamaño.
+    pub fn new(cfg: BufferConfig, disks: Vec<D>, rng: Rng) -> Self {
+        assert!(
+            cfg.base_page_size >= 128 && cfg.base_page_size.is_power_of_two(),
+            "tamaño de página base inválido"
+        );
+        assert!((1..=page::MAX_CLASSES).contains(&cfg.classes));
+        assert_eq!(disks.len(), usize::from(cfg.classes), "un disco por clase");
+        assert!(cfg.cooling_percent < 100);
+        Self {
+            cfg,
+            disks,
+            rng,
+            frames: Vec::new(),
+            free: Vec::new(),
+            used: 0,
+            roots: BTreeMap::new(),
+            cooling: BTreeMap::new(),
+            cooling_queue: VecDeque::new(),
+            cooling_bytes: 0,
+            next_generation: 0,
+            durable_lsn: 0,
+            poisoned: false,
+            stats: Stats::default(),
+        }
+    }
+
+    /// Tamaño de las páginas de la clase `class`.
+    pub fn page_size(&self, class: u8) -> usize {
+        self.cfg.base_page_size << class
+    }
+
+    /// Bytes de memoria ocupados por marcos.
+    pub fn memory_used(&self) -> usize {
+        self.used
+    }
+
+    /// Contadores de actividad.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// Devuelve los discos, por ejemplo para simular una caída.
+    pub fn into_disks(self) -> Vec<D> {
+        self.disks
+    }
+
+    /// Disco de la clase `class`.
+    pub fn disk_mut(&mut self, class: u8) -> &mut D {
+        &mut self.disks[usize::from(class)]
+    }
+
+    /// Informa de que el log es duradero hasta `lsn`. Nunca retrocede.
+    pub fn set_durable_lsn(&mut self, lsn: Lsn) {
+        assert!(
+            lsn >= self.durable_lsn,
+            "el LSN duradero no puede retroceder"
+        );
+        self.durable_lsn = lsn;
+    }
+
+    /// Crea en memoria la página `pid`, vacía, sucia y fijada, sin leer disco. Sirve
+    /// para páginas nuevas y para rehacer una página corrupta. La página debe enlazarse
+    /// con [`Self::link_child`] o declararse raíz con [`Self::make_root`] antes de
+    /// soltarla.
+    pub fn create(&mut self, pid: PageId, swips: u16, lsn: Lsn) -> Result<FrameId> {
+        self.check_alive()?;
+        assert!(pid.class() < self.cfg.classes, "clase sin disco");
+        assert!(
+            !self.roots.contains_key(&pid) && !self.cooling.contains_key(&pid),
+            "{pid:?} ya está en memoria"
+        );
+        let size = self.page_size(pid.class());
+        self.ensure_space(size)?;
+        let mut buf = vec![0; size].into_boxed_slice();
+        page::format(&mut buf, pid, swips, lsn);
+        Ok(self.install(Frame {
+            buf,
+            pid,
+            fixes: 1,
+            dirty: true,
+            state: State::Hot,
+            parent: None,
+            hot_children: 0,
+            root: false,
+            generation: 0,
+        }))
+    }
+
+    /// Declara raíz una página creada con [`Self::create`]. Las raíces no se desalojan.
+    pub fn make_root(&mut self, f: FrameId) {
+        let frame = self.frame_mut(f);
+        assert!(
+            frame.parent.is_none() && !frame.root,
+            "la página ya tiene madre"
+        );
+        frame.root = true;
+        let pid = frame.pid;
+        self.roots.insert(pid, f);
+    }
+
+    /// Fija la raíz `pid`, leyéndola de disco si hace falta.
+    pub fn fix_root(&mut self, pid: PageId) -> Result<FrameId> {
+        self.check_alive()?;
+        if let Some(&f) = self.roots.get(&pid) {
+            self.frame_mut(f).fixes += 1;
+            return Ok(f);
+        }
+        assert!(!self.cooling.contains_key(&pid), "{pid:?} no es una raíz");
+        let f = self.load(pid, None)?;
+        self.frame_mut(f).root = true;
+        self.roots.insert(pid, f);
+        Ok(f)
+    }
+
+    /// Fija la hija del *swip* `slot` de `parent`, que debe estar fijada. `None` si el
+    /// *swip* está vacío.
+    pub fn fix_child(&mut self, parent: FrameId, slot: usize) -> Result<Option<FrameId>> {
+        self.check_alive()?;
+        assert!(self.frame(parent).fixes > 0, "la madre debe estar fijada");
+        let raw = self.swip(parent, slot);
+        if raw == 0 {
+            return Ok(None);
+        }
+        if raw & HOT != 0 {
+            let f = FrameId((raw & !HOT) as u32);
+            self.frame_mut(f).fixes += 1;
+            return Ok(Some(f));
+        }
+        let pid = PageId::from_raw(raw).expect("swip frío válido");
+        if let Some(f) = self.cooling.remove(&pid) {
+            self.stats.reheated += 1;
+            let size = self.frame(f).buf.len();
+            self.cooling_bytes -= size;
+            let frame = self.frame_mut(f);
+            debug_assert_eq!(frame.hot_children, 0);
+            frame.state = State::Hot;
+            frame.fixes += 1;
+            self.attach(parent, slot, f);
+            return Ok(Some(f));
+        }
+        self.load(pid, Some((parent, slot))).map(Some)
+    }
+
+    /// Suelta un marco fijado.
+    pub fn unfix(&mut self, f: FrameId) {
+        let frame = self.frame_mut(f);
+        assert!(frame.fixes > 0, "unfix de un marco sin fijar");
+        assert!(
+            frame.root || frame.parent.is_some(),
+            "página {:?} soltada sin madre ni raíz",
+            frame.pid
+        );
+        frame.fixes -= 1;
+    }
+
+    /// Enlaza `child`, recién creada y fijada, en el *swip* vacío `slot` de `parent`.
+    pub fn link_child(&mut self, parent: FrameId, slot: usize, child: FrameId, lsn: Lsn) {
+        assert_eq!(self.swip(parent, slot), 0, "el swip no está vacío");
+        let c = self.frame(child);
+        assert!(c.fixes > 0 && c.parent.is_none() && !c.root);
+        self.mark_dirty(parent, lsn);
+        self.attach(parent, slot, child);
+    }
+
+    /// Vacía el *swip* `slot` de `parent`. Si la hija está en memoria se descarta sin
+    /// escribirla; no debe estar fijada ni tener hijas en memoria.
+    pub fn clear_child(&mut self, parent: FrameId, slot: usize, lsn: Lsn) {
+        let raw = self.swip(parent, slot);
+        let resident = if raw & HOT != 0 {
+            Some(FrameId((raw & !HOT) as u32))
+        } else {
+            PageId::from_raw(raw).and_then(|pid| self.cooling.get(&pid).copied())
+        };
+        if let Some(f) = resident {
+            let c = self.frame(f);
+            assert!(c.fixes == 0 && c.hot_children == 0, "la hija está en uso");
+            if c.state == State::Hot {
+                self.frame_mut(parent).hot_children -= 1;
+            }
+            self.release(f);
+        }
+        self.mark_dirty(parent, lsn);
+        let at = page::swip_at(slot);
+        page::put_u64(&mut self.frame_mut(parent).buf, at, 0);
+    }
+
+    /// `PageId` del marco.
+    pub fn page_id(&self, f: FrameId) -> PageId {
+        self.frame(f).pid
+    }
+
+    /// LSN de la última modificación de la página.
+    pub fn lsn(&self, f: FrameId) -> Lsn {
+        page::lsn(&self.frame(f).buf)
+    }
+
+    /// Número de *swips* de la página.
+    pub fn swip_count(&self, f: FrameId) -> usize {
+        page::swip_count(&self.frame(f).buf)
+    }
+
+    /// Página hija del *swip* `slot`, esté o no en memoria.
+    pub fn child_id(&self, f: FrameId, slot: usize) -> Option<PageId> {
+        let raw = self.swip(f, slot);
+        if raw & HOT != 0 {
+            Some(self.frame(FrameId((raw & !HOT) as u32)).pid)
+        } else {
+            PageId::from_raw(raw)
+        }
+    }
+
+    /// Datos de la página (lo que sigue a los *swips*).
+    pub fn payload(&self, f: FrameId) -> &[u8] {
+        let frame = self.frame(f);
+        let start = page::swip_at(page::swip_count(&frame.buf));
+        &frame.buf[start..]
+    }
+
+    /// Datos de la página para modificarlos con el LSN `lsn`, que no puede ser menor que
+    /// el de la página.
+    pub fn payload_mut(&mut self, f: FrameId, lsn: Lsn) -> &mut [u8] {
+        self.mark_dirty(f, lsn);
+        let frame = self.frame_mut(f);
+        let start = page::swip_at(page::swip_count(&frame.buf));
+        &mut frame.buf[start..]
+    }
+
+    /// Páginas en memoria con cambios sin escribir, ordenadas.
+    pub fn dirty_pages(&self) -> Vec<PageId> {
+        let mut out: Vec<_> = self
+            .frames
+            .iter()
+            .flatten()
+            .filter(|f| f.dirty)
+            .map(|f| f.pid)
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Escribe las páginas sucias con LSN duradero y sincroniza todos los discos. Si
+    /// algo falla, el gestor queda envenenado.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.check_alive()?;
+        let durable = self.durable_lsn;
+        let targets: Vec<FrameId> = (0..self.frames.len() as u32)
+            .map(FrameId)
+            .filter(|&f| {
+                self.frames[f.0 as usize]
+                    .as_ref()
+                    .is_some_and(|fr| fr.dirty && page::lsn(&fr.buf) <= durable)
+            })
+            .collect();
+        for f in targets {
+            self.write_frame(f)?;
+        }
+        for i in 0..self.disks.len() {
+            if let Err(e) = self.disks[i].sync() {
+                self.poisoned = true;
+                return Err(Error::Io(e));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- interno ----
+
+    fn check_alive(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn frame(&self, f: FrameId) -> &Frame {
+        self.frames[f.0 as usize].as_ref().expect("marco vivo")
+    }
+
+    fn frame_mut(&mut self, f: FrameId) -> &mut Frame {
+        self.frames[f.0 as usize].as_mut().expect("marco vivo")
+    }
+
+    fn swip(&self, f: FrameId, slot: usize) -> u64 {
+        let buf = &self.frame(f).buf;
+        assert!(slot < page::swip_count(buf), "swip {slot} fuera de rango");
+        page::get_u64(buf, page::swip_at(slot))
+    }
+
+    fn mark_dirty(&mut self, f: FrameId, lsn: Lsn) {
+        let frame = self.frame_mut(f);
+        assert!(frame.fixes > 0, "modificación de una página sin fijar");
+        assert!(
+            lsn >= page::lsn(&frame.buf),
+            "el LSN de una página no puede retroceder"
+        );
+        page::set_lsn(&mut frame.buf, lsn);
+        frame.dirty = true;
+    }
+
+    /// Swizzlea el *swip* de `parent` para que apunte a `child`.
+    fn attach(&mut self, parent: FrameId, slot: usize, child: FrameId) {
+        self.frame_mut(child).parent = Some((parent, slot));
+        let p = self.frame_mut(parent);
+        p.hot_children += 1;
+        page::put_u64(&mut p.buf, page::swip_at(slot), HOT | u64::from(child.0));
+    }
+
+    fn install(&mut self, frame: Frame) -> FrameId {
+        self.used += frame.buf.len();
+        match self.free.pop() {
+            Some(i) => {
+                self.frames[i as usize] = Some(frame);
+                FrameId(i)
+            }
+            None => {
+                self.frames.push(Some(frame));
+                FrameId(self.frames.len() as u32 - 1)
+            }
+        }
+    }
+
+    fn release(&mut self, f: FrameId) {
+        let frame = self.frames[f.0 as usize].take().expect("marco vivo");
+        if frame.state == State::Cooling {
+            self.cooling.remove(&frame.pid);
+            self.cooling_bytes -= frame.buf.len();
+        }
+        self.used -= frame.buf.len();
+        self.free.push(f.0);
+    }
+
+    fn offset(&self, pid: PageId) -> u64 {
+        (pid.number() - 1) * self.page_size(pid.class()) as u64
+    }
+
+    fn load(&mut self, pid: PageId, parent: Option<(FrameId, usize)>) -> Result<FrameId> {
+        assert!(pid.class() < self.cfg.classes, "clase sin disco");
+        let size = self.page_size(pid.class());
+        self.ensure_space(size)?;
+        let offset = self.offset(pid);
+        let disk = &self.disks[usize::from(pid.class())];
+        if offset + size as u64 > disk.len() {
+            return Err(Error::Missing(pid));
+        }
+        let mut buf = vec![0; size].into_boxed_slice();
+        disk.read_at(offset, &mut buf).map_err(Error::Io)?;
+        match page::check(&buf, pid) {
+            Ok(()) => {}
+            Err(Invalid::Missing) => return Err(Error::Missing(pid)),
+            Err(Invalid::Corrupt) => return Err(Error::Corrupt(pid)),
+        }
+        self.stats.loads += 1;
+        let f = self.install(Frame {
+            buf,
+            pid,
+            fixes: 1,
+            dirty: false,
+            state: State::Hot,
+            parent: None,
+            hot_children: 0,
+            root: false,
+            generation: 0,
+        });
+        if let Some((p, slot)) = parent {
+            self.attach(p, slot, f);
+        }
+        Ok(f)
+    }
+
+    /// Escribe la página con sus *swips* desswizzleados. No sincroniza.
+    fn write_frame(&mut self, f: FrameId) -> Result<()> {
+        let frame = self.frame(f);
+        let mut image = frame.buf.to_vec();
+        for slot in 0..page::swip_count(&image) {
+            let at = page::swip_at(slot);
+            let raw = page::get_u64(&image, at);
+            if raw & HOT != 0 {
+                let child = self.frame(FrameId((raw & !HOT) as u32)).pid;
+                page::put_u64(&mut image, at, child.raw());
+            }
+        }
+        page::seal(&mut image);
+        let pid = frame.pid;
+        let offset = self.offset(pid);
+        if let Err(e) = self.disks[usize::from(pid.class())].write_at(offset, &image) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        self.frame_mut(f).dirty = false;
+        self.stats.writes += 1;
+        Ok(())
+    }
+
+    /// Libera memoria hasta que quepan `size` bytes más.
+    fn ensure_space(&mut self, size: usize) -> Result<()> {
+        let target = self.cfg.memory_budget / 100 * usize::from(self.cfg.cooling_percent);
+        while self.used + size > self.cfg.memory_budget {
+            if self.cooling_bytes < target && self.cool_one() {
+                continue;
+            }
+            if self.evict_one()? || self.cool_one() {
+                continue;
+            }
+            return Err(Error::PoolFull);
+        }
+        Ok(())
+    }
+
+    /// Enfría una página caliente elegida al azar. `false` si no hay ninguna enfriable.
+    fn cool_one(&mut self) -> bool {
+        let n = self.frames.len();
+        if n == 0 {
+            return false;
+        }
+        let random = n.min(16);
+        for attempt in 0..random + n {
+            // Primero muestreo al azar, como LeanStore; si falla, barrido completo para
+            // no dar el pool por lleno sin motivo.
+            let mut i = if attempt < random {
+                self.rng.below(n as u64) as usize
+            } else {
+                attempt - random
+            };
+            if self.frames[i].is_none() {
+                continue;
+            }
+            // Bajar mientras la página tenga hijas calientes.
+            loop {
+                let frame = self.frames[i].as_ref().expect("marco vivo");
+                if frame.hot_children == 0 {
+                    break;
+                }
+                let hot: Vec<u64> = (0..page::swip_count(&frame.buf))
+                    .map(|s| page::get_u64(&frame.buf, page::swip_at(s)))
+                    .filter(|raw| raw & HOT != 0)
+                    .collect();
+                debug_assert_eq!(hot.len(), frame.hot_children as usize);
+                let pick = hot[self.rng.below(hot.len() as u64) as usize];
+                i = (pick & !HOT) as usize;
+            }
+            let frame = self.frames[i].as_ref().expect("marco vivo");
+            if frame.state == State::Hot
+                && frame.fixes == 0
+                && !frame.root
+                && frame.parent.is_some()
+            {
+                self.cool(FrameId(i as u32));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cool(&mut self, f: FrameId) {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        let frame = self.frame_mut(f);
+        let (parent, slot) = frame.parent.take().expect("página con madre");
+        frame.state = State::Cooling;
+        frame.generation = generation;
+        let (pid, size) = (frame.pid, frame.buf.len());
+        let p = self.frame_mut(parent);
+        p.hot_children -= 1;
+        page::put_u64(&mut p.buf, page::swip_at(slot), pid.raw());
+        self.cooling.insert(pid, f);
+        self.cooling_queue.push_back((f, generation));
+        self.cooling_bytes += size;
+        self.stats.cooled += 1;
+    }
+
+    /// Libera la primera página de la cola que se pueda escribir. `false` si ninguna.
+    fn evict_one(&mut self) -> Result<bool> {
+        for _ in 0..self.cooling_queue.len() {
+            let (f, generation) = self.cooling_queue.pop_front().expect("cola no vacía");
+            let Some(frame) = self.frames[f.0 as usize].as_ref() else {
+                continue;
+            };
+            if frame.state != State::Cooling || frame.generation != generation {
+                continue; // entrada caducada: la página se recalentó
+            }
+            if frame.dirty {
+                if page::lsn(&frame.buf) > self.durable_lsn {
+                    // Regla WAL: aún no se puede escribir.
+                    self.cooling_queue.push_back((f, generation));
+                    continue;
+                }
+                self.write_frame(f)?;
+            }
+            self.release(f);
+            self.stats.evicted += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

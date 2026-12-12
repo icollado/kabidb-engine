@@ -14,7 +14,6 @@
 //! Pendiente para fases siguientes: Pre-Vote, CheckQuorum, lecturas con lease,
 //! snapshots y compactación del log, cambios de membresía y multi-Raft.
 
-mod crc;
 mod log_store;
 
 pub use log_store::{LogStore, Recovered};

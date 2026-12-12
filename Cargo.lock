@@ -80,6 +80,7 @@ name = "kabi-storage"
 version = "0.0.1"
 dependencies = [
  "kabi-env",
+ "kabi-sim",
  "kabi-types",
 ]
 

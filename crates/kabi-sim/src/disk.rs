@@ -27,9 +27,9 @@ fn apply(buf: &mut Vec<u8>, op: &Op) {
 /// proceso). Al caer el nodo con [`SimDisk::crash`], sobrevive un prefijo aleatorio de
 /// las operaciones no sincronizadas, y la siguiente puede quedar escrita a medias.
 ///
-/// Limitación conocida: un disco real puede persistir las operaciones no sincronizadas
-/// en cualquier orden, no solo como prefijo. Se modelará cuando el motor de
-/// almacenamiento escriba fuera de un log de solo-añadir.
+/// [`SimDisk::crash_reordered`] modela además lo que hace un disco real con
+/// escrituras en su sitio: cada operación no sincronizada sobrevive o no por su cuenta,
+/// en cualquier orden, y una escritura puede quedar rota sector a sector.
 #[derive(Debug, Clone, Default)]
 pub struct SimDisk {
     durable: Vec<u8>,
@@ -77,6 +77,40 @@ impl SimDisk {
                         data: data[..torn].to_vec(),
                     },
                 );
+            }
+        }
+        self.current = self.durable.clone();
+        self.fail_next_sync = false;
+    }
+
+    /// Caída con reordenación: cada operación no sincronizada sobrevive o no de forma
+    /// independiente, y una escritura que sobrevive puede conservar solo algunos de sus
+    /// sectores de `sector` bytes (alineados al offset absoluto). Las supervivientes se
+    /// aplican en su orden original, que solo importa si se solapan.
+    pub fn crash_reordered(&mut self, rng: &mut Rng, sector: usize) {
+        assert!(sector > 0, "sector de 0 bytes");
+        for op in std::mem::take(&mut self.pending) {
+            if !rng.chance(0.5) {
+                continue;
+            }
+            match op {
+                Op::Write { offset, data } if rng.chance(0.3) => {
+                    let mut pos = 0;
+                    while pos < data.len() {
+                        let abs = offset as usize + pos;
+                        let end = (abs / sector + 1) * sector - offset as usize;
+                        let end = end.min(data.len());
+                        if rng.chance(0.5) {
+                            let piece = Op::Write {
+                                offset: abs as u64,
+                                data: data[pos..end].to_vec(),
+                            };
+                            apply(&mut self.durable, &piece);
+                        }
+                        pos = end;
+                    }
+                }
+                op => apply(&mut self.durable, &op),
             }
         }
         self.current = self.durable.clone();
@@ -159,6 +193,29 @@ mod tests {
             let data = read_all(&disk);
             assert!(b"aaaabbbb".starts_with(&data), "semilla {seed}: {data:?}");
         }
+    }
+
+    #[test]
+    fn reordered_crash_keeps_any_subset_of_sectors() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..500 {
+            let mut disk = SimDisk::new();
+            disk.write_at(0, &[0; 8]).unwrap();
+            disk.sync().unwrap();
+            disk.write_at(0, b"aaaa").unwrap();
+            disk.write_at(4, b"bbbb").unwrap();
+            disk.crash_reordered(&mut Rng::new(seed), 2);
+            let data = read_all(&disk);
+            assert_eq!(data.len(), 8);
+            for (i, b) in data.iter().enumerate() {
+                let new = if i < 4 { b'a' } else { b'b' };
+                assert!(*b == 0 || *b == new, "semilla {seed}: {data:?}");
+            }
+            seen.insert(data);
+        }
+        // Sale la segunda escritura sin la primera, y sectores sueltos.
+        assert!(seen.contains(b"\0\0\0\0bbbb".as_slice()));
+        assert!(seen.contains(b"aa\0\0\0\0\0\0".as_slice()));
     }
 
     #[test]
