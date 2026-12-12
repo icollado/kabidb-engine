@@ -10,8 +10,8 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
-> Estado: fase 0. Simulador determinista, prototipo de Raft y prototipo de buffer
-> manager, verificados con 100.000 semillas de fallos simulados cada uno.
+> Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager. La fase 0
+> (simulador, Raft y buffer manager, cada uno con 100.000 semillas) está completa.
 
 ## Crates
 
@@ -64,6 +64,15 @@ que toda página rota se detecta por su CRC.
 ```bash
 cargo test -p kabi-storage --test buffer_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim
+```
+
+El B+tree se contrasta con un `BTreeMap` de referencia: inserciones, borrados, lecturas
+y recorridos por rango con claves de longitud variable, páginas pequeñas para forzar
+árboles profundos, comprobación de la estructura completa y reaperturas desde disco.
+
+```bash
+cargo test -p kabi-storage --test btree_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test btree_sim
 ```
 
 ## Licencia

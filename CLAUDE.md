@@ -23,7 +23,8 @@ de `kabi-env`.
 - Un cambio en Raft exige pasar 10.000 semillas:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation`.
   Un cambio en el buffer manager, lo mismo con
-  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`.
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
+  el B+tree (o en el buffer manager) también con `--test btree_sim`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

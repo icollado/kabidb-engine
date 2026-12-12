@@ -338,6 +338,49 @@ impl<D: Disk> BufferManager<D> {
         page::put_u64(&mut self.frame_mut(parent).buf, at, 0);
     }
 
+    /// Mueve el *swip* `src_slot` de `src` al *swip* vacío `dst_slot` de `dst` (puede ser
+    /// la misma página). Si la hija está en memoria, se actualiza su madre. Ambas páginas
+    /// deben estar fijadas y quedan sucias con `lsn`.
+    pub fn move_swip(
+        &mut self,
+        src: FrameId,
+        src_slot: usize,
+        dst: FrameId,
+        dst_slot: usize,
+        lsn: Lsn,
+    ) {
+        assert_eq!(
+            self.swip(dst, dst_slot),
+            0,
+            "el swip de destino no está vacío"
+        );
+        let raw = self.swip(src, src_slot);
+        self.mark_dirty(src, lsn);
+        self.mark_dirty(dst, lsn);
+        page::put_u64(&mut self.frame_mut(src).buf, page::swip_at(src_slot), 0);
+        page::put_u64(&mut self.frame_mut(dst).buf, page::swip_at(dst_slot), raw);
+        if raw & HOT != 0 {
+            let child = FrameId((raw & !HOT) as u32);
+            self.frame_mut(child).parent = Some((dst, dst_slot));
+            self.frame_mut(src).hot_children -= 1;
+            self.frame_mut(dst).hot_children += 1;
+        }
+    }
+
+    /// Vacía la página y le da `swips` *swips*. Todos sus *swips* deben estar vacíos.
+    pub fn reformat(&mut self, f: FrameId, swips: u16, lsn: Lsn) {
+        let n = self.swip_count(f);
+        assert!(
+            (0..n).all(|s| self.swip(f, s) == 0),
+            "la página aún tiene hijas"
+        );
+        self.mark_dirty(f, lsn);
+        let frame = self.frame_mut(f);
+        let pid = frame.pid;
+        frame.buf.fill(0);
+        page::format(&mut frame.buf, pid, swips, lsn);
+    }
+
     /// `PageId` del marco.
     pub fn page_id(&self, f: FrameId) -> PageId {
         self.frame(f).pid
@@ -580,7 +623,8 @@ impl<D: Disk> BufferManager<D> {
                 continue;
             }
             // Bajar mientras la página tenga hijas calientes.
-            loop {
+            for step in 0.. {
+                assert!(step <= n, "ciclo de swips calientes");
                 let frame = self.frames[i].as_ref().expect("marco vivo");
                 if frame.hot_children == 0 {
                     break;
