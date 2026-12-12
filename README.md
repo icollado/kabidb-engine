@@ -11,7 +11,8 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
 > Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager, con log
-> de redo, doublewrite, checkpoints y recuperación tras caída. La fase 0 (simulador, Raft
+> de redo, doublewrite, checkpoints y recuperación tras caída, y transacciones MVCC con
+> bloqueos de fila y detección de interbloqueos. La fase 0 (simulador, Raft
 > y buffer manager, cada uno con 100.000 semillas) está completa.
 
 ## Crates
@@ -81,6 +82,16 @@ Oracle).
 ```bash
 cargo test -p kabi-storage --test btree_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test btree_sim
+```
+
+Las transacciones (`kabi-txn`) se prueban con varias sesiones concurrentes intercaladas
+al azar sobre pocas claves, con esperas, interbloqueos, `ROLLBACK`, checkpoints, `fsync`
+fallidos y caídas. Cada lectura se compara con el estado confirmado en su instantánea
+más las escrituras propias, y tras cada caída solo deben quedar los commits confirmados.
+
+```bash
+cargo test -p kabi-txn --test txn_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test txn_sim
 ```
 
 ## Licencia

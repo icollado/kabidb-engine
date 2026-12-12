@@ -11,6 +11,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+kabi-env.workspace = true
 kabi-types.workspace = true
 kabi-storage.workspace = true
 kabi-raft.workspace = true
+
+[dev-dependencies]
+kabi-sim.workspace = true

@@ -47,13 +47,13 @@ pub struct PageId(u64);
 
 impl PageId {
     /// Página `number` (desde 1) de la clase `class`.
-    pub fn new(class: u8, number: u64) -> Self {
-        assert!(class < MAX_CLASSES, "clase {class} fuera de rango");
+    pub const fn new(class: u8, number: u64) -> Self {
+        assert!(class < MAX_CLASSES, "clase de página fuera de rango");
         assert!(
-            (1..=NUMBER_MASK).contains(&number),
-            "número de página {number} fuera de rango"
+            number >= 1 && number <= NUMBER_MASK,
+            "número de página fuera de rango"
         );
-        Self((u64::from(class) << CLASS_SHIFT) | number)
+        Self(((class as u64) << CLASS_SHIFT) | number)
     }
 
     /// Reconstruye un `PageId` de su forma cruda. `None` si no es válido.

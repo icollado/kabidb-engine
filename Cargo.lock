@@ -96,7 +96,9 @@ dependencies = [
 name = "kabi-txn"
 version = "0.0.1"
 dependencies = [
+ "kabi-env",
  "kabi-raft",
+ "kabi-sim",
  "kabi-storage",
  "kabi-types",
 ]
