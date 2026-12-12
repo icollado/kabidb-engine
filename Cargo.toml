@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/kabi-env",
     "crates/kabi-sim",
     "crates/kabi-runtime",
     "crates/kabi-types",
@@ -24,6 +25,7 @@ license = "Apache-2.0"
 repository = "https://github.com/icollado/kabidb-engine"
 
 [workspace.dependencies]
+kabi-env = { path = "crates/kabi-env" }
 kabi-sim = { path = "crates/kabi-sim" }
 kabi-runtime = { path = "crates/kabi-runtime" }
 kabi-types = { path = "crates/kabi-types" }

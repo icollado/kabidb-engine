@@ -19,6 +19,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kabi-env"
+version = "0.0.1"
+
+[[package]]
 name = "kabi-proc"
 version = "0.0.1"
 dependencies = [
@@ -30,12 +34,17 @@ dependencies = [
 name = "kabi-raft"
 version = "0.0.1"
 dependencies = [
+ "kabi-env",
+ "kabi-sim",
  "kabi-storage",
 ]
 
 [[package]]
 name = "kabi-runtime"
 version = "0.0.1"
+dependencies = [
+ "kabi-env",
+]
 
 [[package]]
 name = "kabi-server"
@@ -54,6 +63,9 @@ dependencies = [
 [[package]]
 name = "kabi-sim"
 version = "0.0.1"
+dependencies = [
+ "kabi-env",
+]
 
 [[package]]
 name = "kabi-sql"
@@ -67,6 +79,7 @@ dependencies = [
 name = "kabi-storage"
 version = "0.0.1"
 dependencies = [
+ "kabi-env",
  "kabi-types",
 ]
 

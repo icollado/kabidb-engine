@@ -10,13 +10,19 @@ Workspace de Cargo; un crate por capa en `crates/`. Las dependencias bajan de ca
 
 `kabi-server` → `kabi-agent` → `kabi-proc` → `kabi-sql` → `kabi-txn` → `kabi-raft` → `kabi-storage` → `kabi-types`
 
-`kabi-wire` y `kabi-client` solo dependen de `kabi-types`. `kabi-sim` y `kabi-runtime` no
-dependen de nadie.
+`kabi-wire` y `kabi-client` solo dependen de `kabi-types`. `kabi-env` define las interfaces
+de disco, reloj y aleatoriedad; `kabi-sim` y `kabi-runtime` las implementan y solo dependen
+de `kabi-env`.
 
 ## Reglas
 
-- Todo el código de E/S, red, reloj y aleatoriedad pasa por las interfaces de `kabi-sim` /
-  `kabi-runtime`, para poder ejecutarlo en simulación determinista.
+- Todo el código de E/S, red, reloj y aleatoriedad pasa por las interfaces de `kabi-env`,
+  para poder ejecutarlo en simulación determinista. Nada de `HashMap` con orden aleatorio
+  ni relojes del sistema en la lógica: usar `BTreeMap` y el `Rng` con semilla.
+- Los protocolos (Raft, transacciones) se escriben como máquinas de estados sin E/S.
+- Un cambio en Raft exige pasar 10.000 semillas:
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation`.
+  Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.
 - Dependencias externas con licencia compatible con Apache 2.0 (MIT, Apache, BSD, ISC).

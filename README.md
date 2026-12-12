@@ -10,12 +10,14 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
-> Estado: esqueleto inicial. Todavía no hay nada funcional.
+> Estado: fase 0. Simulador determinista y prototipo de Raft, verificado con 100.000
+> semillas de fallos simulados.
 
 ## Crates
 
 | Crate | Responsabilidad |
 | --- | --- |
+| `kabi-env` | Interfaces de disco, reloj y aleatoriedad comunes a producción y simulación |
 | `kabi-sim` | Simulación determinista: reloj, red, disco y fallos inyectables |
 | `kabi-runtime` | Runtime de producción: un hilo por núcleo, io_uring |
 | `kabi-types` | Tipos, collations y `sql_mode` de MySQL 8.4 |
@@ -37,6 +39,18 @@ cargo build                 # todo el workspace
 cargo run -p kabi-server    # arranca el nodo (kabid)
 cargo test                  # pruebas
 cargo clippy --all-targets  # lints
+```
+
+## Simulación determinista
+
+Raft se prueba en un clúster simulado de 3 o 5 nodos con caídas, `fsync` fallidos,
+escrituras rotas, particiones, pérdida y desorden de mensajes y saltos de reloj. Cada
+ejecución depende solo de su semilla, así que cualquier fallo se reproduce exactamente.
+
+```bash
+cargo test -p kabi-raft --test simulation                                   # 64 semillas
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation    # 10.000 semillas
+KABI_SIM_SEED=1234 cargo test -p kabi-raft --test simulation -- --nocapture # reproducir una
 ```
 
 ## Licencia
