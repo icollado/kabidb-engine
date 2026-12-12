@@ -1,4 +1,14 @@
 //! Base de datos de un nodo: catálogo transaccional, DDL y acceso a filas.
+//!
+//! - **Esquemas** (`CREATE DATABASE` / `DROP DATABASE`): objetos del catálogo con su
+//!   propio bloqueo de metadatos; crear una tabla lo toma compartido.
+//! - **Papelera** (la de Oracle): `DROP TABLE` quita el nombre y deja la tabla en la
+//!   papelera, con sus árboles intactos; [`Database::undrop_table`] la recupera (con otro
+//!   nombre si hace falta). `DROP TABLE ... PURGE` y la purga la eliminan de verdad.
+//! - **DDL transaccional**: los árboles de tablas e índices se crean dentro de la
+//!   transacción; si aborta, se liberan.
+//! - **Purga** ([`Database::purge_to`]): purga las versiones hasta el instante pedido y
+//!   elimina las tablas de la papelera borradas antes, liberando sus páginas.
 
 use crate::def::{self, Column, Index, ObjectId, TableDef};
 use kabi_env::Disk;
@@ -14,7 +24,11 @@ use std::sync::Arc;
 pub const CATALOG_ROOT: PageId = PageId::new(0, 3);
 
 const NAME: u8 = b'N';
+const SCHEMA: u8 = b'S';
+const BIN: u8 = b'B';
 const MAX_NAME: usize = 64;
+/// Espacio de bloqueos de los esquemas (los de tablas van en [`META_SPACE`]).
+const SCHEMA_SPACE: u64 = META_SPACE - 1;
 
 /// Columna de un `CREATE TABLE` o un `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +93,10 @@ pub enum DbError {
     NoSuchTable,
     /// La tabla ya existe (`ER_TABLE_EXISTS_ERROR`, 1050).
     TableExists,
+    /// El esquema no existe (`ER_BAD_DB_ERROR`, 1049).
+    NoSuchSchema(String),
+    /// El esquema ya existe (`ER_DB_CREATE_EXISTS`, 1007).
+    SchemaExists(String),
     /// La columna no existe (`ER_BAD_FIELD_ERROR`, 1054).
     NoSuchColumn(String),
     /// Columna repetida (`ER_DUP_FIELDNAME`, 1060).
@@ -116,6 +134,8 @@ impl fmt::Display for DbError {
             DbError::DuplicateKey(i) => write!(f, "clave duplicada en el índice '{i}'"),
             DbError::NoSuchTable => f.write_str("la tabla no existe"),
             DbError::TableExists => f.write_str("la tabla ya existe"),
+            DbError::NoSuchSchema(s) => write!(f, "el esquema '{s}' no existe"),
+            DbError::SchemaExists(s) => write!(f, "el esquema '{s}' ya existe"),
             DbError::NoSuchColumn(c) => write!(f, "la columna '{c}' no existe"),
             DbError::DuplicateColumn(c) => write!(f, "columna '{c}' repetida"),
             DbError::NoSuchIndex(i) => write!(f, "el índice '{i}' no existe"),
@@ -151,6 +171,28 @@ pub type Result<T> = std::result::Result<T, DbError>;
 /// columnas visibles.
 pub type Rows = Vec<(Vec<u8>, Vec<Value>)>;
 
+/// Tabla en la papelera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinEntry {
+    /// Esquema que tenía.
+    pub schema: String,
+    /// Nombre que tenía.
+    pub name: String,
+    /// Identificador de la tabla.
+    pub id: ObjectId,
+    /// Orden de borrado (mayor = más reciente).
+    pub seq: u64,
+}
+
+/// Resultado de [`Database::purge_to`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Horizonte resultante: las lecturas `AS OF` anteriores ya no son posibles.
+    pub horizon: Ts,
+    /// Tablas eliminadas de la papelera.
+    pub tables: usize,
+}
+
 /// Resultado de [`Database::verify`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -173,6 +215,37 @@ pub struct Database<D> {
     tm: TxnManager<D>,
     cache: BTreeMap<ObjectId, Arc<TableDef>>,
     ddl: BTreeSet<TxnId>,
+}
+
+fn schema_key(schema: &str) -> Vec<u8> {
+    let mut k = vec![SCHEMA];
+    k.extend_from_slice(schema.as_bytes());
+    k
+}
+
+fn bin_key(seq: u64, id: ObjectId) -> Vec<u8> {
+    let mut k = vec![BIN];
+    k.extend_from_slice(&seq.to_be_bytes());
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+fn bin_entry(k: &[u8], v: &[u8]) -> Result<BinEntry> {
+    let bad = || corrupt("papelera");
+    let seq = u64::from_be_bytes(k.get(1..9).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+    let id = u64::from_be_bytes(
+        k.get(9..17)
+            .ok_or_else(bad)?
+            .try_into()
+            .map_err(|_| bad())?,
+    );
+    let sep = v.iter().position(|&b| b == 0).ok_or_else(bad)?;
+    Ok(BinEntry {
+        schema: String::from_utf8(v[..sep].to_vec()).map_err(|_| bad())?,
+        name: String::from_utf8(v[sep + 1..].to_vec()).map_err(|_| bad())?,
+        id,
+        seq,
+    })
 }
 
 fn name_key(schema: &str, name: &str) -> Vec<u8> {
@@ -277,8 +350,7 @@ impl<D: Disk> Database<D> {
         Ok(r?)
     }
 
-    /// Aborta la transacción, DDL incluido. Los árboles que hubiera creado quedan
-    /// huérfanos.
+    /// Aborta la transacción, DDL incluido: los árboles que hubiera creado se liberan.
     pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
         let r = self.tm.rollback(txn);
         self.end(txn);
@@ -315,6 +387,81 @@ impl<D: Disk> Database<D> {
                 Ok((s, n))
             })
             .collect()
+    }
+
+    /// Esquemas que existen para `txn`.
+    pub fn schemas(&mut self, txn: TxnId) -> Result<Vec<String>> {
+        let rows = self.tm.scan_latest(
+            txn,
+            CATALOG_ROOT,
+            &[SCHEMA],
+            Some(&[SCHEMA + 1]),
+            usize::MAX,
+        )?;
+        rows.into_iter()
+            .map(|(k, _)| String::from_utf8(k[1..].to_vec()).map_err(|_| corrupt("esquema")))
+            .collect()
+    }
+
+    fn lock_schema(&mut self, txn: TxnId, schema: &str, mode: LockMode) -> Result<()> {
+        self.tm
+            .lock_object(txn, SCHEMA_SPACE, schema.as_bytes(), mode)?;
+        Ok(())
+    }
+
+    /// Bloquea el esquema en modo compartido y comprueba que existe.
+    fn use_schema(&mut self, txn: TxnId, schema: &str) -> Result<()> {
+        self.lock_schema(txn, schema, LockMode::Shared)?;
+        if self
+            .tm
+            .get_latest(txn, CATALOG_ROOT, &schema_key(schema))?
+            .is_none()
+        {
+            return Err(DbError::NoSuchSchema(schema.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `CREATE DATABASE`.
+    pub fn create_schema(&mut self, txn: TxnId, schema: &str) -> Result<()> {
+        check_name(schema)?;
+        self.lock_schema(txn, schema, LockMode::Exclusive)?;
+        let k = schema_key(schema);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &k)?.is_some() {
+            return Err(DbError::SchemaExists(schema.to_string()));
+        }
+        let id = self.tm.allocate_id()?;
+        self.tm.put(txn, CATALOG_ROOT, &k, &id.to_be_bytes())?;
+        Ok(())
+    }
+
+    /// `DROP DATABASE`: sus tablas pasan a la papelera (en MySQL se borran sin vuelta
+    /// atrás). Devuelve cuántas había.
+    pub fn drop_schema(&mut self, txn: TxnId, schema: &str) -> Result<usize> {
+        self.lock_schema(txn, schema, LockMode::Exclusive)?;
+        let k = schema_key(schema);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &k)?.is_none() {
+            return Err(DbError::NoSuchSchema(schema.to_string()));
+        }
+        let names: Vec<String> = self
+            .tables(txn)?
+            .into_iter()
+            .filter(|(s, _)| s == schema)
+            .map(|(_, n)| n)
+            .collect();
+        // Primero todos los bloqueos: una espera no deja el borrado a medias.
+        for n in &names {
+            let id = self.table_id(txn, schema, n)?.ok_or(DbError::NoSuchTable)?;
+            self.lock_meta(txn, id, LockMode::Exclusive)?;
+            self.tm
+                .get_for_update(txn, CATALOG_ROOT, &name_key(schema, n))?;
+        }
+        for n in &names {
+            self.drop_table(txn, schema, n, false)?;
+        }
+        self.tm.delete(txn, CATALOG_ROOT, &k)?;
+        self.ddl.insert(txn);
+        Ok(names.len())
     }
 
     fn table_id(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<Option<ObjectId>> {
@@ -496,6 +643,7 @@ impl<D: Disk> Database<D> {
             secondary.push((i.name.clone(), Self::index_columns(&d, &i.columns)?));
         }
         // Validado: a partir de aquí se escribe.
+        self.use_schema(txn, schema)?;
         let nk = name_key(schema, name);
         if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_some() {
             return Err(DbError::TableExists);
@@ -503,12 +651,12 @@ impl<D: Disk> Database<D> {
         self.ddl.insert(txn);
         d.id = self.tm.allocate_id()?;
         d.primary.id = self.tm.allocate_id()?;
-        d.primary.root = self.tm.create_table()?;
+        d.primary.root = self.tm.create_tree(txn)?;
         for ((name, columns), spec) in secondary.into_iter().zip(&spec.indexes) {
             d.secondary.push(Index {
                 id: self.tm.allocate_id()?,
                 name,
-                root: self.tm.create_table()?,
+                root: self.tm.create_tree(txn)?,
                 created_by: txn,
                 unique: spec.unique,
                 columns,
@@ -520,17 +668,158 @@ impl<D: Disk> Database<D> {
         Ok(d.id)
     }
 
-    /// `DROP TABLE`. Los árboles de la tabla quedan sin referencias (de ahí saldrá la
-    /// papelera de reciclaje).
-    pub fn drop_table(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<()> {
+    /// `DROP TABLE`: la tabla pasa a la papelera con sus datos, o con `purge` (el
+    /// `DROP TABLE ... PURGE` de Oracle) se elimina; sus páginas se liberan cuando la
+    /// purga alcanza el commit, así que las lecturas `AS OF` anteriores la siguen viendo.
+    pub fn drop_table(&mut self, txn: TxnId, schema: &str, name: &str, purge: bool) -> Result<()> {
         let nk = name_key(schema, name);
         if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_none() {
             return Err(DbError::NoSuchTable);
         }
         let d = self.alter(txn, schema, name)?;
-        self.save(txn, Some(&d), None)?;
+        if purge {
+            self.save(txn, Some(&d), None)?;
+            for i in std::iter::once(&d.primary).chain(&d.secondary) {
+                self.tm.drop_tree(txn, i.root, true)?;
+            }
+        } else {
+            let seq = self.tm.allocate_id()?;
+            let mut v = schema.as_bytes().to_vec();
+            v.push(0);
+            v.extend_from_slice(name.as_bytes());
+            self.tm.put(txn, CATALOG_ROOT, &bin_key(seq, d.id), &v)?;
+        }
         self.tm.delete(txn, CATALOG_ROOT, &nk)?;
         Ok(())
+    }
+
+    /// Tablas en la papelera, la más reciente primero.
+    pub fn recycle_bin(&mut self, txn: TxnId) -> Result<Vec<BinEntry>> {
+        let rows = self
+            .tm
+            .scan_latest(txn, CATALOG_ROOT, &[BIN], Some(&[BIN + 1]), usize::MAX)?;
+        let mut out = rows
+            .iter()
+            .map(|(k, v)| bin_entry(k, v))
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// `UNDROP TABLE` (el `FLASHBACK TABLE ... TO BEFORE DROP` de Oracle): saca de la
+    /// papelera la tabla borrada más recientemente con ese esquema y nombre, con su
+    /// nombre o con `rename`.
+    pub fn undrop_table(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        rename: Option<&str>,
+    ) -> Result<()> {
+        let target = rename.unwrap_or(name);
+        check_name(target)?;
+        let Some(e) = self
+            .recycle_bin(txn)?
+            .into_iter()
+            .find(|e| e.schema == schema && e.name == name)
+        else {
+            return Err(DbError::NoSuchTable);
+        };
+        self.use_schema(txn, schema)?;
+        self.lock_meta(txn, e.id, LockMode::Exclusive)?;
+        let bk = bin_key(e.seq, e.id);
+        // Bajo el bloqueo: otra transacción pudo sacarla o purgarla mientras tanto.
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &bk)?.is_none() {
+            return Err(DbError::NoSuchTable);
+        }
+        let nk = name_key(schema, target);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_some() {
+            return Err(DbError::TableExists);
+        }
+        let old = self
+            .load(txn, e.id)?
+            .ok_or_else(|| corrupt("tabla de la papelera"))?;
+        self.ddl.insert(txn);
+        if target != name {
+            let mut d = old.clone();
+            d.name = target.to_string();
+            self.save(txn, Some(&old), Some(&d))?;
+        }
+        self.tm.delete(txn, CATALOG_ROOT, &bk)?;
+        self.tm.put(txn, CATALOG_ROOT, &nk, &e.id.to_be_bytes())?;
+        Ok(())
+    }
+
+    /// Informa del instante actual en milisegundos (para [`Database::purge`]).
+    pub fn set_now(&mut self, ms: u64) {
+        self.tm.set_now(ms);
+    }
+
+    /// Purga con una retención en milisegundos (24 horas por defecto en el servidor):
+    /// ver [`Database::purge_to`].
+    pub fn purge(&mut self, now_ms: u64, retention_ms: u64) -> Result<PurgeReport> {
+        self.tm.set_now(now_ms);
+        let keep_from = self.tm.ts_at(now_ms.saturating_sub(retention_ms))?;
+        self.purge_to(keep_from)
+    }
+
+    /// Purga las versiones anteriores a `keep_from` (recortado a la instantánea más vieja
+    /// viva) y elimina de la papelera las tablas borradas antes, liberando sus páginas.
+    ///
+    /// El orden importa: primero se purgan las transacciones hasta el horizonte, que
+    /// incluyen todas las que escribieron en esas tablas (escribieron antes del borrado,
+    /// que exige el bloqueo exclusivo de metadatos); después se eliminan las tablas en
+    /// una transacción que libera sus árboles sin retención, y una segunda purga los
+    /// libera. Una tabla que otra transacción tiene bloqueada se deja para la próxima.
+    pub fn purge_to(&mut self, keep_from: Ts) -> Result<PurgeReport> {
+        let h = self.tm.purge(keep_from)?;
+        let txn = self.tm.begin()?;
+        let r = self.purge_bin(txn, h);
+        let tables = match r {
+            Ok(n) => {
+                self.commit(txn)?;
+                n
+            }
+            Err(e) => {
+                if self.tm.read_ts(txn).is_some() {
+                    let _ = self.rollback(txn);
+                }
+                return Err(e);
+            }
+        };
+        let horizon = self.tm.purge(keep_from)?;
+        Ok(PurgeReport { horizon, tables })
+    }
+
+    fn purge_bin(&mut self, txn: TxnId, h: Ts) -> Result<usize> {
+        // Lo que estaba en la papelera en el horizonte: borrado (confirmado) antes.
+        let old = self
+            .tm
+            .scan_as_of(txn, h, CATALOG_ROOT, &[BIN], Some(&[BIN + 1]), usize::MAX)?;
+        let mut n = 0;
+        for (k, v) in old {
+            let e = bin_entry(&k, &v)?;
+            match self.lock_meta(txn, e.id, LockMode::Exclusive) {
+                Ok(()) => {}
+                Err(DbError::Txn(TxnError::Wait(_))) => continue,
+                Err(e) => return Err(e),
+            }
+            // Sigue en la papelera (nadie la sacó después del horizonte).
+            if self.tm.get_for_update(txn, CATALOG_ROOT, &k)?.is_none() {
+                continue;
+            }
+            let d = self
+                .load(txn, e.id)?
+                .ok_or_else(|| corrupt("tabla de la papelera"))?;
+            self.ddl.insert(txn);
+            self.save(txn, Some(&d), None)?;
+            self.tm.delete(txn, CATALOG_ROOT, &k)?;
+            for i in std::iter::once(&d.primary).chain(&d.secondary) {
+                self.tm.drop_tree(txn, i.root, false)?;
+            }
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// `ALTER TABLE ... ADD COLUMN` (al final), instantáneo: solo cambia el catálogo. Las
@@ -631,7 +920,7 @@ impl<D: Disk> Database<D> {
             entries.insert(entry_key(&idx, &types, &phys, pk), pk.clone());
         }
         idx.id = self.tm.allocate_id()?;
-        idx.root = self.tm.create_table()?;
+        idx.root = self.tm.create_tree(txn)?;
         for (k, pk) in &entries {
             if !self.tm.fits(idx.root, k.len(), pk.len()) {
                 return Err(DbError::TooLarge);
@@ -653,8 +942,11 @@ impl<D: Disk> Database<D> {
             .iter()
             .position(|i| i.name.eq_ignore_ascii_case(index))
             .ok_or_else(|| DbError::NoSuchIndex(index.to_string()))?;
-        d.secondary.remove(i);
-        self.save(txn, Some(&old), Some(&d))
+        let gone = d.secondary.remove(i);
+        self.save(txn, Some(&old), Some(&d))?;
+        // Retenido: las lecturas `AS OF` anteriores al commit aún pueden usarlo.
+        self.tm.drop_tree(txn, gone.root, true)?;
+        Ok(())
     }
 
     // ---- Filas ----------------------------------------------------------------------

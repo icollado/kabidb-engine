@@ -2,9 +2,15 @@
 //!
 //! Varias sesiones intercalan transacciones que crean y borran tablas, añaden y quitan
 //! columnas, crean y borran índices, e insertan, actualizan, borran y leen filas (por
-//! clave primaria, recorriendo la tabla o por un índice). Los valores salen de dominios
-//! pequeños para forzar claves duplicadas, y a veces son incorrectos (fuera de rango,
-//! demasiado largos, `NULL` en `NOT NULL`). Una operación que debe esperar un bloqueo,
+//! clave primaria, recorriendo la tabla o por un índice). Hay tipos exactos y de fecha
+//! (`DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME`, `YEAR`) y texto con
+//! `utf8mb4_0900_ai_ci` (donde `a` = `Á` y `ss` = `ß` chocan en una clave única). Los
+//! valores salen de dominios pequeños para forzar claves duplicadas, y a veces son
+//! incorrectos (fuera de rango, demasiado largos, `NULL` en `NOT NULL`). Las tablas
+//! borradas van a la papelera, de donde `UNDROP` las saca (a veces con otro nombre), y
+//! el esquema se puede borrar (todas sus tablas a la papelera) y volver a crear. La
+//! purga, por timestamp o por retención en milisegundos, vacía la papelera hasta el
+//! horizonte. Una operación que debe esperar un bloqueo,
 //! de fila o de metadatos, se repite más tarde o la sesión se rinde. Además hay
 //! checkpoints, `fsync` fallidos y caídas.
 //!
@@ -18,19 +24,25 @@
 //!   timestamp más lo propio, presentado con la definición actual;
 //! - leer por un índice creado después de la instantánea da `TableDefChanged`;
 //! - [`Database::verify`] encuentra cada índice idéntico a sus filas;
+//! - la papelera tiene las tablas que predice el modelo, en su orden, y la purga elimina
+//!   justo las borradas hasta el horizonte (salvo las bloqueadas por un `UNDROP` en
+//!   curso);
+//! - a veces, y al final, se abortan las sesiones y se purga todo: no queda ninguna
+//!   versión, y cada página está en un árbol vivo o en la lista libre;
 //! - tras una caída, el catálogo y las filas son los confirmados (más, si un `fsync` de
 //!   commit falló, quizá esa transacción entera).
 //!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
-use kabi_catalog::{ColumnSpec, Database, DbError, IndexSpec, TableDef, TableSpec};
+use kabi_catalog::{CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, TableDef, TableSpec};
 use kabi_sim::{Rng, SimDisk};
-use kabi_storage::{BufferConfig, Store};
+use kabi_storage::{BTree, BufferConfig, PageId, Store};
+use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
 use kabi_txn::{Ts, TxnError, TxnId};
 use kabi_types::{Collation, ColumnType, Value};
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: usize = 1500;
 const SECTOR: usize = 64;
@@ -45,6 +57,33 @@ enum Kv {
     Int(i64),
     UInt(u64),
     Bytes(Vec<u8>),
+    Enc(Enc),
+}
+
+/// Valor que se compara por su codificación de clave (decimales, fechas y texto con
+/// `utf8mb4_0900_ai_ci`, donde valores distintos pueden ser iguales); guarda el valor
+/// original para poder volver a escribirlo.
+#[derive(Debug, Clone)]
+struct Enc(Vec<u8>, Value);
+
+impl PartialEq for Enc {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+
+impl Eq for Enc {}
+
+impl PartialOrd for Enc {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Enc {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.0.cmp(&o.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,13 +100,25 @@ enum RowId {
     Hidden(Vec<u8>),
 }
 
-fn kv(v: &Value) -> Kv {
+fn kv(ty: ColumnType, v: &Value) -> Kv {
+    let ai_ci = ty.collation() == Some(Collation::Utf8mb4AiCi);
     match v {
         Value::Null => Kv::Null,
         Value::Int(n) => Kv::Int(*n),
         Value::UInt(n) => Kv::UInt(*n),
-        Value::Bytes(b) => Kv::Bytes(b.clone()),
+        Value::Bytes(b) if !ai_ci => Kv::Bytes(b.clone()),
         Value::Double(_) => panic!("sin coma flotante en claves"),
+        // La intercalación se modela con los pesos de la UCA, no con la clave del motor.
+        Value::Bytes(b) => {
+            let mut out = Vec::new();
+            kabi_types::uca::sort_key(std::str::from_utf8(b).expect("utf-8"), &mut out);
+            Kv::Enc(Enc(out, v.clone()))
+        }
+        v => {
+            let mut out = Vec::new();
+            kabi_types::key::encode(&mut out, ty, v, false);
+            Kv::Enc(Enc(out, v.clone()))
+        }
     }
 }
 
@@ -80,13 +131,14 @@ fn k_value(k: &K) -> Value {
         Kv::Int(n) => Value::Int(*n),
         Kv::UInt(n) => Value::UInt(*n),
         Kv::Bytes(b) => Value::Bytes(b.clone()),
+        Kv::Enc(e) => e.1.clone(),
     }
 }
 
-fn tuple(cols: &[(usize, bool)], phys: &[Value]) -> Vec<K> {
+fn tuple(s: &MSchema, cols: &[(usize, bool)], phys: &[Value]) -> Vec<K> {
     cols.iter()
         .map(|&(p, desc)| {
-            let v = kv(&phys[p]);
+            let v = kv(s.cols[p].ty, &phys[p]);
             if desc { K::Desc(Reverse(v)) } else { K::Asc(v) }
         })
         .collect()
@@ -158,25 +210,53 @@ impl MSchema {
     }
 
     fn row_id(&self, phys: &[Value]) -> Option<RowId> {
-        (!self.pk.is_empty()).then(|| RowId::Pk(tuple(&self.pk, phys)))
+        (!self.pk.is_empty()).then(|| RowId::Pk(tuple(self, &self.pk, phys)))
     }
 }
 
 type Rows = BTreeMap<RowId, Vec<Value>>;
 
-#[derive(Debug, Clone, Default)]
+/// Tabla en la papelera.
+#[derive(Debug, Clone)]
+struct MBin {
+    name: String,
+    def: MSchema,
+    /// Timestamp del commit del borrado (0 mientras es propio).
+    dropped: Ts,
+}
+
+#[derive(Debug, Clone)]
 struct State {
     schemas: BTreeMap<String, MSchema>,
     rows: BTreeMap<u64, Rows>,
+    /// La papelera, de la tabla borrada antes a la más reciente.
+    bin: Vec<MBin>,
+    /// Si existe el esquema [`SCHEMA`].
+    db_exists: bool,
 }
 
-/// Lo que se compara tras una caída: por tabla, su id, columnas visibles, índices y
-/// filas presentadas.
-type Summary = BTreeMap<String, (u64, Vec<String>, Vec<String>, Vec<Vec<Value>>)>;
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            schemas: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            bin: Vec::new(),
+            db_exists: true,
+        }
+    }
+}
+
+/// Por tabla, su id, columnas visibles, índices y filas presentadas.
+type Tables = BTreeMap<String, (u64, Vec<String>, Vec<String>, Vec<Vec<Value>>)>;
+
+/// Lo que se compara tras una caída: las tablas, la papelera (nombre e id, la más vieja
+/// primero) y si existe el esquema.
+type Summary = (Tables, Vec<(String, u64)>, bool);
 
 impl State {
     fn summary(&self) -> Summary {
-        self.schemas
+        let tables = self
+            .schemas
             .iter()
             .map(|(n, s)| {
                 let rows = self.rows.get(&s.id).cloned().unwrap_or_default();
@@ -190,7 +270,13 @@ impl State {
                     ),
                 )
             })
-            .collect()
+            .collect();
+        let bin = self
+            .bin
+            .iter()
+            .map(|b| (b.name.clone(), b.def.id))
+            .collect();
+        (tables, bin, self.db_exists)
     }
 }
 
@@ -203,7 +289,12 @@ enum Op {
     Update(String, RowId, Vec<Value>),
     Delete(String, RowId),
     Create(String, TableSpec),
-    Drop(String),
+    /// `DROP TABLE`, con `PURGE` si el segundo campo es cierto.
+    Drop(String, bool),
+    /// `UNDROP TABLE`, quizá con otro nombre.
+    Undrop(String, Option<String>),
+    CreateSchema,
+    DropSchema,
     AddCol(String, ColumnSpec),
     DropCol(String, String),
     CreateIndex(String, IndexSpec),
@@ -216,6 +307,15 @@ struct Session {
     read_ts: Ts,
     own_schema: BTreeMap<String, Option<MSchema>>,
     own_rows: BTreeMap<(u64, RowId), Option<Vec<Value>>>,
+    /// Si creó o borró el esquema.
+    own_db: Option<bool>,
+    /// Tablas que mandó a la papelera.
+    bin_added: Vec<MBin>,
+    /// Tablas confirmadas en la papelera que sacó.
+    bin_removed: BTreeSet<u64>,
+    /// Tablas de la papelera cuyo bloqueo exclusivo de metadatos tiene (la purga las
+    /// salta).
+    bin_locked: BTreeSet<u64>,
     wrote: bool,
     pending: Option<Op>,
 }
@@ -244,6 +344,13 @@ struct Totals {
     verified_entries: u64,
     ambiguous_kept: u64,
     ambiguous_lost: u64,
+    undrops: u64,
+    renamed_undrops: u64,
+    schema_drops: u64,
+    purges: u64,
+    purged_tables: u64,
+    full_checks: u64,
+    ai_ci_duplicates: u64,
 }
 
 impl Totals {
@@ -264,6 +371,13 @@ impl Totals {
         self.verified_entries += o.verified_entries;
         self.ambiguous_kept += o.ambiguous_kept;
         self.ambiguous_lost += o.ambiguous_lost;
+        self.undrops += o.undrops;
+        self.renamed_undrops += o.renamed_undrops;
+        self.schema_drops += o.schema_drops;
+        self.purges += o.purges;
+        self.purged_tables += o.purged_tables;
+        self.full_checks += o.full_checks;
+        self.ai_ci_duplicates += o.ai_ci_duplicates;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -291,11 +405,18 @@ fn kind(e: &DbError) -> String {
         DbError::LastColumn => "LastColumn".into(),
         DbError::HiddenKey => "HiddenKey".into(),
         DbError::TableDefChanged => "TableDefChanged".into(),
+        DbError::NoSuchSchema(_) => "NoSuchSchema".into(),
+        DbError::SchemaExists(_) => "SchemaExists".into(),
         other => panic!("error inesperado: {other}"),
     }
 }
 
-const TYPES: [ColumnType; 8] = [
+const AI_CI: ColumnType = ColumnType::VarChar {
+    len: 4,
+    collation: Collation::Utf8mb4AiCi,
+};
+
+const TYPES: [ColumnType; 15] = [
     ColumnType::Int { unsigned: false },
     ColumnType::BigInt { unsigned: true },
     ColumnType::TinyInt { unsigned: false },
@@ -310,6 +431,16 @@ const TYPES: [ColumnType; 8] = [
     ColumnType::Binary { len: 2 },
     ColumnType::VarBinary { len: 3 },
     ColumnType::Double,
+    ColumnType::Decimal {
+        precision: 5,
+        scale: 2,
+    },
+    ColumnType::Date,
+    ColumnType::DateTime { fsp: 2 },
+    ColumnType::Timestamp { fsp: 0 },
+    ColumnType::Time { fsp: 1 },
+    ColumnType::Year,
+    AI_CI,
 ];
 
 fn keyable(ty: ColumnType) -> bool {
@@ -324,8 +455,11 @@ struct Sim {
     db: Option<Database<SimDisk>>,
     sessions: Vec<Session>,
     history: Vec<(Ts, State)>,
-    ambiguous: Option<State>,
+    /// Estado si quedó la transacción cuyo commit falló, y cuál era.
+    ambiguous: Option<(State, Option<TxnId>)>,
     next_col: u64,
+    /// Reloj simulado, en milisegundos.
+    now: u64,
     t: Totals,
 }
 
@@ -337,6 +471,7 @@ enum Done {
     Updated(Option<Vec<u8>>),
     Deleted(bool),
     Created(u64),
+    Count(usize),
     Ddl,
 }
 
@@ -352,7 +487,10 @@ impl Sim {
         };
         let d = SimDisk::new;
         let store = Store::open(cfg.clone(), vec![d()], d(), d(), d(), rng.fork()).expect("abrir");
-        let db = Database::create(store).expect("crear");
+        let mut db = Database::create(store).expect("crear");
+        let txn = db.begin().expect("begin");
+        db.create_schema(txn, SCHEMA).expect("esquema");
+        db.commit(txn).expect("commit");
         let sessions = (0..rng.range(2, 5)).map(|_| Session::default()).collect();
         Self {
             rng,
@@ -362,6 +500,7 @@ impl Sim {
             history: vec![(0, State::default())],
             ambiguous: None,
             next_col: 0,
+            now: 0,
             t: Totals::default(),
         }
     }
@@ -390,6 +529,36 @@ impl Sim {
             Some(s) => s.clone(),
             None => self.latest().schemas.get(name).cloned(),
         }
+    }
+
+    fn db_exists(&self, i: usize) -> bool {
+        self.sessions[i].own_db.unwrap_or(self.latest().db_exists)
+    }
+
+    /// Papelera que ve la sesión: la confirmada sin lo que sacó, más lo que mandó.
+    fn bin_view(&self, i: usize) -> Vec<MBin> {
+        let s = &self.sessions[i];
+        self.latest()
+            .bin
+            .iter()
+            .filter(|b| !s.bin_removed.contains(&b.def.id))
+            .chain(&s.bin_added)
+            .cloned()
+            .collect()
+    }
+
+    /// Tablas que ve la sesión, por nombre.
+    fn visible_tables(&self, i: usize) -> Vec<(String, MSchema)> {
+        let names: BTreeSet<&String> = self
+            .latest()
+            .schemas
+            .keys()
+            .chain(self.sessions[i].own_schema.keys())
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|n| self.schema(i, n).map(|s| (n.clone(), s)))
+            .collect()
     }
 
     fn overlay(&self, i: usize, id: u64, base: &State) -> Rows {
@@ -438,15 +607,25 @@ impl Sim {
         if r < if nullable { 15 } else { 5 } {
             return Value::Null;
         }
-        let n = self.rng.below(4);
+        let n = self.rng.below(4) as usize;
+        let text = |t: [&str; 4]| Value::Bytes(t[n].into());
         match ty {
-            ColumnType::BigInt { unsigned: true } => Value::UInt(n),
-            ColumnType::Double => Value::Double([0.0, -0.0, 1.5, -2.0][n as usize]),
-            ColumnType::VarChar { .. } | ColumnType::Char { .. } => {
-                Value::Bytes(["", "a", "a ", "ñb"][n as usize].into())
-            }
+            AI_CI => text(["a", "Á", "ss", "ß"]),
+            ColumnType::Decimal { .. } => text(["0", "-1.5", "1.505", "-0.004"]),
+            ColumnType::Date => text(["2024-02-29", "1000-01-01", "9999-12-31", "2023-02-29"]),
+            ColumnType::DateTime { .. } | ColumnType::Timestamp { .. } => text([
+                "2024-02-29 23:59:59.995",
+                "1970-01-01 00:00:01",
+                "2038-01-19 03:14:07",
+                "2024-02-29",
+            ]),
+            ColumnType::Time { .. } => text(["-838:59:59", "00:00:00.05", "12:34:56", "-00:00:01"]),
+            ColumnType::Year => Value::Int([0, 1901, 2155, 70][n]),
+            ColumnType::BigInt { unsigned: true } => Value::UInt(n as u64),
+            ColumnType::Double => Value::Double([0.0, -0.0, 1.5, -2.0][n]),
+            ColumnType::VarChar { .. } | ColumnType::Char { .. } => text(["", "a", "a ", "ñb"]),
             ColumnType::Binary { .. } | ColumnType::VarBinary { .. } => {
-                Value::Bytes([&[][..], &[0], &[0, 1], &[1]][n as usize].to_vec())
+                Value::Bytes([&[][..], &[0], &[0, 1], &[1]][n].to_vec())
             }
             _ => Value::Int(n as i64 - 1),
         }
@@ -555,19 +734,30 @@ impl Sim {
                     }
                 };
             }
-            RowId::Pk(tuple(&s.pk, &phys))
+            RowId::Pk(tuple(s, &s.pk, &phys))
         }
     }
 
     fn gen_op(&mut self, i: usize) -> Op {
+        if !self.db_exists(i) && self.rng.chance(0.3) {
+            return Op::CreateSchema;
+        }
+        match self.rng.below(1000) {
+            0..3 => return Op::DropSchema,
+            3..5 => return Op::CreateSchema,
+            _ => {}
+        }
         let name = self.table_name();
         let schema = self.schema(i, &name);
         let r = self.rng.below(100);
         let Some(s) = schema else {
-            return if r < 60 {
-                Op::Create(name, self.table_spec())
-            } else {
-                Op::Insert(name, vec![Value::Int(1)])
+            return match r {
+                0..55 => Op::Create(name, self.table_spec()),
+                55..80 => {
+                    let rename = self.rng.chance(0.3).then(|| self.table_name());
+                    Op::Undrop(name, rename)
+                }
+                _ => Op::Insert(name, vec![Value::Int(1)]),
             };
         };
         let visible: Vec<(String, ColumnType)> =
@@ -588,7 +778,11 @@ impl Sim {
                 };
                 Op::Get(name, pk)
             }
-            25..50 => Op::Insert(name, self.row(&s)),
+            25..48 => Op::Insert(name, self.row(&s)),
+            48..50 => {
+                let rename = self.rng.chance(0.7).then(|| self.table_name());
+                Op::Undrop(self.table_name(), rename)
+            }
             50..62 => {
                 let rid = self.some_row(i, &s);
                 let mut vals = self.row(&s);
@@ -603,7 +797,7 @@ impl Sim {
             }
             62..70 => Op::Delete(name, self.some_row(i, &s)),
             70..72 => Op::Create(name, self.table_spec()),
-            72..74 => Op::Drop(name),
+            72..74 => Op::Drop(name, self.rng.chance(0.2)),
             74..77 => {
                 let mut spec = self.column_spec();
                 if self.rng.chance(0.1) {
@@ -658,8 +852,13 @@ impl Sim {
                 .create_table(txn, SCHEMA, name, spec)
                 .map(Done::Created);
         }
+        if let Op::DropSchema = op {
+            return self.db().drop_schema(txn, SCHEMA).map(Done::Count);
+        }
         let ddl = match op {
-            Op::Drop(n) => Some(self.db().drop_table(txn, SCHEMA, n)),
+            Op::Drop(n, purge) => Some(self.db().drop_table(txn, SCHEMA, n, *purge)),
+            Op::Undrop(n, r) => Some(self.db().undrop_table(txn, SCHEMA, n, r.as_deref())),
+            Op::CreateSchema => Some(self.db().create_schema(txn, SCHEMA)),
             Op::AddCol(n, c) => Some(self.db().add_column(txn, SCHEMA, n, c)),
             Op::DropCol(n, c) => Some(self.db().drop_column(txn, SCHEMA, n, c)),
             Op::CreateIndex(n, s) => Some(self.db().create_index(txn, SCHEMA, n, s)),
@@ -733,6 +932,9 @@ impl Sim {
             self.t.rejected += 1;
             if r.as_ref().err().is_some_and(|e| e.starts_with("Dup(")) {
                 self.t.duplicates += 1;
+                if self.ai_ci_clash(i, &op) {
+                    self.t.ai_ci_duplicates += 1;
+                }
             }
             if r.as_ref().err().is_some_and(|e| e == "TableDefChanged") {
                 self.t.def_changed += 1;
@@ -744,6 +946,81 @@ impl Sim {
 
     /// Compara el resultado con el modelo y, si salió bien, lo aplica a la sesión.
     fn check(&mut self, i: usize, op: Op, got: Result<Done, String>) {
+        match &op {
+            Op::CreateSchema => {
+                if self.db_exists(i) {
+                    assert_eq!(got.err().as_deref(), Some("SchemaExists"));
+                } else {
+                    assert!(got.is_ok(), "CREATE DATABASE: {:?}", got.err());
+                    let sess = &mut self.sessions[i];
+                    sess.own_db = Some(true);
+                    sess.wrote = true;
+                    self.t.ddl += 1;
+                }
+                return;
+            }
+            Op::DropSchema => {
+                if !self.db_exists(i) {
+                    assert_eq!(got.err().as_deref(), Some("NoSuchSchema"));
+                    return;
+                }
+                let tables = self.visible_tables(i);
+                match got {
+                    Ok(Done::Count(n)) => assert_eq!(n, tables.len(), "DROP DATABASE"),
+                    other => panic!("DROP DATABASE: {:?}", other.err()),
+                }
+                let sess = &mut self.sessions[i];
+                for (name, def) in tables {
+                    sess.bin_added.push(MBin {
+                        name: name.clone(),
+                        def,
+                        dropped: 0,
+                    });
+                    sess.own_schema.insert(name, None);
+                }
+                sess.own_db = Some(false);
+                sess.wrote = true;
+                self.t.ddl += 1;
+                self.t.schema_drops += 1;
+                return;
+            }
+            Op::Undrop(name, rename) => {
+                let Some(e) = self.bin_view(i).into_iter().rev().find(|b| b.name == *name) else {
+                    assert_eq!(got.err().as_deref(), Some("NoSuchTable"), "{op:?}");
+                    return;
+                };
+                if !self.db_exists(i) {
+                    assert_eq!(got.err().as_deref(), Some("NoSuchSchema"), "{op:?}");
+                    return;
+                }
+                let id = e.def.id;
+                self.sessions[i].bin_locked.insert(id);
+                let target = rename.clone().unwrap_or_else(|| name.clone());
+                if self.schema(i, &target).is_some() {
+                    assert_eq!(got.err().as_deref(), Some("TableExists"), "{op:?}");
+                    return;
+                }
+                assert!(got.is_ok(), "{op:?}: {:?}", got.err());
+                let sess = &mut self.sessions[i];
+                match sess.bin_added.iter().position(|b| b.def.id == id) {
+                    Some(p) => {
+                        sess.bin_added.remove(p);
+                    }
+                    None => {
+                        sess.bin_removed.insert(id);
+                    }
+                }
+                if target != *name {
+                    self.t.renamed_undrops += 1;
+                }
+                sess.own_schema.insert(target, Some(e.def));
+                sess.wrote = true;
+                self.t.ddl += 1;
+                self.t.undrops += 1;
+                return;
+            }
+            _ => {}
+        }
         let name = match &op {
             Op::Scan(n)
             | Op::ScanIndex(n, _)
@@ -752,15 +1029,20 @@ impl Sim {
             | Op::Update(n, _, _)
             | Op::Delete(n, _)
             | Op::Create(n, _)
-            | Op::Drop(n)
+            | Op::Drop(n, _)
             | Op::AddCol(n, _)
             | Op::DropCol(n, _)
             | Op::CreateIndex(n, _)
             | Op::DropIndex(n, _) => n.clone(),
+            Op::Undrop(..) | Op::CreateSchema | Op::DropSchema => unreachable!(),
         };
         let schema = self.schema(i, &name);
         let read_ts = self.sessions[i].read_ts;
         if let Op::Create(_, spec) = &op {
+            if !self.db_exists(i) {
+                assert_eq!(got.err().as_deref(), Some("NoSuchSchema"), "{op:?}");
+                return;
+            }
             match (schema, got) {
                 (Some(_), Err(e)) => assert_eq!(e, "TableExists"),
                 (None, Ok(Done::Created(id))) => {
@@ -843,7 +1125,7 @@ impl Sim {
                 let mut want: Vec<(Vec<K>, RowId, Vec<Value>)> = self
                     .snapshot_rows(i, s.id)
                     .into_iter()
-                    .map(|(rid, r)| (tuple(&idx.cols, &s.render_phys(&r)), rid, s.render(&r)))
+                    .map(|(rid, r)| (tuple(&s, &idx.cols, &s.render_phys(&r)), rid, s.render(&r)))
                     .collect();
                 want.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
                 let Ok(Done::Rows(rows)) = got else {
@@ -864,7 +1146,7 @@ impl Sim {
                 for (&(p, _), v) in s.pk.iter().zip(pk) {
                     phys[p] = s.cols[p].ty.coerce(v).expect("clave válida");
                 }
-                let rid = RowId::Pk(tuple(&s.pk, &phys));
+                let rid = RowId::Pk(tuple(&s, &s.pk, &phys));
                 let want = self.snapshot_rows(i, s.id).get(&rid).map(|r| s.render(r));
                 let Ok(Done::Row(row)) = got else {
                     panic!("lectura de {name}: {:?}", got.err())
@@ -965,9 +1247,17 @@ impl Sim {
                 }
                 return;
             }
-            Op::Drop(_) => {
+            Op::Drop(_, purge) => {
                 assert!(got.is_ok(), "DROP TABLE {name}: {:?}", got.err());
-                self.sessions[i].own_schema.insert(name.clone(), None);
+                let sess = &mut self.sessions[i];
+                if !purge {
+                    sess.bin_added.push(MBin {
+                        name: name.clone(),
+                        def: s.clone(),
+                        dropped: 0,
+                    });
+                }
+                sess.own_schema.insert(name.clone(), None);
                 Ok(())
             }
             Op::AddCol(_, c) => {
@@ -1030,7 +1320,7 @@ impl Sim {
                     let mut dup = false;
                     for (rid, r) in &rows {
                         let phys = s.render_phys(r);
-                        let t = tuple(&idx.cols, &phys);
+                        let t = tuple(&s, &idx.cols, &phys);
                         let has_null = idx.cols.iter().any(|&(p, _)| phys[p] == Value::Null);
                         let key = if idx.unique && !has_null {
                             (t, None)
@@ -1054,12 +1344,12 @@ impl Sim {
                     Ok(())
                 }
             },
-            Op::Create(..) => unreachable!(),
+            Op::Create(..) | Op::Undrop(..) | Op::CreateSchema | Op::DropSchema => unreachable!(),
         };
         // DDL sobre una tabla existente.
         match (expected, got) {
             (Ok(()), Ok(_)) => {
-                if !matches!(op, Op::Drop(_)) {
+                if !matches!(op, Op::Drop(..)) {
                     self.sessions[i].own_schema.insert(name, Some(s));
                 }
                 self.sessions[i].wrote = true;
@@ -1121,6 +1411,21 @@ impl Sim {
                 }
             }
         }
+        if let Some(d) = s.own_db {
+            next.db_exists = d;
+        }
+        next.bin.retain(|b| !s.bin_removed.contains(&b.def.id));
+        next.bin.extend(s.bin_added.iter().map(|b| {
+            let mut b = MBin {
+                dropped: ts,
+                ..b.clone()
+            };
+            // Índices creados en la misma transacción que mandó la tabla a la papelera.
+            for x in &mut b.def.indexes {
+                x.created.get_or_insert(ts);
+            }
+            b
+        }));
         for ((id, rid), v) in &s.own_rows {
             let rows = next.rows.entry(*id).or_default();
             match v {
@@ -1149,7 +1454,7 @@ impl Sim {
             }
             Err(e) => {
                 if self.sessions[i].wrote {
-                    self.ambiguous = Some(self.apply(i, 0));
+                    self.ambiguous = Some((self.apply(i, 0), Some(txn)));
                 }
                 Err(unwrap_txn(e))
             }
@@ -1173,7 +1478,7 @@ impl Sim {
     /// Estado del motor en el mismo formato que [`State::summary`].
     fn engine_summary(db: &mut Database<SimDisk>) -> Summary {
         let txn = db.begin().expect("begin");
-        let mut out = Summary::new();
+        let mut out = Tables::new();
         for (schema, name) in db.tables(txn).expect("tablas") {
             assert_eq!(schema, SCHEMA);
             let d = db.table(txn, SCHEMA, &name).expect("tabla");
@@ -1188,8 +1493,29 @@ impl Sim {
                 ),
             );
         }
+        let mut bin: Vec<(String, u64)> = db
+            .recycle_bin(txn)
+            .expect("papelera")
+            .into_iter()
+            .rev()
+            .map(|e| {
+                assert_eq!(e.schema, SCHEMA);
+                (e.name, e.id)
+            })
+            .collect();
+        let db_exists = db.schemas(txn).expect("esquemas") == [SCHEMA];
         db.rollback(txn).expect("rollback");
-        out
+        // El orden de la papelera es el de los borrados; dos tablas con distinto nombre
+        // pueden borrarse en un orden y confirmarse en el otro.
+        bin.sort_by(|a, b| a.0.cmp(&b.0));
+        (out, bin, db_exists)
+    }
+
+    /// La papelera del modelo en el mismo formato que [`Self::engine_summary`].
+    fn model_summary(st: &State) -> Summary {
+        let (t, mut bin, e) = st.summary();
+        bin.sort_by(|a, b| a.0.cmp(&b.0));
+        (t, bin, e)
     }
 
     fn crash(&mut self) {
@@ -1210,20 +1536,38 @@ impl Sim {
         db.txn_manager().check().expect("estructura tras recuperar");
         let got = Self::engine_summary(&mut db);
         let latest = self.latest().clone();
-        let state = if got == latest.summary() {
-            if self.ambiguous.take().is_some() {
+        let state = if got == Self::model_summary(&latest) {
+            if let Some((a, txn)) = self.ambiguous.take() {
                 self.t.ambiguous_lost += 1;
+                // Si se distingue del confirmado, el motor debe decir que no quedó.
+                if let Some(txn) = txn
+                    && Self::model_summary(&a) != got
+                {
+                    assert_eq!(db.txn_manager().commit_ts(txn).expect("estado"), None);
+                }
             }
             latest
         } else {
             match self.ambiguous.take() {
-                Some(a) if a.summary() == got => {
+                Some((mut a, txn)) if Self::model_summary(&a) == got => {
                     self.t.ambiguous_kept += 1;
+                    if let Some(txn) = txn {
+                        let ts = db
+                            .txn_manager()
+                            .commit_ts(txn)
+                            .expect("estado")
+                            .expect("la transacción quedó: tiene commit");
+                        for b in &mut a.bin {
+                            if b.dropped == 0 {
+                                b.dropped = ts;
+                            }
+                        }
+                    }
                     a
                 }
                 _ => panic!(
                     "tras la caída el estado no es el confirmado:\nmodelo {:?}\nmotor  {:?}",
-                    latest.summary(),
+                    Self::model_summary(&latest),
                     got
                 ),
             }
@@ -1241,6 +1585,9 @@ impl Sim {
     }
 
     fn step(&mut self) -> Result<(), TxnError> {
+        self.now += self.rng.below(20);
+        let now = self.now;
+        self.db().set_now(now);
         match self.rng.below(1000) {
             0..20 => {
                 self.db().txn_manager().store_mut().checkpoint()?;
@@ -1258,6 +1605,8 @@ impl Sim {
             }
             30..38 => self.crash(),
             38..48 => self.verify()?,
+            48..56 => self.purge()?,
+            56..58 => self.full_check()?,
             _ => {
                 let i = self.rng.below(self.sessions.len() as u64) as usize;
                 self.step_session(i)?;
@@ -1278,17 +1627,247 @@ impl Sim {
                 }
             }
         }
-        for i in 0..self.sessions.len() {
-            if let Some(txn) = self.sessions[i].txn
-                && self.db().rollback(txn).is_err()
-            {
-                break;
+        if let Err(e) = self.full_check() {
+            match e {
+                TxnError::Storage(_) => self.t.io_failures += 1,
+                e => panic!("error inesperado: {e}"),
             }
         }
         self.crash();
         let db = self.db.take().expect("abierta");
         self.t.absorb(db.stats());
         self.t
+    }
+
+    /// Purga por timestamp o por retención y comprueba que la papelera pierde justo las
+    /// tablas borradas hasta el horizonte que no tiene bloqueadas un `UNDROP`.
+    fn purge(&mut self) -> Result<(), TxnError> {
+        let r = if self.rng.chance(0.5) {
+            let now = self.now;
+            let retention = self.rng.below(now + 1);
+            self.db().purge(now, retention)
+        } else {
+            let last = self.db().txn_manager().last_commit();
+            let keep = if self.rng.chance(0.2) {
+                Ts::MAX
+            } else {
+                self.rng.below(last + 2)
+            };
+            self.db().purge_to(keep)
+        };
+        let locked: BTreeSet<u64> = self
+            .sessions
+            .iter()
+            .flat_map(|s| s.bin_locked.iter().copied())
+            .collect();
+        let eligible = |st: &State, h: Ts| -> Vec<u64> {
+            st.bin
+                .iter()
+                .filter(|b| b.dropped <= h && !locked.contains(&b.def.id))
+                .map(|b| b.def.id)
+                .collect()
+        };
+        let without = |st: &State, gone: &[u64]| -> State {
+            let mut next = st.clone();
+            next.bin.retain(|b| !gone.contains(&b.def.id));
+            for id in gone {
+                next.rows.remove(id);
+            }
+            next
+        };
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                // Si llegó a confirmar la transacción de purga, la caída la conserva.
+                let h = self.db().txn_manager().horizon();
+                let gone = eligible(self.latest(), h);
+                if !gone.is_empty() {
+                    self.ambiguous = Some((without(self.latest(), &gone), None));
+                }
+                return Err(unwrap_txn(e));
+            }
+        };
+        let oldest = self.db().txn_manager().oldest_snapshot();
+        assert!(
+            r.horizon <= oldest,
+            "horizonte por encima de una instantánea viva"
+        );
+        // Un `UNDROP` que espera un bloqueo de fila ya tiene el de metadatos de la tabla
+        // que eligió (la más reciente con ese nombre entonces; quizá otra ahora): la purga
+        // quizá la salte.
+        let pending: BTreeSet<&String> = self
+            .sessions
+            .iter()
+            .filter_map(|s| match &s.pending {
+                Some(Op::Undrop(n, _)) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let maybe: BTreeSet<u64> = self
+            .latest()
+            .bin
+            .iter()
+            .filter(|b| pending.contains(&b.name))
+            .map(|b| b.def.id)
+            .collect();
+        let db = self.db();
+        let txn = db.begin().map_err(unwrap_txn)?;
+        let left: BTreeSet<u64> = db
+            .recycle_bin(txn)
+            .map_err(unwrap_txn)?
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        db.rollback(txn).map_err(unwrap_txn)?;
+        let candidates = eligible(self.latest(), r.horizon);
+        if std::env::var_os("KABI_SIM_TRACE").is_some() {
+            let bin: Vec<(&str, u64, Ts)> = self
+                .latest()
+                .bin
+                .iter()
+                .map(|b| (b.name.as_str(), b.def.id, b.dropped))
+                .collect();
+            eprintln!(
+                "purge h={} tables={} modelo {bin:?} motor {left:?}",
+                r.horizon, r.tables
+            );
+        }
+        let gone: Vec<u64> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !left.contains(id))
+            .collect();
+        for id in &candidates {
+            assert!(
+                gone.contains(id) || maybe.contains(id),
+                "la purga dejó la tabla {id} (h={})",
+                r.horizon
+            );
+        }
+        let model_ids: BTreeSet<u64> = self.latest().bin.iter().map(|b| b.def.id).collect();
+        let kept: BTreeSet<u64> = model_ids
+            .difference(&gone.iter().copied().collect())
+            .copied()
+            .collect();
+        assert_eq!(left, kept, "papelera tras purgar (h={})", r.horizon);
+        assert_eq!(r.tables, gone.len(), "tablas purgadas (h={})", r.horizon);
+        if !gone.is_empty() {
+            let ts = self.db().txn_manager().last_commit();
+            let next = without(self.latest(), &gone);
+            self.history.push((ts, next));
+        }
+        self.t.purges += 1;
+        self.t.purged_tables += gone.len() as u64;
+        Ok(())
+    }
+
+    /// Aborta todas las sesiones, purga todo y comprueba que no queda ninguna versión ni
+    /// nada en la papelera, y que cada página está en un árbol vivo o en la lista libre.
+    fn full_check(&mut self) -> Result<(), TxnError> {
+        for i in 0..self.sessions.len() {
+            if let Some(txn) = self.sessions[i].txn {
+                self.db().rollback(txn).map_err(unwrap_txn)?;
+            }
+            self.sessions[i].clear();
+        }
+        self.purge_all()?;
+        let db = self.db();
+        let txn = db.begin().map_err(unwrap_txn)?;
+        assert_eq!(db.recycle_bin(txn).map_err(unwrap_txn)?, vec![], "papelera");
+        let mut roots = vec![CATALOG_ROOT, STATUS_ROOT, VERSIONS_ROOT];
+        for (schema, name) in db.tables(txn).map_err(unwrap_txn)? {
+            let d = db.table(txn, &schema, &name).map_err(unwrap_txn)?;
+            roots.extend(
+                std::iter::once(&d.primary)
+                    .chain(&d.secondary)
+                    .map(|i| i.root),
+            );
+        }
+        db.rollback(txn).map_err(unwrap_txn)?;
+        let tm = db.txn_manager();
+        assert_eq!(tm.residue()?, (0, 0), "versiones sin purgar");
+        for &root in &roots[3..] {
+            assert!(tm.fully_purged(root)?, "tabla {root:?} sin limpiar");
+        }
+        let store = tm.store_mut();
+        let mut owner: BTreeMap<PageId, PageId> = BTreeMap::new();
+        for root in roots {
+            let tree = BTree::open(store, root);
+            for p in tree.pages(store)? {
+                if let Some(prev) = owner.insert(p, root) {
+                    panic!("{p:?} está en los árboles {prev:?} y {root:?}");
+                }
+            }
+        }
+        for &p in store.free_pages() {
+            if let Some(prev) = owner.insert(p, PageId::new(0, 1)) {
+                panic!("{p:?} está libre y en el árbol {prev:?}");
+            }
+        }
+        let all: BTreeSet<PageId> = (1..=store.high_water(0))
+            .map(|n| PageId::new(0, n))
+            .collect();
+        let seen: BTreeSet<PageId> = owner.keys().copied().collect();
+        assert_eq!(
+            all.difference(&seen).collect::<Vec<_>>(),
+            Vec::<&PageId>::new(),
+            "páginas perdidas"
+        );
+        assert!(seen.is_subset(&all), "páginas por encima del máximo");
+        self.t.full_checks += 1;
+        Ok(())
+    }
+
+    /// Purga hasta el último commit sin sesiones vivas: la papelera queda vacía.
+    fn purge_all(&mut self) -> Result<(), TxnError> {
+        let r = match self.db().purge_to(Ts::MAX) {
+            Ok(r) => r,
+            Err(e) => {
+                let mut next = self.latest().clone();
+                if !next.bin.is_empty() {
+                    let gone: Vec<u64> = next.bin.drain(..).map(|b| b.def.id).collect();
+                    for id in gone {
+                        next.rows.remove(&id);
+                    }
+                    self.ambiguous = Some((next, None));
+                }
+                return Err(unwrap_txn(e));
+            }
+        };
+        let n = self.latest().bin.len();
+        assert_eq!(r.tables, n, "purga total");
+        if n > 0 {
+            let ts = self.db().txn_manager().last_commit();
+            let mut next = self.latest().clone();
+            for b in std::mem::take(&mut next.bin) {
+                next.rows.remove(&b.def.id);
+            }
+            self.history.push((ts, next));
+        }
+        self.t.purges += 1;
+        self.t.purged_tables += n as u64;
+        Ok(())
+    }
+
+    /// Si un `Dup` lo causan dos textos distintos que `utf8mb4_0900_ai_ci` iguala.
+    fn ai_ci_clash(&self, i: usize, op: &Op) -> bool {
+        let (Op::Insert(n, vals) | Op::Update(n, _, vals)) = op else {
+            return false;
+        };
+        let Some(s) = self.schema(i, n) else {
+            return false;
+        };
+        let rows = self.latest_rows(i, s.id);
+        s.visible().zip(vals).any(|((p, c), v)| {
+            c.ty == AI_CI
+                && rows.values().any(|r| {
+                    let old = s.render_phys(r);
+                    matches!((&old[p], v), (Value::Bytes(a), Value::Bytes(b)) if a != b
+                        && kabi_types::uca::equal(
+                            std::str::from_utf8(a).unwrap_or(""),
+                            std::str::from_utf8(b).unwrap_or("")))
+                })
+        })
     }
 }
 
@@ -1315,15 +1894,15 @@ fn unique_clash(
     if !idx.unique || idx.cols.iter().any(|&(p, _)| phys[p] == Value::Null) {
         return None;
     }
-    let t = tuple(&idx.cols, phys);
+    let t = tuple(s, &idx.cols, phys);
     if let Some((_, old_phys)) = old {
         let old_null = idx.cols.iter().any(|&(p, _)| old_phys[p] == Value::Null);
-        if !old_null && tuple(&idx.cols, old_phys) == t {
+        if !old_null && tuple(s, &idx.cols, old_phys) == t {
             return None;
         }
     }
     let clash = rows.iter().any(|(rid, r)| {
-        old.is_none_or(|(o, _)| o != rid) && tuple(&idx.cols, &s.render_phys(r)) == t
+        old.is_none_or(|(o, _)| o != rid) && tuple(s, &idx.cols, &s.render_phys(r)) == t
     });
     clash.then(|| format!("Dup({})", idx.name))
 }
@@ -1360,7 +1939,7 @@ fn canon(s: &MSchema, rid: &RowId) -> RowId {
             for (&(p, _), kv) in s.pk.iter().zip(k) {
                 phys[p] = s.cols[p].ty.coerce(&k_value(kv)).expect("validada");
             }
-            RowId::Pk(tuple(&s.pk, &phys))
+            RowId::Pk(tuple(s, &s.pk, &phys))
         }
     }
 }
@@ -1399,4 +1978,16 @@ fn catalog_and_rows_are_consistent_and_durable() {
     }
     println!("{total:#?}");
     assert!(total.ddl > 0 && total.dml > 0 && total.reads > 0);
+    if seeds().len() >= 64 {
+        assert!(total.undrops > 0 && total.renamed_undrops > 0, "sin UNDROP");
+        assert!(total.schema_drops > 0, "sin DROP DATABASE");
+        assert!(
+            total.purged_tables > 0 && total.full_checks > 0,
+            "sin purga"
+        );
+        assert!(
+            total.ai_ci_duplicates > 0,
+            "sin duplicados por intercalación"
+        );
+    }
 }

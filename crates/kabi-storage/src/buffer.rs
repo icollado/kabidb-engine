@@ -127,6 +127,9 @@ struct Frame {
     /// Hijas cuyo *swip* en esta página está swizzleado.
     hot_children: u32,
     root: bool,
+    /// Página suelta, sin madre ni raíz (desbordamiento): mientras nadie la fija está
+    /// en la etapa de enfriamiento.
+    detached: bool,
     /// Generación de la entrada vigente en la cola de enfriamiento.
     generation: u64,
 }
@@ -142,6 +145,8 @@ pub struct BufferManager<D> {
     free: Vec<u32>,
     used: usize,
     roots: BTreeMap<PageId, FrameId>,
+    /// Páginas sueltas fijadas.
+    detached: BTreeMap<PageId, FrameId>,
     cooling: BTreeMap<PageId, FrameId>,
     cooling_queue: VecDeque<(FrameId, u64)>,
     cooling_bytes: usize,
@@ -170,6 +175,7 @@ impl<D: Disk> BufferManager<D> {
             free: Vec::new(),
             used: 0,
             roots: BTreeMap::new(),
+            detached: BTreeMap::new(),
             cooling: BTreeMap::new(),
             cooling_queue: VecDeque::new(),
             cooling_bytes: 0,
@@ -240,7 +246,9 @@ impl<D: Disk> BufferManager<D> {
         self.check_alive()?;
         assert!(pid.class() < self.cfg.classes, "clase sin disco");
         assert!(
-            !self.roots.contains_key(&pid) && !self.cooling.contains_key(&pid),
+            !self.roots.contains_key(&pid)
+                && !self.cooling.contains_key(&pid)
+                && !self.detached.contains_key(&pid),
             "{pid:?} ya está en memoria"
         );
         let size = self.page_size(pid.class());
@@ -256,6 +264,7 @@ impl<D: Disk> BufferManager<D> {
             parent: None,
             hot_children: 0,
             root: false,
+            detached: false,
             generation: 0,
         }))
     }
@@ -320,11 +329,74 @@ impl<D: Disk> BufferManager<D> {
         let frame = self.frame_mut(f);
         assert!(frame.fixes > 0, "unfix de un marco sin fijar");
         assert!(
-            frame.root || frame.parent.is_some(),
+            frame.root || frame.parent.is_some() || frame.detached,
             "página {:?} soltada sin madre ni raíz",
             frame.pid
         );
         frame.fixes -= 1;
+        if frame.detached && frame.fixes == 0 {
+            self.cool_detached(f);
+        }
+    }
+
+    /// Crea en memoria la página suelta `pid` (sin *swips*), vacía, sucia y fijada. Las
+    /// páginas sueltas no cuelgan de ninguna madre: sirven para el desbordamiento de
+    /// valores grandes. Al soltarla pasa directamente a la etapa de enfriamiento.
+    pub fn create_detached(&mut self, pid: PageId, lsn: Lsn) -> Result<FrameId> {
+        let f = self.create(pid, 0, lsn)?;
+        self.frame_mut(f).detached = true;
+        self.detached.insert(pid, f);
+        Ok(f)
+    }
+
+    /// Fija la página suelta `pid`, leyéndola de disco si hace falta.
+    pub fn fix_detached(&mut self, pid: PageId) -> Result<FrameId> {
+        self.check_alive()?;
+        assert!(!self.roots.contains_key(&pid), "{pid:?} es una raíz");
+        if let Some(&f) = self.detached.get(&pid) {
+            self.frame_mut(f).fixes += 1;
+            return Ok(f);
+        }
+        let f = match self.cooling.remove(&pid) {
+            Some(f) => {
+                self.stats.reheated += 1;
+                let size = self.frame(f).buf.len();
+                self.cooling_bytes -= size;
+                let frame = self.frame_mut(f);
+                assert!(frame.detached, "{pid:?} no es una página suelta");
+                frame.state = State::Hot;
+                frame.fixes += 1;
+                f
+            }
+            None => {
+                let f = self.load(pid, None)?;
+                self.frame_mut(f).detached = true;
+                f
+            }
+        };
+        self.detached.insert(pid, f);
+        Ok(f)
+    }
+
+    /// Descarta sin escribirla una raíz o una página suelta fijada una sola vez y sin
+    /// hijas en memoria: la página se ha liberado y su contenido ya no importa.
+    pub fn discard(&mut self, f: FrameId) {
+        let frame = self.frame(f);
+        assert!(
+            frame.fixes == 1 && frame.hot_children == 0,
+            "la página está en uso"
+        );
+        assert!(
+            frame.root || frame.detached,
+            "solo raíces o páginas sueltas"
+        );
+        let (pid, root) = (frame.pid, frame.root);
+        if root {
+            self.roots.remove(&pid);
+        } else {
+            self.detached.remove(&pid);
+        }
+        self.release(f);
     }
 
     /// Enlaza `child`, recién creada y fijada, en el *swip* vacío `slot` de `parent`.
@@ -387,6 +459,45 @@ impl<D: Disk> BufferManager<D> {
         }
     }
 
+    /// `parent` toma el contenido entero de `child`, su única hija (en el *swip* 0),
+    /// *swips* incluidos, y `child` se descarta sin escribirla. Ambas deben estar
+    /// fijadas; `child` una sola vez. Sirve para que la raíz de un árbol absorba a su
+    /// única hija sin cambiar de `PageId`.
+    pub fn absorb_child(&mut self, parent: FrameId, child: FrameId, lsn: Lsn) {
+        assert_eq!(
+            self.swip(parent, 0),
+            HOT | u64::from(child.0),
+            "no es la hija del swip 0"
+        );
+        assert_eq!(
+            self.frame(parent).hot_children,
+            1,
+            "la madre tiene más hijas"
+        );
+        let c = self.frame(child);
+        assert_eq!(c.fixes, 1, "la hija está en uso");
+        let mut buf = c.buf.clone();
+        let hot = c.hot_children;
+        let n = page::swip_count(&buf);
+        for s in 0..n {
+            let raw = page::get_u64(&buf, page::swip_at(s));
+            if raw & HOT != 0 {
+                self.frame_mut(FrameId((raw & !HOT) as u32)).parent = Some((parent, s));
+            }
+        }
+        self.mark_dirty(parent, lsn);
+        let p = self.frame_mut(parent);
+        page::put_u64(&mut buf, 4, p.pid.raw());
+        page::set_lsn(&mut buf, lsn);
+        p.buf = buf;
+        p.hot_children = hot;
+        let c = self.frame_mut(child);
+        c.hot_children = 0;
+        c.parent = None;
+        c.fixes = 0;
+        self.release(child);
+    }
+
     /// Vacía la página y le da `swips` *swips*. Todos sus *swips* deben estar vacíos.
     pub fn reformat(&mut self, f: FrameId, swips: u16, lsn: Lsn) {
         let n = self.swip_count(f);
@@ -399,6 +510,42 @@ impl<D: Disk> BufferManager<D> {
         let pid = frame.pid;
         frame.buf.fill(0);
         page::format(&mut frame.buf, pid, swips, lsn);
+    }
+
+    /// Descarta sin escribirlos los marcos de las páginas `pids` que estén en memoria
+    /// (páginas liberadas). Ninguna puede estar fijada, y una página caliente solo puede
+    /// colgar de otra del mismo conjunto.
+    pub fn discard_pages(&mut self, pids: &std::collections::BTreeSet<PageId>) {
+        let victims: Vec<FrameId> = (0..self.frames.len() as u32)
+            .map(FrameId)
+            .filter(|&f| {
+                self.frames[f.0 as usize]
+                    .as_ref()
+                    .is_some_and(|fr| pids.contains(&fr.pid))
+            })
+            .collect();
+        for &f in &victims {
+            let frame = self.frame(f);
+            assert_eq!(frame.fixes, 0, "{:?} está fijada", frame.pid);
+            if let Some((parent, _)) = frame.parent {
+                assert!(
+                    pids.contains(&self.frame(parent).pid),
+                    "{:?} cuelga de una página que no se libera",
+                    frame.pid
+                );
+            }
+        }
+        for f in victims {
+            let frame = self.frame(f);
+            let (pid, root, detached) = (frame.pid, frame.root, frame.detached);
+            if root {
+                self.roots.remove(&pid);
+            }
+            if detached {
+                self.detached.remove(&pid);
+            }
+            self.release(f);
+        }
     }
 
     /// Copia de la página tal como iría a disco (con los *swips* desswizzleados), sin
@@ -592,6 +739,7 @@ impl<D: Disk> BufferManager<D> {
             parent: None,
             hot_children: 0,
             root: false,
+            detached: false,
             generation: 0,
         });
         if let Some((p, slot)) = parent {
@@ -722,6 +870,21 @@ impl<D: Disk> BufferManager<D> {
         let p = self.frame_mut(parent);
         p.hot_children -= 1;
         page::put_u64(&mut p.buf, page::swip_at(slot), pid.raw());
+        self.cooling.insert(pid, f);
+        self.cooling_queue.push_back((f, generation));
+        self.cooling_bytes += size;
+        self.stats.cooled += 1;
+    }
+
+    /// Una página suelta que nadie fija pasa a la etapa de enfriamiento.
+    fn cool_detached(&mut self, f: FrameId) {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        let frame = self.frame_mut(f);
+        frame.state = State::Cooling;
+        frame.generation = generation;
+        let (pid, size) = (frame.pid, frame.buf.len());
+        self.detached.remove(&pid);
         self.cooling.insert(pid, f);
         self.cooling_queue.push_back((f, generation));
         self.cooling_bytes += size;

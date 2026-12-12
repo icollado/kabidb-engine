@@ -14,10 +14,17 @@
 //!   invertidos si es negativo.
 //! - Bytes: cada `0x00` se escribe `0x00 0xFF` y el final es `0x00 0x01`. Las collations
 //!   binarias ordenan por bytes, así que basta.
+//! - Texto con `utf8mb4_0900_ai_ci`: los pesos primarios UCA (2 bytes cada uno, nunca
+//!   empiezan por `0x00`) y el final `0x00 0x00`. Cadenas iguales en la collation dan la
+//!   misma clave, así que un índice único las rechaza como duplicadas, como en MySQL.
+//!   La clave no permite recuperar el texto: el valor vive en la fila.
+//! - `DECIMAL`: su forma de ancho fijo (signo y BCD, ver [`crate::decimal`]).
+//! - `DATE`: año (2 bytes), mes y día. `DATETIME`: fecha y microsegundos del día
+//!   (5 bytes). `TIME` y `TIMESTAMP`: como los enteros con signo.
 //! - Orden descendente: el componente entero con los bits invertidos (los `NULL` quedan
 //!   al final, como en un `ORDER BY ... DESC` de MySQL).
 
-use crate::{ColumnType, Value};
+use crate::{Collation, ColumnType, Value};
 
 const NULL: u8 = 0x00;
 const NOT_NULL: u8 = 0x01;
@@ -30,9 +37,30 @@ pub fn encode(out: &mut Vec<u8>, ty: ColumnType, v: &Value, desc: bool) {
     let start = out.len();
     match v {
         Value::Null => out.push(NULL),
-        Value::Int(n) => {
+        Value::Int(n) | Value::Time(n) | Value::Timestamp(n) => {
             out.push(NOT_NULL);
             out.extend_from_slice(&((*n as u64) ^ (1 << 63)).to_be_bytes());
+        }
+        Value::Decimal(d) => {
+            out.push(NOT_NULL);
+            let ColumnType::Decimal { precision, .. } = ty else {
+                panic!("DECIMAL en una columna {ty:?}");
+            };
+            d.encode_fixed(precision, out);
+        }
+        Value::Date(d) => {
+            out.push(NOT_NULL);
+            put_date(out, *d);
+        }
+        Value::DateTime(dt) => {
+            out.push(NOT_NULL);
+            put_date(out, dt.date);
+            out.extend_from_slice(&dt.micros.to_be_bytes()[3..]);
+        }
+        Value::Bytes(b) if ty.collation() == Some(Collation::Utf8mb4AiCi) => {
+            out.push(NOT_NULL);
+            crate::uca::sort_key(std::str::from_utf8(b).expect("texto ya validado"), out);
+            out.extend_from_slice(&[0, 0]);
         }
         Value::UInt(n) => {
             debug_assert!(ty.is_unsigned());
@@ -66,6 +94,12 @@ pub fn encode(out: &mut Vec<u8>, ty: ColumnType, v: &Value, desc: bool) {
             *b = !*b;
         }
     }
+}
+
+fn put_date(out: &mut Vec<u8>, d: crate::Date) {
+    out.extend_from_slice(&d.year.to_be_bytes());
+    out.push(d.month);
+    out.push(d.day);
 }
 
 /// La menor clave mayor que todas las que empiezan por `prefix`, o `None` si no la hay
@@ -110,8 +144,29 @@ mod tests {
             (Value::UInt(x), Value::UInt(y)) => x.cmp(y),
             (Value::Double(x), Value::Double(y)) => x.partial_cmp(y).unwrap(),
             (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+            (Value::Decimal(x), Value::Decimal(y)) => {
+                let n =
+                    |d: &crate::Decimal| d.to_string().replace('.', "").parse::<i128>().unwrap();
+                n(x).cmp(&n(y))
+            }
+            (Value::Date(x), Value::Date(y)) => x.cmp(y),
+            (Value::DateTime(x), Value::DateTime(y)) => x.cmp(y),
+            (Value::Time(x), Value::Time(y)) => x.cmp(y),
             _ => panic!("tipos distintos"),
         }
+    }
+
+    /// Orden de dos textos en `utf8mb4_0900_ai_ci`: el de sus claves de orden UCA.
+    fn ai_ci_cmp(a: &Value, b: &Value) -> Ordering {
+        let k = |v: &Value| match v {
+            Value::Bytes(b) => {
+                let mut k = Vec::new();
+                crate::uca::sort_key(std::str::from_utf8(b).unwrap(), &mut k);
+                Some(k)
+            }
+            _ => None,
+        };
+        k(a).cmp(&k(b))
     }
 
     fn random_value(rng: &mut Rng, ty: ColumnType) -> Value {
@@ -135,6 +190,29 @@ mod tests {
                 2 => (rng.below(2001) as f64 - 1000.0) / 7.0,
                 _ => f64::from_bits(rng.next() >> 2) * if rng.below(2) == 0 { 1.0 } else { -1.0 },
             }),
+            ColumnType::Decimal { .. } => Value::Bytes(
+                format!("{}.{:03}", rng.below(2001) as i64 - 1000, rng.below(1000)).into_bytes(),
+            ),
+            ColumnType::Date => {
+                Value::Date(crate::Date::from_days(rng.below(3_000_000) as i64 - 700_000).unwrap())
+            }
+            ColumnType::DateTime { .. } => Value::DateTime(crate::DateTime {
+                date: crate::Date::from_days(rng.below(20) as i64).unwrap(),
+                micros: rng.below(crate::temporal::DAY_MICROS),
+            }),
+            ColumnType::Time { .. } => Value::Time(
+                rng.below(2 * crate::temporal::TIME_MAX as u64) as i64 - crate::temporal::TIME_MAX,
+            ),
+            ColumnType::VarChar { .. } => {
+                let len = rng.below(5) as usize;
+                let alphabet = ["a", "A", "á", "b", " ", "ß", "s", "\u{0}", "ñ", "一"];
+                Value::Bytes(
+                    (0..len)
+                        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                        .collect::<String>()
+                        .into_bytes(),
+                )
+            }
             _ => {
                 let len = rng.below(6) as usize;
                 // Muchos ceros y 0xFF para probar el escape.
@@ -150,19 +228,56 @@ mod tests {
     }
 
     #[test]
+    fn ai_ci_keys_use_collation_weights() {
+        let ty = ColumnType::VarChar {
+            len: 8,
+            collation: Collation::Utf8mb4AiCi,
+        };
+        let key = |s: &str| {
+            let mut out = Vec::new();
+            encode(&mut out, ty, &Value::Bytes(s.into()), false);
+            out
+        };
+        assert_eq!(key("a"), key("Á"));
+        assert_eq!(key("ss"), key("ß"));
+        assert_ne!(key("a"), key("a "), "NO PAD");
+        assert!(key("á") < key("B") && key("B") < key("c"));
+        assert!(
+            key("ab") > key("a"),
+            "el terminador ordena los prefijos primero"
+        );
+    }
+
+    #[test]
     fn byte_order_matches_sql_order() {
         let types = [
             ColumnType::BigInt { unsigned: false },
             ColumnType::BigInt { unsigned: true },
             ColumnType::Double,
             ColumnType::VarBinary { len: 10 },
+            ColumnType::Decimal {
+                precision: 10,
+                scale: 2,
+            },
+            ColumnType::Date,
+            ColumnType::DateTime { fsp: 6 },
+            ColumnType::Time { fsp: 3 },
+            ColumnType::VarChar {
+                len: 10,
+                collation: Collation::Utf8mb4AiCi,
+            },
         ];
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         for _ in 0..20_000 {
             // Clave compuesta de 1 a 3 componentes, cada uno ascendente o descendente.
             let n = 1 + rng.below(3) as usize;
             let cols: Vec<(ColumnType, bool)> = (0..n)
-                .map(|_| (types[rng.below(4) as usize], rng.below(2) == 0))
+                .map(|_| {
+                    (
+                        types[rng.below(types.len() as u64) as usize],
+                        rng.below(2) == 0,
+                    )
+                })
                 .collect();
             let a: Vec<Value> = cols
                 .iter()
@@ -175,8 +290,12 @@ mod tests {
             let expected = cols
                 .iter()
                 .zip(a.iter().zip(&b))
-                .map(|(&(_, desc), (x, y))| {
-                    let o = sql_cmp(x, y);
+                .map(|(&(t, desc), (x, y))| {
+                    let o = if matches!(t, ColumnType::VarChar { .. }) {
+                        ai_ci_cmp(x, y)
+                    } else {
+                        sql_cmp(x, y)
+                    };
                     if desc { o.reverse() } else { o }
                 })
                 .find(|o| o.is_ne())

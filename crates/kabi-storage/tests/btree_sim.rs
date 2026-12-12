@@ -14,17 +14,27 @@
 //! - tras una caída, el árbol contiene exactamente lo confirmado por el último `sync`
 //!   más un prefijo de las operaciones posteriores (nunca huecos ni cambios inventados);
 //! - la estructura del árbol es válida tras cada recuperación;
-//! - la recuperación nunca encuentra una página rota sin copia para rehacerla.
+//! - la recuperación nunca encuentra una página rota sin copia para rehacerla;
+//! - toda página hasta la más alta asignada está exactamente en un sitio: en el árbol
+//!   principal, en un árbol secundario o en la lista de libres (sin fugas ni páginas
+//!   libres y usadas a la vez), también tras cada caída.
+//!
+//! Los valores grandes desbordan a cadenas de páginas; los borrados por rangos fuerzan
+//! fusiones y que el árbol pierda niveles. Los árboles secundarios se crean junto con
+//! la entrada del árbol principal que guarda su raíz, y se liberan junto con su borrado,
+//! en un grupo atómico.
 //!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BTree, BufferConfig, Error, PageId, Store, TreeError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: usize = 3000;
 const SECTOR: usize = 64;
+/// Prefijo de las entradas que guardan la raíz de un árbol secundario.
+const SIDE: [u8; 4] = [0xFF; 4];
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -55,6 +65,10 @@ struct Totals {
     repaired: u64,
     lost_pending: u64,
     evicted: u64,
+    overflow_values: u64,
+    side_trees: u64,
+    freed_trees: u64,
+    max_free: u64,
 }
 
 impl Totals {
@@ -67,6 +81,10 @@ impl Totals {
         self.repaired += o.repaired;
         self.lost_pending += o.lost_pending;
         self.evicted += o.evicted;
+        self.overflow_values += o.overflow_values;
+        self.side_trees += o.side_trees;
+        self.freed_trees += o.freed_trees;
+        self.max_free = self.max_free.max(o.max_free);
     }
 }
 
@@ -126,14 +144,21 @@ impl Sim {
             1..=3 => k.extend(std::iter::repeat_n(b'x', (n % 17) as usize)),
             _ => {}
         }
+        k.truncate(self.tree.max_key());
         k
     }
 
     fn random_value(&mut self, klen: usize) -> Vec<u8> {
-        let room = self.tree.max_entry() - klen;
-        let len = match self.rng.below(10) {
-            0 => room,
-            1 => 0,
+        let room = self.tree.max_inline() - klen;
+        let len = match self.rng.below(20) {
+            0 | 1 => room,
+            2 => 0,
+            3 => {
+                self.t.overflow_values += 1;
+                self.rng
+                    .range(room as u64 + 1, self.cfg.base_page_size as u64 * 5)
+                    as usize
+            }
             _ => self.rng.below(room.min(48) as u64 + 1) as usize,
         };
         let b = self.rng.next_u64() as u8;
@@ -192,7 +217,77 @@ impl Sim {
                 .collect();
                 assert_eq!(got, expected, "scan");
             }
-            800..900 => {
+            800..830 => {
+                // Borrado por rango: vacía hojas enteras.
+                let lo = self.random_key();
+                let n = self.rng.range(1, 60) as usize;
+                let keys: Vec<Vec<u8>> = self
+                    .current
+                    .range(lo..)
+                    .take(n)
+                    .map(|(k, _)| k.clone())
+                    .filter(|k| !k.starts_with(&SIDE))
+                    .collect();
+                for k in keys {
+                    assert!(tree.delete(self.store(), &k)?);
+                    let op = Op::Del(k);
+                    apply(&mut self.current, &op);
+                    self.pending.push(op);
+                }
+            }
+            830..845 => {
+                // Árbol secundario nuevo, con su raíz guardada en el principal.
+                let id = self.rng.below(8) as u8;
+                let mut key = SIDE.to_vec();
+                key.push(id);
+                if self.current.contains_key(&key) {
+                    return Ok(());
+                }
+                let root = self.store().atomic(|s| {
+                    let side = BTree::create(s, 0)?;
+                    let root = side.root().raw().to_be_bytes().to_vec();
+                    tree.insert(s, &key, &root)?;
+                    Ok::<_, TreeError>(root)
+                })?;
+                self.t.side_trees += 1;
+                let op = Op::Put(key, root);
+                apply(&mut self.current, &op);
+                self.pending.push(op);
+            }
+            845..880 => {
+                // Escribe o borra en un árbol secundario (su contenido no se modela).
+                let sides = self.sides();
+                if sides.is_empty() {
+                    return Ok(());
+                }
+                let side = sides[self.rng.below(sides.len() as u64) as usize].1.clone();
+                let k = self.random_key();
+                if self.rng.chance(0.3) {
+                    side.delete(self.store(), &k)?;
+                } else {
+                    let v = self.random_value(k.len());
+                    side.insert(self.store(), &k, &v)?;
+                }
+            }
+            880..888 => {
+                // Libera un árbol secundario junto con la entrada que lo apunta.
+                let sides = self.sides();
+                if sides.is_empty() {
+                    return Ok(());
+                }
+                let (key, side) = sides[self.rng.below(sides.len() as u64) as usize].clone();
+                self.store().atomic(|s| {
+                    side.check(s)?;
+                    side.free(s)?;
+                    assert!(tree.delete(s, &key)?);
+                    Ok::<_, TreeError>(())
+                })?;
+                self.t.freed_trees += 1;
+                let op = Op::Del(key);
+                apply(&mut self.current, &op);
+                self.pending.push(op);
+            }
+            888..900 => {
                 self.store().sync()?;
                 self.commit();
             }
@@ -203,6 +298,7 @@ impl Sim {
             940..960 => {
                 let n = tree.check(self.store())?;
                 assert_eq!(n, self.current.len(), "número de entradas");
+                self.check_pages()?;
             }
             960..985 => {
                 let which = self.rng.below(4);
@@ -217,6 +313,57 @@ impl Sim {
             }
             _ => self.crash(),
         }
+        Ok(())
+    }
+
+    /// Árboles secundarios vivos según el árbol principal.
+    fn sides(&mut self) -> Vec<(Vec<u8>, BTree)> {
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = self
+            .current
+            .range(SIDE.to_vec()..)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(k, v)| {
+                let raw = u64::from_be_bytes(v.try_into().expect("raíz de 8 bytes"));
+                let root = PageId::from_raw(raw).expect("raíz válida");
+                (k, BTree::open(self.store(), root))
+            })
+            .collect()
+    }
+
+    /// Cada página hasta la más alta está en un solo sitio: un árbol o la lista de libres.
+    fn check_pages(&mut self) -> Result<(), TreeError> {
+        let tree = self.tree.clone();
+        let mut owner: BTreeMap<PageId, String> = BTreeMap::new();
+        let mut trees = vec![("principal".to_string(), tree)];
+        for (k, side) in self.sides() {
+            trees.push((format!("secundario {k:?}"), side));
+        }
+        for (name, t) in trees {
+            for p in t.pages(self.store())? {
+                if let Some(prev) = owner.insert(p, name.clone()) {
+                    panic!("{p:?} está en {prev} y en {name}");
+                }
+            }
+        }
+        let free: Vec<PageId> = self.store().free_pages().iter().copied().collect();
+        self.t.max_free = self.t.max_free.max(free.len() as u64);
+        for p in free {
+            if let Some(prev) = owner.insert(p, "libres".into()) {
+                panic!("{p:?} está libre y en {prev}");
+            }
+        }
+        let hw = self.store().high_water(0);
+        let all: BTreeSet<PageId> = (1..=hw).map(|n| PageId::new(0, n)).collect();
+        let seen: BTreeSet<PageId> = owner.keys().copied().collect();
+        let leaked: Vec<_> = all.difference(&seen).collect();
+        let beyond: Vec<_> = seen.difference(&all).collect();
+        assert!(
+            leaked.is_empty() && beyond.is_empty(),
+            "páginas perdidas {leaked:?}, por encima del máximo {beyond:?}"
+        );
         Ok(())
     }
 
@@ -273,17 +420,27 @@ impl Sim {
         self.t.lost_pending += (self.pending.len() - j) as u64;
         self.current = got;
         self.commit();
+        for (_, side) in self.sides() {
+            side.check(self.store())
+                .expect("check de un árbol secundario");
+        }
+        if let Err(e) = self.check_pages() {
+            panic!("contabilidad de páginas tras recuperar: {e}");
+        }
     }
 
     fn run(mut self) -> Totals {
-        for _ in 0..STEPS {
+        for _step in 0..STEPS {
+            if std::env::var("KABI_SIM_TRACE").is_ok() {
+                eprintln!("paso {_step}");
+            }
             if let Err(e) = self.step() {
                 match e {
                     TreeError::Buffer(Error::Io(_) | Error::Poisoned) => {
                         self.t.sync_failures += 1;
                         self.crash();
                     }
-                    e => panic!("error inesperado: {e}"),
+                    e => panic!("error inesperado: {e:?}"),
                 }
             }
         }
@@ -376,5 +533,6 @@ fn btree_survives_crashes() {
             total.repaired > 0,
             "ninguna página se restauró desde el doublewrite"
         );
+        assert!(total.overflow_values > 0 && total.freed_trees > 0 && total.max_free > 0);
     }
 }

@@ -31,6 +31,15 @@ de `kabi-env`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
 - En cada pieza de diseño, partir de la mejor estrategia conocida de Oracle, SQL Server,
   MySQL/InnoDB e IBM Db2 (y de la investigación reciente), y dejar escrito de dónde viene.
+- Diseñar la base de datos que Claude habría querido usar: errores que dicen qué pasó y
+  qué hacer, operaciones que se pueden reintentar o deshacer (papelera, `AS OF`,
+  `commit_ts` tras un commit dudoso), y nada que se pierda en silencio. Ver la sección
+  "La base de datos que Claude querría usar" del documento de diseño.
+- Ninguna página puede perderse: lo que se crea en una transacción se libera si aborta, y
+  las simulaciones comprueban que cada página está en un árbol vivo o en la lista libre.
+- `crates/kabi-types/src/uca_0900.bin` se genera con `tools/gen_uca.py` a partir de la
+  DUCET 9.0.0 (licencia de datos de Unicode, ver `NOTICE`); no se edita a mano.
+- No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.
 - Dependencias externas con licencia compatible con Apache 2.0 (MIT, Apache, BSD, ISC).

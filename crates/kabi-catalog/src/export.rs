@@ -277,6 +277,8 @@ fn int_bounds(ty: ColumnType) -> Option<(i128, i128)> {
 struct Ctx<'a> {
     t: &'a Target,
     warnings: Vec<String>,
+    /// Sentencias que deben ir antes de la tabla (collations de PostgreSQL).
+    prelude: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -353,6 +355,9 @@ impl Ctx<'_> {
             _ => Collation::Utf8mb4Bin,
         };
         let binary_collation = collation == Collation::Binary;
+        if collation == Collation::Utf8mb4AiCi {
+            return self.ai_ci_text(col, len, fixed);
+        }
         match t.engine {
             Engine::MySql | Engine::MariaDb => {
                 let coll = if t.engine == Engine::MariaDb {
@@ -507,6 +512,305 @@ impl Ctx<'_> {
         }
     }
 
+    /// Texto con `utf8mb4_0900_ai_ci` (UCA 9.0.0, nivel primario, NO PAD): la collation
+    /// más parecida de cada destino, y avisos de lo que cambia.
+    fn ai_ci_text(&mut self, col: &str, len: Option<u16>, fixed: bool) -> Mapped {
+        let t = self.t;
+        let m = |sql: String, indexable: bool| Mapped {
+            sql,
+            check: None,
+            indexable,
+        };
+        match t.engine {
+            Engine::MySql | Engine::MariaDb => {
+                let coll = match t.engine {
+                    Engine::MySql if t.at_least(8, 0) => "utf8mb4_0900_ai_ci",
+                    Engine::MariaDb if t.at_least(10, 10) => {
+                        self.warn(
+                            "MariaDB: utf8mb4_uca1400_nopad_ai_ci usa UCA 14.0; los caracteres                              añadidos a Unicode después de la 9.0 ordenan distinto"
+                                .into(),
+                        );
+                        "utf8mb4_uca1400_nopad_ai_ci"
+                    }
+                    Engine::MariaDb => {
+                        self.warn(format!(
+                            "MariaDB {}.{}: utf8mb4_unicode_520_nopad_ci usa UCA 5.2 y                              distingue algunos caracteres que utf8mb4_0900_ai_ci iguala",
+                            t.version.0, t.version.1
+                        ));
+                        "utf8mb4_unicode_520_nopad_ci"
+                    }
+                    _ if t.at_least(5, 7) => {
+                        self.warn(format!(
+                            "MySQL {}.{}: utf8mb4_unicode_520_ci usa UCA 5.2 e ignora los                              espacios finales (PAD SPACE)",
+                            t.version.0, t.version.1
+                        ));
+                        "utf8mb4_unicode_520_ci"
+                    }
+                    _ => {
+                        self.warn(format!(
+                            "MySQL {}.{}: utf8mb4_unicode_ci usa UCA 4.0 e ignora los                              espacios finales (PAD SPACE)",
+                            t.version.0, t.version.1
+                        ));
+                        "utf8mb4_unicode_ci"
+                    }
+                };
+                let base = match (len, fixed) {
+                    (Some(n), true) => format!("CHAR({n})"),
+                    (Some(n), false) => format!("VARCHAR({n})"),
+                    (None, _) => "TEXT".to_string(),
+                };
+                m(
+                    format!("{base} CHARACTER SET utf8mb4 COLLATE {coll}"),
+                    len.is_some(),
+                )
+            }
+            Engine::Oracle => {
+                self.warn(
+                    "Oracle trata la cadena vacía como NULL: una columna de texto NOT NULL                      rechazará ''"
+                        .into(),
+                );
+                let coll = if t.at_least(12, 2) {
+                    self.warn(
+                        "Oracle: COLLATE UCA0700_DUCET_AI (UCA 7.0) exige                          MAX_STRING_SIZE=EXTENDED"
+                            .into(),
+                    );
+                    " COLLATE UCA0700_DUCET_AI"
+                } else {
+                    self.warn(format!(
+                        "Oracle {}: sin collation por columna; '{col}' compara sin                          distinguir acentos ni mayúsculas solo con NLS_SORT=BINARY_AI y                          NLS_COMP=LINGUISTIC en la sesión",
+                        t.version.0
+                    ));
+                    ""
+                };
+                match len {
+                    Some(n) => {
+                        let name = if fixed { "CHAR" } else { "VARCHAR2" };
+                        m(format!("{name}({n} CHAR){coll}"), true)
+                    }
+                    None => m(format!("CLOB{coll}"), false),
+                }
+            }
+            Engine::SqlServer => {
+                self.warn(
+                    "SQL Server compara con relleno de espacios (PAD SPACE): 'a ' y 'a' son                      iguales"
+                        .into(),
+                );
+                if t.at_least(2019, 0) {
+                    let coll = "Latin1_General_100_CI_AI_SC_UTF8";
+                    let sql = match len {
+                        Some(n) if n as usize * 4 <= 8000 => {
+                            let name = if fixed { "CHAR" } else { "VARCHAR" };
+                            format!("{name}({}) COLLATE {coll}", n as usize * 4)
+                        }
+                        _ => format!("VARCHAR(MAX) COLLATE {coll}"),
+                    };
+                    m(sql, len.is_some_and(|n| n as usize * 4 <= 8000))
+                } else {
+                    let coll = "Latin1_General_100_CI_AI_SC";
+                    let sql = match len {
+                        Some(n) if n <= 4000 => {
+                            let name = if fixed { "NCHAR" } else { "NVARCHAR" };
+                            format!("{name}({n}) COLLATE {coll}")
+                        }
+                        _ => format!("NVARCHAR(MAX) COLLATE {coll}"),
+                    };
+                    m(sql, len.is_some_and(|n| n <= 4000))
+                }
+            }
+            Engine::Db2 => {
+                self.warn(
+                    "Db2: sin collation por columna; comparar sin acentos ni mayúsculas exige                      una base creada con COLLATE USING UCA500R1_S1 (UCA 5.0, nivel primario)"
+                        .into(),
+                );
+                match len {
+                    Some(n) => {
+                        let name = if fixed { "CHAR" } else { "VARCHAR" };
+                        m(format!("{name}({n} CODEUNITS32)"), true)
+                    }
+                    None => m("CLOB(64K)".into(), false),
+                }
+            }
+            Engine::PostgreSql => {
+                if t.at_least(12, 0) {
+                    let create = "CREATE COLLATION IF NOT EXISTS kabi_0900_ai_ci                                   (provider = icu, locale = 'und-u-ks-level1',                                   deterministic = false);"
+                        .to_string();
+                    if !self.prelude.contains(&create) {
+                        self.prelude.push(create);
+                    }
+                    self.warn(
+                        "PostgreSQL: la collation ICU no determinista kabi_0900_ai_ci usa la                          versión de UCA de la ICU instalada, y LIKE no la admite antes de la 18"
+                            .into(),
+                    );
+                    let base = match (len, fixed) {
+                        (Some(n), true) => format!("char({n})"),
+                        (Some(n), false) => format!("varchar({n})"),
+                        (None, _) => "text".to_string(),
+                    };
+                    m(format!("{base} COLLATE kabi_0900_ai_ci"), true)
+                } else {
+                    self.warn(format!(
+                        "PostgreSQL {}: sin collations no deterministas; '{col}' distingue                          mayúsculas y acentos",
+                        t.version.0
+                    ));
+                    let base = match (len, fixed) {
+                        (Some(n), true) => format!("char({n})"),
+                        (Some(n), false) => format!("varchar({n})"),
+                        (None, _) => "text".to_string(),
+                    };
+                    m(base, true)
+                }
+            }
+        }
+    }
+
+    fn decimal_type(&mut self, col: &str, p: u8, s: u8) -> Mapped {
+        let t = self.t;
+        let simple = |sql: String| Mapped {
+            sql,
+            check: None,
+            indexable: true,
+        };
+        match t.engine {
+            Engine::MySql | Engine::MariaDb => simple(format!("DECIMAL({p},{s})")),
+            Engine::PostgreSql => simple(format!("numeric({p},{s})")),
+            Engine::Oracle | Engine::SqlServer => {
+                let name = if t.engine == Engine::Oracle {
+                    "NUMBER"
+                } else {
+                    "DECIMAL"
+                };
+                if p <= 38 {
+                    simple(format!("{name}({p},{s})"))
+                } else {
+                    self.warn(format!(
+                        "{:?}: '{col}' DECIMAL({p},{s}) pasa de 38 dígitos: se declara                          {name}(38,{}) y pierde parte entera",
+                        t.engine,
+                        s.min(38)
+                    ));
+                    simple(format!("{name}(38,{})", s.min(38)))
+                }
+            }
+            Engine::Db2 => {
+                self.warn(
+                    "Db2 trunca los decimales sobrantes al guardar; MySQL los redondea".into(),
+                );
+                if p <= 31 {
+                    simple(format!("DECIMAL({p},{s})"))
+                } else {
+                    self.warn(format!(
+                        "Db2: '{col}' DECIMAL({p},{s}) pasa de 31 dígitos: se declara                          DECFLOAT(34){}",
+                        if p > 34 {
+                            ", que guarda solo 34 dígitos significativos"
+                        } else {
+                            ""
+                        }
+                    ));
+                    simple("DECFLOAT(34)".into())
+                }
+            }
+        }
+    }
+
+    fn temporal_type(&mut self, col: &str, ty: ColumnType) -> Mapped {
+        use ColumnType::*;
+        let t = self.t;
+        let q = t.quote(col);
+        let m = |sql: String, check: Option<String>| Mapped {
+            sql,
+            check,
+            indexable: true,
+        };
+        let fsp_of = |f: u8| {
+            if f > 0 {
+                format!("({f})")
+            } else {
+                String::new()
+            }
+        };
+        match (ty, t.engine) {
+            (Date, Engine::Oracle) => {
+                self.warn("Oracle: DATE guarda también la hora; se exige medianoche".into());
+                m("DATE".into(), Some(format!("{q} = TRUNC({q})")))
+            }
+            (Date, Engine::PostgreSql) => m("date".into(), None),
+            (Date, _) => m("DATE".into(), None),
+            (DateTime { fsp }, Engine::MySql) if fsp > 0 && !t.at_least(5, 6) => {
+                self.warn(format!(
+                    "MySQL {}.{} no guarda fracciones de segundo: '{col}' las pierde",
+                    t.version.0, t.version.1
+                ));
+                m("DATETIME".into(), None)
+            }
+            (DateTime { fsp }, Engine::MySql | Engine::MariaDb) => {
+                m(format!("DATETIME{}", fsp_of(fsp)), None)
+            }
+            (DateTime { fsp }, Engine::Oracle | Engine::Db2) => {
+                m(format!("TIMESTAMP({fsp})"), None)
+            }
+            (DateTime { fsp }, Engine::SqlServer) => m(format!("datetime2({fsp})"), None),
+            (DateTime { fsp }, Engine::PostgreSql) => m(format!("timestamp({fsp})"), None),
+            (Timestamp { fsp }, Engine::MySql | Engine::MariaDb) => {
+                m(format!("TIMESTAMP{}", fsp_of(fsp)), None)
+            }
+            (Timestamp { fsp }, Engine::Oracle) => {
+                m(format!("TIMESTAMP({fsp}) WITH LOCAL TIME ZONE"), None)
+            }
+            (Timestamp { fsp }, Engine::PostgreSql) => m(format!("timestamptz({fsp})"), None),
+            (Timestamp { fsp }, Engine::SqlServer) => {
+                self.warn(format!(
+                    "SQL Server: '{col}' es datetimeoffset: guarda el desfase de cada valor y                      no convierte a la zona de la sesión"
+                ));
+                m(format!("datetimeoffset({fsp})"), None)
+            }
+            (Timestamp { fsp }, _) => {
+                self.warn(format!(
+                    "Db2: '{col}' no tiene zona horaria: la aplicación debe guardar UTC"
+                ));
+                m(format!("TIMESTAMP({fsp})"), None)
+            }
+            (Time { fsp }, Engine::MySql | Engine::MariaDb) => {
+                m(format!("TIME{}", fsp_of(fsp)), None)
+            }
+            (Time { fsp }, Engine::Oracle) => m(
+                format!("INTERVAL DAY(2) TO SECOND({fsp})"),
+                Some(format!(
+                    "{q} BETWEEN INTERVAL '-34 22:59:59' DAY TO SECOND AND                      INTERVAL '34 22:59:59' DAY TO SECOND"
+                )),
+            ),
+            (Time { fsp }, Engine::PostgreSql) => m(
+                format!("interval({fsp})"),
+                Some(format!(
+                    "{q} BETWEEN interval '-838:59:59' AND interval '838:59:59'"
+                )),
+            ),
+            (Time { fsp }, Engine::SqlServer) => {
+                self.warn(format!(
+                    "SQL Server: time solo cubre 00:00:00 a 23:59:59; '{col}' no admite                      negativos ni más de 24 horas"
+                ));
+                m(format!("time({fsp})"), None)
+            }
+            (Time { fsp }, _) => {
+                self.warn(format!(
+                    "Db2: TIME solo cubre 00:00:00 a 24:00:00 sin fracciones; '{col}' no                      admite negativos, más de 24 horas ni {fsp} decimales"
+                ));
+                m("TIME".into(), None)
+            }
+            (Year, Engine::MySql | Engine::MariaDb) => m("YEAR".into(), None),
+            (Year, engine) => {
+                let sql = match engine {
+                    Engine::Oracle => "NUMBER(4)",
+                    Engine::PostgreSql => "smallint",
+                    _ => "SMALLINT",
+                };
+                m(
+                    sql.into(),
+                    Some(format!("{q} = 0 OR {q} BETWEEN 1901 AND 2155")),
+                )
+            }
+            _ => unreachable!("tipo no temporal"),
+        }
+    }
+
     fn binary_type(&mut self, col: &str, ty: ColumnType) -> Mapped {
         use ColumnType::*;
         let t = self.t;
@@ -598,6 +902,10 @@ impl Ctx<'_> {
             }),
             Char { .. } | VarChar { .. } | Text { .. } => self.text_type(col, ty),
             Binary { .. } | VarBinary { .. } | Blob => self.binary_type(col, ty),
+            Decimal { precision, scale } => self.decimal_type(col, precision, scale),
+            Date | DateTime { .. } | Timestamp { .. } | Time { .. } | Year => {
+                self.temporal_type(col, ty)
+            }
             _ => unreachable!("enteros tratados arriba"),
         }
     }
@@ -622,6 +930,63 @@ impl Ctx<'_> {
                     ""
                 };
                 format!("{prefix}'{s}'")
+            }
+            Value::Decimal(d) => d.to_string(),
+            Value::Date(d) => match t.engine {
+                Engine::Oracle | Engine::PostgreSql | Engine::MySql | Engine::MariaDb => {
+                    format!("DATE '{d}'")
+                }
+                Engine::SqlServer | Engine::Db2 => format!("'{d}'"),
+            },
+            Value::DateTime(dt) => {
+                let fsp = match ty {
+                    ColumnType::DateTime { fsp } => fsp,
+                    _ => 6,
+                };
+                let s = kabi_types::temporal::Shown(*dt, fsp).to_string();
+                match t.engine {
+                    Engine::SqlServer | Engine::Db2 => format!("'{s}'"),
+                    _ => format!("TIMESTAMP '{s}'"),
+                }
+            }
+            Value::Timestamp(n) => {
+                let fsp = match ty {
+                    ColumnType::Timestamp { fsp } => fsp,
+                    _ => 6,
+                };
+                let dt =
+                    kabi_types::DateTime::from_epoch_micros(*n).unwrap_or(kabi_types::DateTime {
+                        date: kabi_types::Date::ZERO,
+                        micros: 0,
+                    });
+                let s = kabi_types::temporal::Shown(dt, fsp).to_string();
+                match t.engine {
+                    Engine::PostgreSql | Engine::Oracle => format!("TIMESTAMP '{s} +00:00'"),
+                    Engine::SqlServer => format!("'{s} +00:00'"),
+                    Engine::MySql | Engine::MariaDb | Engine::Db2 => format!("'{s}'"),
+                }
+            }
+            Value::Time(n) => {
+                let fsp = match ty {
+                    ColumnType::Time { fsp } => fsp,
+                    _ => 6,
+                };
+                let s = kabi_types::temporal::ShownTime(*n, fsp).to_string();
+                match t.engine {
+                    Engine::PostgreSql => format!("interval '{s}'"),
+                    Engine::Oracle => {
+                        let secs = n.unsigned_abs() / 1_000_000;
+                        let sign = if *n < 0 { "-" } else { "" };
+                        format!(
+                            "INTERVAL '{sign}{} {:02}:{:02}:{:02}' DAY TO SECOND",
+                            secs / 86_400,
+                            secs / 3600 % 24,
+                            secs / 60 % 60,
+                            secs % 60
+                        )
+                    }
+                    _ => format!("'{s}'"),
+                }
             }
             Value::Bytes(b) => {
                 let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
@@ -649,6 +1014,7 @@ pub fn export_table(def: &TableDef, target: &Target, opts: &ExportOptions) -> Ex
     let mut cx = Ctx {
         t: target,
         warnings: Vec::new(),
+        prelude: Vec::new(),
     };
     let t = target;
     let max_id = t.max_identifier();
@@ -679,7 +1045,8 @@ pub fn export_table(def: &TableDef, target: &Target, opts: &ExportOptions) -> Ex
                 if t.at_least(8, 0) {
                     if t.version == (8, 0) {
                         cx.warn(format!(
-                            "MySQL 8.0: el DEFAULT de '{}' (TEXT/BLOB) es una expresión y                              exige la 8.0.13 o posterior",
+                            "MySQL 8.0: el DEFAULT de '{}' (TEXT/BLOB) es una expresión y \
+                             exige la 8.0.13 o posterior",
                             c.name
                         ));
                     }
@@ -936,7 +1303,8 @@ pub fn export_table(def: &TableDef, target: &Target, opts: &ExportOptions) -> Ex
             }
         }
     }
-    let mut statements = vec![create];
+    let mut statements = std::mem::take(&mut cx.prelude);
+    statements.push(create);
     statements.extend(after);
     Export {
         statements,
@@ -953,7 +1321,12 @@ pub fn export_tables<'a>(
     let mut out = Export::default();
     for d in defs {
         let e = export_table(d, target, opts);
-        out.statements.extend(e.statements);
+        for st in e.statements {
+            // Una collation creada por una tabla anterior no se repite.
+            if !(st.starts_with("CREATE COLLATION") && out.statements.contains(&st)) {
+                out.statements.push(st);
+            }
+        }
         for w in e.warnings {
             if !out.warnings.contains(&w) {
                 out.warnings.push(w);
@@ -1186,6 +1559,117 @@ mod tests {
         assert!(s.contains("char(120) COLLATE \"C\""), "{s}");
         assert!(p.warnings.iter().any(|w| w.contains("no cifra")));
         assert!(!p.warnings.iter().any(|w| w.contains("algún NULL")));
+    }
+
+    #[test]
+    fn decimals_dates_and_ai_ci() {
+        use kabi_types::{Date, Decimal};
+        let def = TableDef {
+            id: 9,
+            schema: "app".into(),
+            name: "facturas".into(),
+            columns: vec![
+                col("id", ColumnType::Int { unsigned: false }, false, None),
+                col(
+                    "importe",
+                    ColumnType::Decimal {
+                        precision: 40,
+                        scale: 2,
+                    },
+                    false,
+                    Some(Value::Decimal(Decimal::parse("0.00").unwrap())),
+                ),
+                col(
+                    "dia",
+                    ColumnType::Date,
+                    true,
+                    Some(Value::Date(Date::new(2024, 1, 31).unwrap())),
+                ),
+                col("creada", ColumnType::Timestamp { fsp: 3 }, true, None),
+                col("duracion", ColumnType::Time { fsp: 0 }, true, None),
+                col("anio", ColumnType::Year, true, None),
+                col(
+                    "cliente",
+                    ColumnType::VarChar {
+                        len: 50,
+                        collation: Collation::Utf8mb4AiCi,
+                    },
+                    false,
+                    None,
+                ),
+            ],
+            primary: Index {
+                id: 10,
+                name: "PRIMARY".into(),
+                root: PageId::new(0, 9),
+                created_by: 1,
+                unique: true,
+                columns: vec![(0, false)],
+            },
+            secondary: vec![],
+        };
+        let run = |target: &str| {
+            export_table(
+                &def,
+                &Target::parse(target).unwrap(),
+                &ExportOptions::default(),
+            )
+        };
+        let my = run("mysql:8.4");
+        let sql = my.script();
+        assert!(
+            sql.contains("DECIMAL(40,2) NOT NULL DEFAULT 0.00")
+                || sql.contains("DECIMAL(40,2) DEFAULT 0.00 NOT NULL"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("TIMESTAMP(3)") && sql.contains("YEAR"),
+            "{sql}"
+        );
+        assert!(sql.contains("COLLATE utf8mb4_0900_ai_ci"), "{sql}");
+        assert!(sql.contains("DATE '2024-01-31'"), "{sql}");
+        let old = run("mysql:5.7");
+        assert!(old.script().contains("utf8mb4_unicode_520_ci"));
+        assert!(old.warnings.iter().any(|w| w.contains("PAD SPACE")));
+
+        let ora = run("oracle:19c");
+        let sql = ora.script();
+        assert!(sql.contains("NUMBER(38,2)"), "{sql}");
+        assert!(
+            sql.contains("WITH LOCAL TIME ZONE") && sql.contains("INTERVAL DAY(2)"),
+            "{sql}"
+        );
+        assert!(sql.contains("COLLATE UCA0700_DUCET_AI"), "{sql}");
+        assert!(ora.warnings.iter().any(|w| w.contains("38 dígitos")));
+
+        let ss = run("sqlserver:2022");
+        let sql = ss.script();
+        assert!(
+            sql.contains("datetimeoffset(3)") && sql.contains("Latin1_General_100_CI_AI_SC_UTF8"),
+            "{sql}"
+        );
+
+        let db2 = run("db2:11.5");
+        assert!(db2.script().contains("DECFLOAT(34)"));
+        assert!(db2.warnings.iter().any(|w| w.contains("trunca")));
+
+        let pg = run("postgresql:16");
+        assert!(pg.statements[0].starts_with("CREATE COLLATION IF NOT EXISTS kabi_0900_ai_ci"));
+        assert!(pg.script().contains("timestamptz(3)") && pg.script().contains("numeric(40,2)"));
+        let both = export_tables(
+            [&def, &def],
+            &Target::parse("pg:16").unwrap(),
+            &ExportOptions::default(),
+        );
+        assert_eq!(
+            both.statements
+                .iter()
+                .filter(|s| s.starts_with("CREATE COLLATION"))
+                .count(),
+            1
+        );
+        let pg11 = run("postgresql:11");
+        assert!(!pg11.script().contains("CREATE COLLATION"));
     }
 
     #[test]

@@ -1,35 +1,50 @@
 //! Transacciones MVCC de un nodo.
 //!
-//! Ver la tabla "MVCC y transacciones: qué se toma de cada motor" del documento de
+//! Ver las tablas "MVCC y transacciones" y "Purga, espacio y tipos" del documento de
 //! diseño. En resumen:
 //!
 //! - **Versiones** (InnoDB, Oracle, SQL Server): la última versión de cada fila vive en el
-//!   B+tree de la tabla; al sobrescribirla, la anterior se guarda entera en el almacén de
-//!   versiones (otro B+tree, persistente y con log) y la nueva apunta a ella. La cadena va
-//!   de la versión más nueva a la más vieja.
+//!   B+tree de la tabla. La primera vez que una transacción escribe una fila deja en el
+//!   almacén de versiones (otro B+tree, persistente y con log) una entrada con la versión
+//!   anterior entera, o vacía si la fila no existía, y la nueva versión apunta a ella.
+//!   La cadena va de la versión más nueva a la más vieja.
+//! - **Conjunto de escritura persistente**: esas entradas, con clave `(txn, seq)`, son
+//!   también la lista de lo que tocó cada transacción (como el undo de InnoDB), igual que
+//!   las entradas de creación y borrado de árboles. Rollback, purga y recuperación las
+//!   recorren; no hace falta nada en memoria.
 //! - **Visibilidad** (Oracle SCN, HyPer): cada transacción confirmada recibe un timestamp
 //!   de commit; una instantánea es un timestamp de lectura. Una versión es visible si la
 //!   escribió la propia transacción o una confirmada con timestamp menor o igual.
-//! - **Estado** (SQL Server ADR): una tabla persistente guarda `txn → commit_ts` o
-//!   "abortada". Una transacción que no aparece en ella ni está viva se considera
-//!   abortada: tras una caída no hay fase de undo, la recuperación es instantánea.
+//! - **Estado** (SQL Server ADR): una tabla persistente guarda `txn → commit_ts`. Una
+//!   transacción que no aparece en ella ni está viva se considera abortada: tras una
+//!   caída no hay fase de undo, la recuperación es instantánea.
+//! - **Sellado** (*delayed block cleanout* de Oracle): la purga sustituye en cada versión
+//!   el identificador de la transacción por su timestamp de commit, y una versión
+//!   anterior se guarda ya sellada. Así el estado de una transacción purgada se puede
+//!   borrar.
 //! - **Rollback** (SQL Server ADR): las versiones abortadas se saltan al leer y se
-//!   revierten al escribir encima. Un `ROLLBACK` explícito las revierte en el momento.
+//!   revierten al escribir encima. Un `ROLLBACK` explícito y la purga las revierten.
+//! - **Purga** (purge de InnoDB, retención de undo de Oracle): por debajo del horizonte
+//!   (la instantánea más vieja viva y la retención pedida), se sellan las filas, se
+//!   borran las filas borradas, las versiones anteriores y el estado, y se liberan los
+//!   árboles borrados. Una lectura `AS OF` anterior al horizonte recibe
+//!   [`TxnError::SnapshotTooOld`] (el ORA-01555 de Oracle).
+//! - **Tiempo** (`SMON_SCN_TIME` de Oracle): los commits anotan, como mucho una vez por
+//!   segundo, qué timestamp corresponde a cada instante, para traducir una retención en
+//!   horas a un horizonte.
 //! - **Lecturas y escrituras** (InnoDB, obligado por MySQL): un `SELECT` lee la
 //!   instantánea sin bloquear; DML y `SELECT ... FOR UPDATE` bloquean la fila hasta el
 //!   commit y leen la última versión confirmada. Un conflicto espera ([`TxnError::Wait`]);
 //!   un interbloqueo aborta a la transacción que lo provoca ([`TxnError::Deadlock`]).
 //!
-//! Límites de este hito: sin purga de versiones antiguas, sin bloqueos de hueco
-//! (next-key) ni SERIALIZABLE, y la creación de un árbol no es transaccional: si la
-//! transacción que lo crea aborta, el árbol queda huérfano. Las raíces de los árboles del
-//! sistema son fijas, como el `bootstrap$` de Oracle o la página de arranque de SQL
-//! Server.
+//! Límites de este hito: sin bloqueos de hueco (next-key) ni SERIALIZABLE. Las raíces de
+//! los árboles del sistema son fijas, como el `bootstrap$` de Oracle o la página de
+//! arranque de SQL Server.
 
 use crate::TxnId;
 use crate::lock::{Acquire, LockManager, LockMode};
 use kabi_env::Disk;
-use kabi_storage::{BTree, PageId, Store, TreeError};
+use kabi_storage::{BTree, PageId, Store, TreeError, btree::MAX_VALUE};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -45,11 +60,22 @@ pub const VERSIONS_ROOT: PageId = PageId::new(0, 2);
 pub const META_SPACE: u64 = u64::MAX;
 
 const CLOCK_KEY: &[u8] = b"clock";
+const HORIZON_KEY: &[u8] = b"horizon";
+/// Prefijo de las muestras instante → timestamp en el árbol de estado.
+const TIME_PREFIX: u8 = b't';
+/// Intervalo mínimo entre muestras de tiempo, en milisegundos.
+const TIME_SAMPLE_MS: u64 = 1000;
 const CLOCK_BLOCK: u64 = 1024;
 const COMMITTED: u8 = 1;
-const ABORTED: u8 = 2;
 const TOMBSTONE: u8 = 1;
+/// El campo del escritor lleva el timestamp de commit, no el identificador.
+const STAMPED: u8 = 2;
 const REC_HDR: usize = 21;
+/// Tipos de entrada del almacén de versiones.
+const ENTRY_ROW: u8 = 1;
+const ENTRY_CREATE_TREE: u8 = 2;
+const ENTRY_DROP_TREE: u8 = 3;
+const ENTRY_FREE_TREE: u8 = 4;
 
 /// Errores de una operación transaccional.
 #[derive(Debug)]
@@ -60,6 +86,14 @@ pub enum TxnError {
     Deadlock,
     /// La transacción no existe o ya terminó.
     NotActive(TxnId),
+    /// La lectura pide un instante anterior al horizonte de purga: las versiones que
+    /// necesita ya no existen (el ORA-01555 de Oracle).
+    SnapshotTooOld {
+        /// Timestamp pedido.
+        asked: Ts,
+        /// Horizonte de purga actual.
+        horizon: Ts,
+    },
     /// Error del almacén. Si es de E/S, el nodo debe reiniciar y recuperar.
     Storage(TreeError),
 }
@@ -70,6 +104,10 @@ impl fmt::Display for TxnError {
             TxnError::Wait(h) => write!(f, "fila bloqueada por la transacción {h}"),
             TxnError::Deadlock => write!(f, "interbloqueo: transacción abortada"),
             TxnError::NotActive(t) => write!(f, "la transacción {t} no está activa"),
+            TxnError::SnapshotTooOld { asked, horizon } => write!(
+                f,
+                "instantánea demasiado antigua: se pidió {asked} y el horizonte de purga es {horizon}"
+            ),
             TxnError::Storage(e) => e.fmt(f),
         }
     }
@@ -107,6 +145,16 @@ pub struct TxnStats {
     pub chain_steps: u64,
     /// Versiones abortadas revertidas al escribir encima.
     pub reverted_on_write: u64,
+    /// Transacciones purgadas (confirmadas o abortadas).
+    pub purged_txns: u64,
+    /// Filas selladas con su timestamp de commit.
+    pub stamped: u64,
+    /// Filas borradas eliminadas por la purga.
+    pub tombstones_removed: u64,
+    /// Versiones abortadas revertidas por la purga.
+    pub reverted_by_purge: u64,
+    /// Árboles liberados (borrados confirmados o creados por transacciones abortadas).
+    pub trees_freed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,21 +169,35 @@ enum Status {
 struct Active {
     read_ts: Ts,
     next_seq: u32,
-    writes: Vec<(PageId, Vec<u8>)>,
+    /// Filas ya escritas por la transacción (para no duplicar su entrada).
+    written: std::collections::BTreeSet<(PageId, Vec<u8>)>,
 }
 
-/// Cabecera de una versión: borrado, quién la escribió y versión anterior.
+/// Quién escribió una versión.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// Transacción aún sin sellar.
+    Txn(TxnId),
+    /// Sellada: confirmada con este timestamp.
+    Committed(Ts),
+}
+
+/// Cabecera de una versión: borrado, quién la escribió y entrada con la versión anterior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Header {
     tombstone: bool,
-    writer: TxnId,
+    writer: Writer,
     roll: Option<(TxnId, u32)>,
 }
 
 fn encode_record(h: Header, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(REC_HDR + payload.len());
-    out.push(if h.tombstone { TOMBSTONE } else { 0 });
-    out.extend_from_slice(&h.writer.to_le_bytes());
+    let (flags, w) = match h.writer {
+        Writer::Txn(t) => (0, t),
+        Writer::Committed(ts) => (STAMPED, ts),
+    };
+    out.push(flags | if h.tombstone { TOMBSTONE } else { 0 });
+    out.extend_from_slice(&w.to_le_bytes());
     let (rt, rs) = h.roll.unwrap_or((0, 0));
     out.extend_from_slice(&rt.to_le_bytes());
     out.extend_from_slice(&rs.to_le_bytes());
@@ -147,17 +209,99 @@ fn decode_header(rec: &[u8]) -> Header {
     let u64_at = |at: usize| u64::from_le_bytes(rec[at..at + 8].try_into().expect("8"));
     let rt = u64_at(9);
     let rs = u32::from_le_bytes(rec[17..21].try_into().expect("4"));
+    let w = u64_at(1);
     Header {
         tombstone: rec[0] & TOMBSTONE != 0,
-        writer: u64_at(1),
+        writer: if rec[0] & STAMPED != 0 {
+            Writer::Committed(w)
+        } else {
+            Writer::Txn(w)
+        },
         roll: (rt != 0).then_some((rt, rs)),
     }
+}
+
+/// Cambia la cabecera de una versión conservando su contenido.
+fn with_header(rec: &[u8], h: Header) -> Vec<u8> {
+    encode_record(h, &rec[REC_HDR..])
 }
 
 fn version_key(txn: TxnId, seq: u32) -> Vec<u8> {
     let mut k = txn.to_be_bytes().to_vec();
     k.extend_from_slice(&seq.to_be_bytes());
     k
+}
+
+/// Entrada del almacén de versiones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Entry {
+    /// La transacción escribió `key` en `table`; `before` es la versión anterior.
+    Row {
+        table: PageId,
+        key: Vec<u8>,
+        before: Option<Vec<u8>>,
+    },
+    /// La transacción creó el árbol: se libera si aborta.
+    CreateTree(PageId),
+    /// La transacción borró el árbol: se libera cuando la purga la alcanza.
+    DropTree(PageId),
+    /// La transacción borró el árbol sin retención: se libera en la primera purga tras
+    /// el commit.
+    FreeTree(PageId),
+}
+
+fn encode_entry(e: &Entry) -> Vec<u8> {
+    let mut out = Vec::new();
+    match e {
+        Entry::Row { table, key, before } => {
+            out.push(ENTRY_ROW);
+            out.extend_from_slice(&table.raw().to_le_bytes());
+            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            out.extend_from_slice(key);
+            if let Some(b) = before {
+                out.push(1);
+                out.extend_from_slice(b);
+            } else {
+                out.push(0);
+            }
+        }
+        Entry::CreateTree(root) => {
+            out.push(ENTRY_CREATE_TREE);
+            out.extend_from_slice(&root.raw().to_le_bytes());
+        }
+        Entry::DropTree(root) => {
+            out.push(ENTRY_DROP_TREE);
+            out.extend_from_slice(&root.raw().to_le_bytes());
+        }
+        Entry::FreeTree(root) => {
+            out.push(ENTRY_FREE_TREE);
+            out.extend_from_slice(&root.raw().to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_entry(b: &[u8]) -> Entry {
+    let pid = |at: usize| {
+        PageId::from_raw(u64::from_le_bytes(b[at..at + 8].try_into().expect("8")))
+            .expect("raíz válida en el almacén de versiones")
+    };
+    match b[0] {
+        ENTRY_ROW => {
+            let kl = usize::from(u16::from_le_bytes([b[9], b[10]]));
+            let key = b[11..11 + kl].to_vec();
+            let before = (b[11 + kl] == 1).then(|| b[12 + kl..].to_vec());
+            Entry::Row {
+                table: pid(1),
+                key,
+                before,
+            }
+        }
+        ENTRY_CREATE_TREE => Entry::CreateTree(pid(1)),
+        ENTRY_DROP_TREE => Entry::DropTree(pid(1)),
+        ENTRY_FREE_TREE => Entry::FreeTree(pid(1)),
+        k => panic!("entrada de versiones desconocida: {k}"),
+    }
 }
 
 /// Gestor de transacciones de un nodo, dueño del almacén.
@@ -170,6 +314,9 @@ pub struct TxnManager<D> {
     clock: u64,
     reserved: u64,
     last_commit: Ts,
+    horizon: Ts,
+    now_ms: u64,
+    last_sample_ms: Option<u64>,
     active: BTreeMap<TxnId, Active>,
     finished: BTreeMap<TxnId, Status>,
     locks: LockManager,
@@ -185,7 +332,7 @@ impl<D: Disk> TxnManager<D> {
             (status.root(), versions.root()),
             (STATUS_ROOT, VERSIONS_ROOT)
         );
-        let mut m = Self::with(store, status, versions, 1);
+        let mut m = Self::with(store, status, versions, 1, 0);
         m.reserve()?;
         Ok(m)
     }
@@ -195,14 +342,16 @@ impl<D: Disk> TxnManager<D> {
     pub fn open(mut store: Store<D>) -> Result<Self> {
         let status = BTree::open(&store, STATUS_ROOT);
         let versions = BTree::open(&store, VERSIONS_ROOT);
+        let u64_of = |v: Vec<u8>| u64::from_le_bytes(v.as_slice().try_into().expect("u64"));
         let clock = status
             .get(&mut store, CLOCK_KEY)?
-            .map(|v| u64::from_le_bytes(v.as_slice().try_into().expect("reloj")))
+            .map(u64_of)
             .expect("almacén sin reloj: usar TxnManager::create");
-        Ok(Self::with(store, status, versions, clock))
+        let horizon = status.get(&mut store, HORIZON_KEY)?.map_or(0, u64_of);
+        Ok(Self::with(store, status, versions, clock, horizon))
     }
 
-    fn with(store: Store<D>, status: BTree, versions: BTree, clock: u64) -> Self {
+    fn with(store: Store<D>, status: BTree, versions: BTree, clock: u64, horizon: Ts) -> Self {
         Self {
             store,
             status,
@@ -212,6 +361,9 @@ impl<D: Disk> TxnManager<D> {
             reserved: clock,
             // Todo lo confirmado antes de una caída tiene timestamp menor que la reserva.
             last_commit: clock - 1,
+            horizon,
+            now_ms: 0,
+            last_sample_ms: None,
             active: BTreeMap::new(),
             finished: BTreeMap::new(),
             locks: LockManager::default(),
@@ -238,7 +390,34 @@ impl<D: Disk> TxnManager<D> {
         Ok(self.clock - 1)
     }
 
-    /// Crea una tabla vacía y devuelve su raíz. Es duradera al volver.
+    /// Informa del instante actual, en milisegundos (el gestor no lee relojes: es una
+    /// máquina de estados). Debe ser no decreciente.
+    pub fn set_now(&mut self, ms: u64) {
+        self.now_ms = self.now_ms.max(ms);
+    }
+
+    /// Mayor timestamp confirmado en o antes del instante `ms`, según las muestras que
+    /// guardan los commits (0 si no hay ninguna tan antigua).
+    pub fn ts_at(&mut self, ms: u64) -> Result<Ts> {
+        let samples = self.status.scan(
+            &mut self.store,
+            &[TIME_PREFIX],
+            Some(&[TIME_PREFIX + 1]),
+            usize::MAX,
+        )?;
+        let mut best = 0;
+        for (k, v) in samples {
+            let ts = u64::from_be_bytes(k[1..9].try_into().expect("ts"));
+            let at = u64::from_le_bytes(v.as_slice().try_into().expect("ms"));
+            if at <= ms {
+                best = best.max(ts);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Crea una tabla vacía fuera de toda transacción y devuelve su raíz. Es duradera al
+    /// volver. Para el catálogo, usar [`TxnManager::create_tree`].
     pub fn create_table(&mut self) -> Result<PageId> {
         let tree = BTree::create(&mut self.store, 0)?;
         self.store.sync()?;
@@ -247,15 +426,50 @@ impl<D: Disk> TxnManager<D> {
         Ok(root)
     }
 
-    /// `true` si una fila con esa clave y ese valor cabe en la tabla (y su versión
-    /// anterior, en el almacén de versiones).
+    /// Crea un árbol dentro de `txn`: si la transacción aborta, el árbol se libera. La
+    /// creación y su entrada van en una sola mini-transacción.
+    pub fn create_tree(&mut self, txn: TxnId) -> Result<PageId> {
+        self.check_active(txn)?;
+        let vk = self.next_version_key(txn);
+        let versions = self.versions.clone();
+        let root = self.store.atomic(|s| {
+            let tree = BTree::create(s, 0)?;
+            versions.insert(s, &vk, &encode_entry(&Entry::CreateTree(tree.root())))?;
+            Ok::<_, TreeError>(tree.root())
+        })?;
+        self.tables.insert(root, BTree::open(&self.store, root));
+        Ok(root)
+    }
+
+    /// Borra el árbol `root` dentro de `txn`. Con `retain`, sus páginas se liberan
+    /// cuando la purga alcanza el commit, y hasta entonces las lecturas `AS OF`
+    /// anteriores lo ven; sin `retain`, en la primera purga tras el commit. Quien llama
+    /// garantiza que nadie más lo usa (bloqueo de metadatos exclusivo) y, sin `retain`,
+    /// que todas las transacciones que escribieron en él ya se purgaron.
+    pub fn drop_tree(&mut self, txn: TxnId, root: PageId, retain: bool) -> Result<()> {
+        self.check_active(txn)?;
+        let vk = self.next_version_key(txn);
+        let e = if retain {
+            Entry::DropTree(root)
+        } else {
+            Entry::FreeTree(root)
+        };
+        self.versions
+            .insert(&mut self.store, &vk, &encode_entry(&e))?;
+        Ok(())
+    }
+
+    fn next_version_key(&mut self, txn: TxnId) -> Vec<u8> {
+        let a = self.active.get_mut(&txn).expect("activa");
+        let seq = a.next_seq;
+        a.next_seq += 1;
+        version_key(txn, seq)
+    }
+
+    /// `true` si una fila con esa clave y ese valor cabe en la tabla. Los valores grandes
+    /// desbordan; lo que limita es la clave.
     pub fn fits(&self, table: PageId, key_len: usize, value_len: usize) -> bool {
-        let tree = self.tree(table);
-        let rec = REC_HDR + value_len;
-        let version_key = 12;
-        key_len <= tree.max_key()
-            && key_len + rec <= tree.max_entry()
-            && version_key + rec <= self.versions.max_entry()
+        key_len <= self.tree(table).max_key() && value_len <= MAX_VALUE - REC_HDR - key_len - 16
     }
 
     /// Registra una tabla existente.
@@ -272,7 +486,7 @@ impl<D: Disk> TxnManager<D> {
             Active {
                 read_ts: self.last_commit,
                 next_seq: 1,
-                writes: Vec::new(),
+                written: Default::default(),
             },
         );
         Ok(id)
@@ -283,9 +497,25 @@ impl<D: Disk> TxnManager<D> {
         self.active.get(&txn).map(|a| a.read_ts)
     }
 
+    /// Timestamp de commit de `txn`, si se confirmó. Sirve para saber, tras un commit que
+    /// falló (un `fsync` que no volvió) y una caída, si la transacción quedó o no, sin
+    /// repetirla a ciegas. Responde `None` si abortó, si no llegó a confirmarse o si la
+    /// purga ya la olvidó (su commit es anterior al horizonte).
+    pub fn commit_ts(&mut self, txn: TxnId) -> Result<Option<Ts>> {
+        Ok(match self.txn_status(txn)? {
+            Status::Committed(ts) => Some(ts),
+            _ => None,
+        })
+    }
+
     /// Timestamp del último commit.
     pub fn last_commit(&self) -> Ts {
         self.last_commit
+    }
+
+    /// Horizonte de purga: las lecturas anteriores ya no son posibles.
+    pub fn horizon(&self) -> Ts {
+        self.horizon
     }
 
     /// Contadores de actividad.
@@ -315,6 +545,35 @@ impl<D: Disk> TxnManager<D> {
         Ok(n)
     }
 
+    /// Entradas del almacén de versiones y transacciones con estado guardado, para
+    /// comprobar que una purga completa no deja nada.
+    pub fn residue(&mut self) -> Result<(usize, usize)> {
+        let entries = self
+            .versions
+            .scan(&mut self.store, &[], None, usize::MAX)?
+            .len();
+        let statuses = self
+            .status
+            .scan(&mut self.store, &[], None, usize::MAX)?
+            .into_iter()
+            .filter(|(k, _)| k.len() == 8)
+            .count();
+        Ok((entries, statuses))
+    }
+
+    /// `true` si todas las filas físicas de `table` están selladas y ninguna es un
+    /// borrado: lo que debe quedar tras una purga completa sin transacciones vivas.
+    pub fn fully_purged(&mut self, table: PageId) -> Result<bool> {
+        let tree = self.tree(table);
+        Ok(tree
+            .scan(&mut self.store, &[], None, usize::MAX)?
+            .iter()
+            .all(|(_, rec)| {
+                let h = decode_header(rec);
+                !h.tombstone && matches!(h.writer, Writer::Committed(_))
+            }))
+    }
+
     fn tree(&self, table: PageId) -> BTree {
         self.tables
             .get(&table)
@@ -322,25 +581,31 @@ impl<D: Disk> TxnManager<D> {
             .unwrap_or_else(|| BTree::open(&self.store, table))
     }
 
-    fn status_of(&mut self, writer: TxnId, me: TxnId) -> Result<Status> {
-        if writer == me {
-            return Ok(Status::Mine);
-        }
-        if self.active.contains_key(&writer) {
+    /// Estado de una transacción según el árbol de estado (o la caché).
+    fn txn_status(&mut self, t: TxnId) -> Result<Status> {
+        if self.active.contains_key(&t) {
             return Ok(Status::Active);
         }
-        if let Some(s) = self.finished.get(&writer) {
+        if let Some(s) = self.finished.get(&t) {
             return Ok(*s);
         }
-        let s = match self.status.get(&mut self.store, &writer.to_be_bytes())? {
+        let s = match self.status.get(&mut self.store, &t.to_be_bytes())? {
             Some(v) if v[0] == COMMITTED => {
                 Status::Committed(u64::from_le_bytes(v[1..9].try_into().expect("ts")))
             }
             // Abortada, o viva cuando el nodo cayó: lo mismo.
             _ => Status::Aborted,
         };
-        self.finished.insert(writer, s);
+        self.finished.insert(t, s);
         Ok(s)
+    }
+
+    fn status_of(&mut self, writer: Writer, me: TxnId) -> Result<Status> {
+        match writer {
+            Writer::Committed(ts) => Ok(Status::Committed(ts)),
+            Writer::Txn(t) if t == me => Ok(Status::Mine),
+            Writer::Txn(t) => self.txn_status(t),
+        }
     }
 
     /// Versión visible de `key` para `me` con timestamp de lectura `read_ts`.
@@ -373,10 +638,21 @@ impl<D: Disk> TxnManager<D> {
                 return Ok(None);
             };
             self.stats.chain_steps += 1;
-            *rec = self
-                .versions
-                .get(&mut self.store, &version_key(t, s))?
-                .expect("cadena de versiones rota");
+            let Some(entry) = self.versions.get(&mut self.store, &version_key(t, s))? else {
+                // La purga ya se llevó la versión: solo le pasa a una lectura anterior al
+                // horizonte.
+                return Err(TxnError::SnapshotTooOld {
+                    asked: read_ts,
+                    horizon: self.horizon,
+                });
+            };
+            match decode_entry(&entry) {
+                Entry::Row {
+                    before: Some(b), ..
+                } => *rec = b,
+                Entry::Row { before: None, .. } => return Ok(None),
+                e => panic!("cadena de versiones apunta a {e:?}"),
+            }
         }
     }
 
@@ -404,6 +680,46 @@ impl<D: Disk> TxnManager<D> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let read_ts = self.check_active(txn)?;
         self.scan_at(txn, read_ts, table, lo, hi, limit)
+    }
+
+    /// Como [`TxnManager::scan`] pero con lo confirmado hasta el timestamp `ts` (lectura
+    /// `AS OF`, el Flashback Query de Oracle). Más las escrituras propias de `txn`.
+    pub fn scan_as_of(
+        &mut self,
+        txn: TxnId,
+        ts: Ts,
+        table: PageId,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.check_active(txn)?;
+        self.check_horizon(ts)?;
+        self.scan_at(txn, ts, table, lo, hi, limit)
+    }
+
+    /// Como [`TxnManager::get`] pero con lo confirmado hasta el timestamp `ts`.
+    pub fn get_as_of(
+        &mut self,
+        txn: TxnId,
+        ts: Ts,
+        table: PageId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        self.check_active(txn)?;
+        self.check_horizon(ts)?;
+        self.visible(table, key, txn, ts)
+    }
+
+    fn check_horizon(&self, ts: Ts) -> Result<()> {
+        if ts < self.horizon {
+            Err(TxnError::SnapshotTooOld {
+                asked: ts,
+                horizon: self.horizon,
+            })
+        } else {
+            Ok(())
+        }
     }
 
     fn scan_at(
@@ -451,12 +767,17 @@ impl<D: Disk> TxnManager<D> {
 
     /// `true` si la instantánea de `txn` ve lo que escribió `writer`: es ella misma o
     /// una transacción confirmada con timestamp menor o igual que el de lectura.
+    ///
+    /// `writer` debe ser la autora de algo que sigue en la última versión confirmada
+    /// (por ejemplo, la creadora de un índice del catálogo). Si no tiene estado, es que
+    /// confirmó y la purga ya la alcanzó: su commit está por debajo del horizonte y toda
+    /// instantánea viva la ve.
     pub fn sees(&mut self, txn: TxnId, writer: TxnId) -> Result<bool> {
         let read_ts = self.check_active(txn)?;
-        Ok(match self.status_of(writer, txn)? {
-            Status::Mine => true,
+        Ok(match self.status_of(Writer::Txn(writer), txn)? {
+            Status::Mine | Status::Aborted => true,
             Status::Committed(ts) => ts <= read_ts,
-            Status::Active | Status::Aborted => false,
+            Status::Active => false,
         })
     }
 
@@ -521,17 +842,30 @@ impl<D: Disk> TxnManager<D> {
 
     /// Quita la versión de cabeza (abortada) y restaura la anterior.
     fn revert_one(&mut self, table: PageId, key: &[u8], h: Header) -> Result<()> {
+        let (t, s) = h.roll.expect("versión abortada sin entrada");
+        let entry = self
+            .versions
+            .get(&mut self.store, &version_key(t, s))?
+            .expect("cadena de versiones rota");
+        let Entry::Row { before, .. } = decode_entry(&entry) else {
+            panic!("la cadena no apunta a una fila");
+        };
+        self.restore(table, key, before.as_deref())
+    }
+
+    /// Vuelve a poner `before` en cabeza de `key` (o borra la fila si no había versión
+    /// anterior). Un borrado ya sellado por debajo del horizonte no se restaura: la
+    /// purga de su autora ya pasó y nadie lo volvería a quitar.
+    fn restore(&mut self, table: PageId, key: &[u8], before: Option<&[u8]>) -> Result<()> {
         let tree = self.tree(table);
-        match h.roll {
-            None => {
+        let purged_tombstone = before.is_some_and(|b| {
+            let h = decode_header(b);
+            h.tombstone && matches!(h.writer, Writer::Committed(ts) if ts <= self.horizon)
+        });
+        match before {
+            Some(prev) if !purged_tombstone => tree.insert(&mut self.store, key, prev)?,
+            _ => {
                 tree.delete(&mut self.store, key)?;
-            }
-            Some((t, s)) => {
-                let prev = self
-                    .versions
-                    .get(&mut self.store, &version_key(t, s))?
-                    .expect("cadena de versiones rota");
-                tree.insert(&mut self.store, key, &prev)?;
             }
         }
         Ok(())
@@ -572,20 +906,35 @@ impl<D: Disk> TxnManager<D> {
         }
         let tree = self.tree(table);
         let roll = match &head {
-            Some(rec) if decode_header(rec).writer == txn => decode_header(rec).roll,
-            Some(rec) => {
-                let a = self.active.get_mut(&txn).expect("activa");
-                let seq = a.next_seq;
-                a.next_seq += 1;
+            Some(rec) if decode_header(rec).writer == Writer::Txn(txn) => decode_header(rec).roll,
+            _ => {
+                // Primera escritura de la fila: entrada con la versión anterior, sellada
+                // si su escritora ya confirmó.
+                let before = match &head {
+                    Some(rec) => {
+                        let mut h = decode_header(rec);
+                        if let Status::Committed(ts) = self.status_of(h.writer, txn)? {
+                            h.writer = Writer::Committed(ts);
+                        }
+                        Some(with_header(rec, h))
+                    }
+                    None => None,
+                };
+                let vk = self.next_version_key(txn);
+                let seq = u32::from_be_bytes(vk[8..12].try_into().expect("4"));
+                let entry = Entry::Row {
+                    table,
+                    key: key.to_vec(),
+                    before,
+                };
                 self.versions
-                    .insert(&mut self.store, &version_key(txn, seq), rec)?;
+                    .insert(&mut self.store, &vk, &encode_entry(&entry))?;
                 Some((txn, seq))
             }
-            None => None,
         };
         let header = Header {
             tombstone: payload.is_none(),
-            writer: txn,
+            writer: Writer::Txn(txn),
             roll,
         };
         tree.insert(
@@ -596,8 +945,8 @@ impl<D: Disk> TxnManager<D> {
         self.active
             .get_mut(&txn)
             .expect("activa")
-            .writes
-            .push((table, key.to_vec()));
+            .written
+            .insert((table, key.to_vec()));
         Ok(existed)
     }
 
@@ -616,7 +965,7 @@ impl<D: Disk> TxnManager<D> {
     /// sincronización falla, la transacción queda en duda hasta la recuperación.
     pub fn commit(&mut self, txn: TxnId) -> Result<Ts> {
         self.check_active(txn)?;
-        let has_writes = !self.active[&txn].writes.is_empty();
+        let has_writes = self.active[&txn].next_seq > 1;
         if !has_writes {
             self.active.remove(&txn);
             self.locks.release_all(txn);
@@ -627,6 +976,16 @@ impl<D: Disk> TxnManager<D> {
         v.extend_from_slice(&ts.to_le_bytes());
         self.status
             .insert(&mut self.store, &txn.to_be_bytes(), &v)?;
+        if self
+            .last_sample_ms
+            .is_none_or(|last| self.now_ms >= last + TIME_SAMPLE_MS)
+        {
+            let mut k = vec![TIME_PREFIX];
+            k.extend_from_slice(&ts.to_be_bytes());
+            self.status
+                .insert(&mut self.store, &k, &self.now_ms.to_le_bytes())?;
+            self.last_sample_ms = Some(self.now_ms);
+        }
         self.store.sync()?;
         self.last_commit = ts;
         self.active.remove(&txn);
@@ -636,33 +995,215 @@ impl<D: Disk> TxnManager<D> {
         Ok(ts)
     }
 
-    /// Aborta: marca la transacción, revierte sus filas y suelta sus bloqueos. La marca no
-    /// necesita `sync`: si se pierde, la transacción sigue contando como abortada.
+    /// Aborta: revierte sus filas, libera los árboles que creó, borra sus entradas y
+    /// suelta sus bloqueos. No guarda nada en la tabla de estado: una transacción sin
+    /// estado está abortada, y si la caída corta el rollback, la purga lo termina.
     pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
         let Some(a) = self.active.remove(&txn) else {
             return Err(TxnError::NotActive(txn));
         };
         self.finished.insert(txn, Status::Aborted);
         self.stats.rollbacks += 1;
-        let result = (|| {
-            if !a.writes.is_empty() {
-                self.status
-                    .insert(&mut self.store, &txn.to_be_bytes(), &[ABORTED])?;
-            }
-            for (table, key) in &a.writes {
-                let tree = self.tree(*table);
-                while let Some(rec) = tree.get(&mut self.store, key)? {
-                    let h = decode_header(&rec);
-                    if h.writer != txn {
-                        break;
-                    }
-                    self.revert_one(*table, key, h)?;
-                }
-            }
+        let result = if a.next_seq > 1 {
+            self.undo(txn)
+        } else {
             Ok(())
-        })();
+        };
         self.locks.release_all(txn);
         result
+    }
+
+    /// Entradas de `txn` en el almacén de versiones, en orden.
+    fn entries_of(&mut self, txn: TxnId) -> Result<Vec<(Vec<u8>, Entry)>> {
+        let lo = txn.to_be_bytes();
+        let hi = (txn + 1).to_be_bytes();
+        Ok(self
+            .versions
+            .scan(&mut self.store, &lo, Some(&hi), usize::MAX)?
+            .into_iter()
+            .map(|(k, v)| (k, decode_entry(&v)))
+            .collect())
+    }
+
+    /// Deshace una transacción abortada: primero las filas (revierte las que siguen
+    /// siendo suyas), después los árboles que creó. Cada paso se puede repetir tras
+    /// una caída.
+    fn undo(&mut self, txn: TxnId) -> Result<()> {
+        let entries = self.entries_of(txn)?;
+        for (vk, e) in &entries {
+            if let Entry::Row { table, key, before } = e {
+                let tree = self.tree(*table);
+                if let Some(rec) = tree.get(&mut self.store, key)? {
+                    if decode_header(&rec).writer == Writer::Txn(txn) {
+                        self.restore(*table, key, before.as_deref())?;
+                        self.stats.reverted_by_purge += 1;
+                    }
+                }
+                self.versions.delete(&mut self.store, vk)?;
+            }
+        }
+        for (vk, e) in &entries {
+            match e {
+                Entry::CreateTree(root) => self.free_tree_with(*root, vk)?,
+                Entry::DropTree(_) | Entry::FreeTree(_) => {
+                    self.versions.delete(&mut self.store, vk)?;
+                }
+                Entry::Row { .. } => {}
+            }
+        }
+        self.status.delete(&mut self.store, &txn.to_be_bytes())?;
+        Ok(())
+    }
+
+    /// Libera el árbol `root` y borra la entrada `vk` en una sola mini-transacción.
+    fn free_tree_with(&mut self, root: PageId, vk: &[u8]) -> Result<()> {
+        let versions = self.versions.clone();
+        let tree = BTree::open(&self.store, root);
+        self.store.atomic(|s| {
+            tree.free(s)?;
+            versions.delete(s, vk)?;
+            Ok::<_, TreeError>(())
+        })?;
+        self.tables.remove(&root);
+        self.stats.trees_freed += 1;
+        Ok(())
+    }
+
+    /// Instantánea más vieja viva (o el último commit si no hay ninguna).
+    pub fn oldest_snapshot(&self) -> Ts {
+        self.active
+            .values()
+            .map(|a| a.read_ts)
+            .min()
+            .unwrap_or(self.last_commit)
+    }
+
+    /// Purga hasta `upto` (recortado a la instantánea más vieja viva): ver la
+    /// documentación del módulo. Devuelve el horizonte resultante, que nunca retrocede.
+    ///
+    /// Primero se tratan las filas de todas las transacciones elegibles y después sus
+    /// árboles: una fila de una tabla borrada se escribió antes del commit del borrado
+    /// (el borrado exige un bloqueo exclusivo de metadatos), así que nunca se toca una
+    /// fila de un árbol ya liberado. Cada paso se puede repetir tras una caída.
+    pub fn purge(&mut self, upto: Ts) -> Result<Ts> {
+        let h = upto.min(self.oldest_snapshot()).min(self.last_commit);
+        if h > self.horizon {
+            self.status
+                .insert(&mut self.store, HORIZON_KEY, &h.to_le_bytes())?;
+            self.horizon = h;
+        }
+        let h = self.horizon;
+        let keys: Vec<Vec<u8>> = self
+            .versions
+            .scan(&mut self.store, &[], None, usize::MAX)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        // Las transacciones con entradas, y las que solo conservan su estado (una caída
+        // cortó su purga después de borrar las entradas).
+        let mut txns: std::collections::BTreeSet<TxnId> = keys
+            .iter()
+            .map(|k| u64::from_be_bytes(k[0..8].try_into().expect("8")))
+            .collect();
+        for (k, _) in self.status.scan(&mut self.store, &[], None, usize::MAX)? {
+            if k.len() == 8 {
+                txns.insert(u64::from_be_bytes(k[..].try_into().expect("8")));
+            }
+        }
+        let mut committed = Vec::new();
+        let mut immediate = Vec::new();
+        for t in txns {
+            match self.txn_status(t)? {
+                Status::Committed(ts) if ts <= h => committed.push((t, ts)),
+                Status::Committed(_) => immediate.push(t),
+                Status::Aborted => {
+                    self.undo(t)?;
+                    self.finished.remove(&t);
+                    self.stats.purged_txns += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut trees = Vec::new();
+        for &(t, ts) in &committed {
+            for (vk, e) in self.entries_of(t)? {
+                match e {
+                    Entry::Row { table, key, .. } => {
+                        self.cleanout(t, ts, table, &key)?;
+                        self.versions.delete(&mut self.store, &vk)?;
+                    }
+                    Entry::CreateTree(_) => {
+                        self.versions.delete(&mut self.store, &vk)?;
+                    }
+                    Entry::DropTree(root) | Entry::FreeTree(root) => trees.push((root, vk)),
+                }
+            }
+        }
+        // Árboles borrados sin retención por transacciones aún por encima del horizonte.
+        for t in immediate {
+            for (vk, e) in self.entries_of(t)? {
+                if let Entry::FreeTree(root) = e {
+                    trees.push((root, vk));
+                }
+            }
+        }
+        for (root, vk) in trees {
+            self.free_tree_with(root, &vk)?;
+        }
+        for &(t, _) in &committed {
+            self.status.delete(&mut self.store, &t.to_be_bytes())?;
+            self.finished.remove(&t);
+            self.stats.purged_txns += 1;
+        }
+        self.prune_time_samples(h)?;
+        Ok(h)
+    }
+
+    /// Sella la cabeza de `key` si la escribió `t`, o la elimina si es un borrado.
+    fn cleanout(&mut self, t: TxnId, ts: Ts, table: PageId, key: &[u8]) -> Result<()> {
+        let tree = self.tree(table);
+        let Some(rec) = tree.get(&mut self.store, key)? else {
+            return Ok(());
+        };
+        let mut h = decode_header(&rec);
+        // La cabeza es de `t` sin sellar, o ya sellada (una versión anterior sellada que
+        // un rollback volvió a poner en cabeza): el timestamp de commit es único.
+        if h.writer != Writer::Txn(t) && h.writer != Writer::Committed(ts) {
+            return Ok(());
+        }
+        if h.tombstone {
+            tree.delete(&mut self.store, key)?;
+            self.stats.tombstones_removed += 1;
+        } else if h.writer == Writer::Txn(t) {
+            // El puntero a la versión anterior se conserva: solo lo sigue una lectura
+            // anterior al horizonte, que así recibe SnapshotTooOld y no un resultado
+            // falso.
+            h.writer = Writer::Committed(ts);
+            tree.insert(&mut self.store, key, &with_header(&rec, h))?;
+            self.stats.stamped += 1;
+        }
+        Ok(())
+    }
+
+    /// Borra las muestras de tiempo por debajo del horizonte salvo la más reciente.
+    fn prune_time_samples(&mut self, h: Ts) -> Result<()> {
+        let samples = self.status.scan(
+            &mut self.store,
+            &[TIME_PREFIX],
+            Some(&[TIME_PREFIX + 1]),
+            usize::MAX,
+        )?;
+        let old: Vec<Vec<u8>> = samples
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| u64::from_be_bytes(k[1..9].try_into().expect("ts")) < h)
+            .collect();
+        if let Some((_, rest)) = old.split_last() {
+            for k in rest {
+                self.status.delete(&mut self.store, k)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -740,6 +1281,38 @@ mod tests {
         let s = m.begin().unwrap();
         assert_eq!(m.get(s, t, b"k").unwrap(), Some(b"2".to_vec()));
         assert_eq!(m.get(s, t, b"new").unwrap(), None);
+    }
+
+    #[test]
+    fn time_samples_map_instants_to_timestamps_and_survive_purge() {
+        let (mut m, t) = manager();
+        let mut at = Vec::new();
+        for (i, ms) in [1_000, 1_000 + TIME_SAMPLE_MS, 1_000 + 3 * TIME_SAMPLE_MS]
+            .into_iter()
+            .enumerate()
+        {
+            m.set_now(ms);
+            // El reloj nunca retrocede.
+            m.set_now(ms - 1);
+            let a = m.begin().unwrap();
+            m.put(a, t, &[i as u8], b"v").unwrap();
+            at.push((ms, m.commit(a).unwrap()));
+        }
+        assert_eq!(m.ts_at(999).unwrap(), 0, "antes de la primera muestra");
+        for &(ms, ts) in &at {
+            assert_eq!(m.ts_at(ms).unwrap(), ts);
+            assert_eq!(m.ts_at(ms + 1).unwrap(), ts);
+        }
+        // Un commit sin avanzar el intervalo no deja muestra: cuenta la anterior.
+        let a = m.begin().unwrap();
+        m.put(a, t, b"x", b"v").unwrap();
+        m.commit(a).unwrap();
+        assert_eq!(m.ts_at(at[2].0).unwrap(), at[2].1);
+        // La purga conserva la muestra más reciente bajo el horizonte.
+        let h = m.purge(at[2].1).unwrap();
+        assert_eq!(h, at[2].1);
+        assert_eq!(m.ts_at(u64::MAX).unwrap(), at[2].1);
+        assert_eq!(m.ts_at(at[2].0).unwrap(), at[2].1);
     }
 
     #[test]

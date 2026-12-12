@@ -5,7 +5,7 @@
 //! versión.
 
 use kabi_storage::PageId;
-use kabi_types::{Collation, ColumnType, Value};
+use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value};
 use std::collections::BTreeMap;
 
 /// Identificador de tabla o índice. Sale del reloj duradero y nunca se reutiliza.
@@ -254,6 +254,12 @@ fn put_type(w: &mut Vec<u8>, ty: ColumnType) {
         VarBinary { len } => (11, len, 0),
         Text { collation } => (12, 0, collation.id()),
         Blob => (13, 0, 0),
+        Decimal { precision, scale } => (14, precision.into(), scale.into()),
+        Date => (15, 0, 0),
+        DateTime { fsp } => (16, fsp.into(), 0),
+        Timestamp { fsp } => (17, fsp.into(), 0),
+        Time { fsp } => (18, fsp.into(), 0),
+        Year => (19, 0, 0),
     };
     w.push(tag);
     w.extend_from_slice(&a.to_le_bytes());
@@ -280,7 +286,34 @@ fn put_value(w: &mut Vec<u8>, v: &Value) {
             w.extend_from_slice(&(b.len() as u32).to_le_bytes());
             w.extend_from_slice(b);
         }
+        Value::Decimal(d) => {
+            w.push(5);
+            put_str(w, &d.to_string());
+        }
+        Value::Date(d) => {
+            w.push(6);
+            put_date(w, *d);
+        }
+        Value::DateTime(dt) => {
+            w.push(7);
+            put_date(w, dt.date);
+            w.extend_from_slice(&dt.micros.to_le_bytes());
+        }
+        Value::Time(n) => {
+            w.push(8);
+            w.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Timestamp(n) => {
+            w.push(9);
+            w.extend_from_slice(&n.to_le_bytes());
+        }
     }
+}
+
+fn put_date(w: &mut Vec<u8>, d: Date) {
+    w.extend_from_slice(&d.year.to_le_bytes());
+    w.push(d.month);
+    w.push(d.day);
 }
 
 fn put_index(w: &mut Vec<u8>, i: &Index) {
@@ -353,8 +386,30 @@ impl Reader<'_> {
             11 => VarBinary { len: a },
             12 => Text { collation: coll()? },
             13 => Blob,
+            14 => Decimal {
+                precision: u8::try_from(a).ok()?,
+                scale: u8::try_from(b).ok()?,
+            },
+            15 => Date,
+            16 => DateTime {
+                fsp: u8::try_from(a).ok()?,
+            },
+            17 => Timestamp {
+                fsp: u8::try_from(a).ok()?,
+            },
+            18 => Time {
+                fsp: u8::try_from(a).ok()?,
+            },
+            19 => Year,
             _ => return None,
         })
+        .filter(|t| t.is_valid())
+    }
+    fn date(&mut self) -> Option<Date> {
+        let year = self.u16()?;
+        let (month, day) = (self.u8()?, self.u8()?);
+        let d = Date { year, month, day };
+        (d == Date::ZERO || Date::new(year, month, day).is_some()).then_some(d)
     }
     fn value(&mut self) -> Option<Value> {
         Some(match self.u8()? {
@@ -366,6 +421,14 @@ impl Reader<'_> {
                 let n = self.u32()? as usize;
                 Value::Bytes(self.take(n)?.to_vec())
             }
+            5 => Value::Decimal(Decimal::parse(&self.str()?)?),
+            6 => Value::Date(self.date()?),
+            7 => Value::DateTime(DateTime {
+                date: self.date()?,
+                micros: self.u64()?,
+            }),
+            8 => Value::Time(self.u64()? as i64),
+            9 => Value::Timestamp(self.u64()? as i64),
             _ => return None,
         })
     }

@@ -10,12 +10,24 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
-> Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager, con log
-> de redo, doublewrite, checkpoints y recuperación tras caída; transacciones MVCC con
-> bloqueos de fila y detección de interbloqueos; y catálogo transaccional con tablas en
-> clúster, índices secundarios, `ADD`/`DROP COLUMN` instantáneos y exportación del DDL a
-> MySQL, MariaDB, Oracle, SQL Server, Db2 y PostgreSQL según versión y edición. La fase 0 (simulador, Raft
-> y buffer manager, cada uno con 100.000 semillas) está completa.
+> Estado: fase 1a en curso (nodo único). Hecho:
+>
+> - B+tree sobre el buffer manager, con log de redo, doublewrite, checkpoints y
+>   recuperación tras caída. Se reutiliza el espacio con lista de páginas libres y
+>   fusión de hojas, y los valores grandes van a páginas de desbordamiento.
+> - Transacciones MVCC con bloqueos de fila y detección de interbloqueos. Las versiones
+>   antiguas se purgan con un horizonte, y se puede leer en el pasado (`AS OF`).
+> - Catálogo transaccional:
+>   - esquemas, tablas en clúster e índices secundarios;
+>   - `ADD`/`DROP COLUMN` instantáneos y DDL transaccional;
+>   - papelera con `UNDROP` y purga por retención;
+>   - tipos `DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` y `YEAR`, y collation
+>     `utf8mb4_0900_ai_ci`;
+>   - exportación del DDL a MySQL, MariaDB, Oracle, SQL Server, Db2 y PostgreSQL según
+>     versión y edición.
+>
+> La fase 0 (simulador, Raft y buffer manager, cada uno con 100.000 semillas) está
+> completa.
 
 ## Crates
 
@@ -75,7 +87,11 @@ El B+tree se contrasta con un `BTreeMap` de referencia: inserciones, borrados, l
 y recorridos por rango con claves de longitud variable y páginas pequeñas para forzar
 árboles profundos, mezclados con `sync`, checkpoints, `fsync` fallidos y caídas en los
 cuatro discos (datos, doublewrite, log y control). Tras cada caída, el árbol debe
-contener lo confirmado más un prefijo de lo pendiente, con la estructura intacta.
+contener lo confirmado más un prefijo de lo pendiente, con la estructura intacta. Hay
+también valores grandes (en cadenas de páginas de desbordamiento), borrados por rango
+que fusionan hojas, y árboles que se crean y se liberan enteros. En cada comprobación,
+y tras cada caída, toda página debe estar en un árbol vivo o en la lista libre, nunca
+en los dos ni en ninguno.
 
 La durabilidad combina lo mejor de cada motor: redo ARIES con LSN por página (IBM Db2),
 mini-transacciones atómicas en el log y doublewrite para páginas rotas (InnoDB), y
@@ -91,6 +107,14 @@ Las transacciones (`kabi-txn`) se prueban con varias sesiones concurrentes inter
 al azar sobre pocas claves, con esperas, interbloqueos, `ROLLBACK`, checkpoints, `fsync`
 fallidos y caídas. Cada lectura se compara con el estado confirmado en su instantánea
 más las escrituras propias, y tras cada caída solo deben quedar los commits confirmados.
+También se prueban:
+
+- la purga y las lecturas `AS OF`, que por debajo del horizonte dan `SnapshotTooOld`;
+- los valores grandes;
+- los árboles creados y borrados dentro de transacciones.
+
+A veces, y tras la mitad de las caídas, se abortan todas las sesiones y se purga todo.
+Entonces no debe quedar ninguna versión, y ninguna página debe perderse.
 
 ```bash
 cargo test -p kabi-txn --test txn_sim
@@ -103,7 +127,14 @@ valores de dominios pequeños, para forzar claves duplicadas, y a veces incorrec
 modelo guarda cada fila con sus valores físicos y la presenta con la definición actual.
 Cada sentencia debe dar el resultado o el error que predice el modelo; los índices deben
 coincidir con sus filas (`verify`); y tras cada caída deben quedar el catálogo y las
-filas confirmados.
+filas confirmados. Además:
+
+- hay columnas `DECIMAL`, de fecha y hora, y texto con `utf8mb4_0900_ai_ci` (donde `a`
+  = `Á` y `ss` = `ß` chocan en una clave única);
+- `DROP TABLE` manda a la papelera, `UNDROP` recupera (a veces con otro nombre), y
+  `DROP DATABASE` y `CREATE DATABASE` se intercalan con lo demás;
+- la purga debe eliminar justo las tablas borradas hasta el horizonte, y al purgarlo
+  todo cada página vuelve a la lista libre.
 
 ```bash
 cargo test -p kabi-catalog --test catalog_sim
@@ -118,4 +149,6 @@ cifrado según la edición).
 
 ## Licencia
 
-Apache License 2.0. Consulta [LICENSE](LICENSE).
+Apache License 2.0. Consulta [LICENSE](LICENSE). La tabla de pesos de
+`utf8mb4_0900_ai_ci` se deriva de la DUCET 9.0.0 de Unicode, bajo la licencia de datos
+de Unicode; ver [NOTICE](NOTICE).

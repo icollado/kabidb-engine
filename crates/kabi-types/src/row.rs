@@ -1,7 +1,7 @@
 //! Formato de fila FixedVar (SQL Server), con acceso directo a cada columna.
 //!
 //! ```text
-//! ncols u16 | mapa de nulos (ncols bits) | columnas fijas | nvar u16 | fin de cada variable u16 × nvar | datos variables
+//! ncols u16 | mapa de nulos (ncols bits) | columnas fijas | nvar u16 | fin de cada variable u32 × nvar | datos variables
 //! ```
 //!
 //! Las columnas de longitud fija van en su sitio (la posición de cada una se deduce de
@@ -55,7 +55,7 @@ pub fn encode(cols: &[ColumnType], vals: &[Value]) -> Result<Vec<u8>, TypeError>
     let mut end = 0usize;
     for b in &var {
         end += b.len();
-        let e = u16::try_from(end).map_err(|_| TypeError::TooLong)?;
+        let e = u32::try_from(end).map_err(|_| TypeError::TooLong)?;
         out.extend_from_slice(&e.to_le_bytes());
     }
     for b in var {
@@ -68,6 +68,15 @@ fn put_fixed(out: &mut Vec<u8>, ty: ColumnType, w: usize, v: &Value) {
     let start = out.len();
     match v {
         Value::Null => out.resize(start + w, 0),
+        Value::Int(0) if ty == ColumnType::Year => out.push(0),
+        Value::Int(y) if ty == ColumnType::Year => out.push((y - 1900) as u8),
+        // Fechas y decimales: la misma forma que en las claves, sin la marca de nulo.
+        Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) => {
+            let mut k = Vec::new();
+            crate::key::encode(&mut k, ty, v, false);
+            out.extend_from_slice(&k[1..]);
+        }
+        Value::Time(n) | Value::Timestamp(n) => out.extend_from_slice(&n.to_le_bytes()),
         Value::Int(n) => out.extend_from_slice(&n.to_le_bytes()[..w]),
         Value::UInt(n) => out.extend_from_slice(&n.to_le_bytes()[..w]),
         Value::Double(x) if ty == ColumnType::Float => {
@@ -98,7 +107,7 @@ pub fn decode(cols: &[ColumnType], row: &[u8]) -> Result<Vec<Value>, CorruptRow>
             Some(w) => {
                 let b = r.take(w)?;
                 if !is_null(i) {
-                    out[i] = get_fixed(ty, b);
+                    out[i] = get_fixed(ty, b)?;
                 }
             }
             None => var_cols.push(i),
@@ -110,7 +119,7 @@ pub fn decode(cols: &[ColumnType], row: &[u8]) -> Result<Vec<Value>, CorruptRow>
     }
     let mut ends = Vec::with_capacity(nvar);
     for _ in 0..nvar {
-        ends.push(r.u16()? as usize);
+        ends.push(r.u32()? as usize);
     }
     let data = &row[r.at..];
     if ends.last().copied().unwrap_or(0) != data.len() {
@@ -131,9 +140,28 @@ pub fn decode(cols: &[ColumnType], row: &[u8]) -> Result<Vec<Value>, CorruptRow>
     Ok(out)
 }
 
-fn get_fixed(ty: ColumnType, b: &[u8]) -> Value {
+fn get_fixed(ty: ColumnType, b: &[u8]) -> Result<Value, CorruptRow> {
     use ColumnType::*;
-    match ty {
+    Ok(match ty {
+        Decimal { precision, scale } => {
+            Value::Decimal(crate::Decimal::decode_fixed(b, precision, scale).ok_or(CorruptRow)?)
+        }
+        Date => Value::Date(date_at(b)?),
+        DateTime { .. } => {
+            let mut m = [0u8; 8];
+            m[3..].copy_from_slice(&b[4..9]);
+            let micros = u64::from_be_bytes(m);
+            if micros >= crate::temporal::DAY_MICROS {
+                return Err(CorruptRow);
+            }
+            Value::DateTime(crate::DateTime {
+                date: date_at(b)?,
+                micros,
+            })
+        }
+        Time { .. } => Value::Time(i64::from_le_bytes(b.try_into().expect("8"))),
+        Timestamp { .. } => Value::Timestamp(i64::from_le_bytes(b.try_into().expect("8"))),
+        Year => Value::Int(if b[0] == 0 { 0 } else { 1900 + i64::from(b[0]) }),
         Float => Value::Double(f32::from_le_bytes(b.try_into().expect("4")) as f64),
         Double => Value::Double(f64::from_le_bytes(b.try_into().expect("8"))),
         Binary { .. } => Value::Bytes(b.to_vec()),
@@ -149,6 +177,17 @@ fn get_fixed(ty: ColumnType, b: &[u8]) -> Value {
                 Value::Int(((u << shift) as i64) >> shift)
             }
         }
+    })
+}
+
+fn date_at(b: &[u8]) -> Result<crate::Date, CorruptRow> {
+    let year = u16::from_be_bytes([b[0], b[1]]);
+    let (month, day) = (b[2], b[3]);
+    let d = crate::Date { year, month, day };
+    if d == crate::Date::ZERO || crate::Date::new(year, month, day).is_some() {
+        Ok(d)
+    } else {
+        Err(CorruptRow)
     }
 }
 
@@ -166,6 +205,10 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Result<u16, CorruptRow> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2")))
+    }
+
+    fn u32(&mut self) -> Result<u32, CorruptRow> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
     }
 }
 

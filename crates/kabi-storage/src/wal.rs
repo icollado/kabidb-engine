@@ -6,7 +6,7 @@
 //! recupera completa o no se recupera.
 //!
 //! Formato: `longitud u32 LE | crc32c u32 LE | contenido`, y el contenido es
-//! `lsn u64 | número de cambios u16 | cambios`. Los LSN son consecutivos; un registro con
+//! `lsn u64 | número de cambios u32 | cambios`. Los LSN son consecutivos; un registro con
 //! un LSN fuera de secuencia marca el final del log.
 //!
 //! En el clúster, el log de Raft hará este papel y este módulo quedará para el caso de
@@ -21,6 +21,7 @@ const FRAME: usize = 8;
 const TAG_IMAGE: u8 = 1;
 const TAG_PUT: u8 = 2;
 const TAG_DEL: u8 = 3;
+const TAG_FREE: u8 = 4;
 
 /// Cambio de una página dentro de una mini-transacción.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +36,17 @@ pub(crate) enum Redo {
     },
     /// Borra `key` de una hoja.
     Del { pid: PageId, key: Vec<u8> },
+    /// La página pasa a la lista de páginas libres. No cambia la página.
+    Free { pid: PageId },
 }
 
 impl Redo {
     pub(crate) fn pid(&self) -> PageId {
         match self {
-            Redo::Image { pid, .. } | Redo::Put { pid, .. } | Redo::Del { pid, .. } => *pid,
+            Redo::Image { pid, .. }
+            | Redo::Put { pid, .. }
+            | Redo::Del { pid, .. }
+            | Redo::Free { pid } => *pid,
         }
     }
 }
@@ -60,7 +66,7 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 fn encode(rec: &Record) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&rec.lsn.to_le_bytes());
-    p.extend_from_slice(&(rec.changes.len() as u16).to_le_bytes());
+    p.extend_from_slice(&(rec.changes.len() as u32).to_le_bytes());
     for c in &rec.changes {
         match c {
             Redo::Image { pid, data } => {
@@ -78,6 +84,10 @@ fn encode(rec: &Record) -> Vec<u8> {
                 p.push(TAG_DEL);
                 p.extend_from_slice(&pid.raw().to_le_bytes());
                 put_bytes(&mut p, key);
+            }
+            Redo::Free { pid } => {
+                p.push(TAG_FREE);
+                p.extend_from_slice(&pid.raw().to_le_bytes());
             }
         }
     }
@@ -111,8 +121,8 @@ impl Reader<'_> {
 fn decode(p: &[u8]) -> Option<Record> {
     let mut r = Reader { b: p, at: 0 };
     let lsn = r.u64()?;
-    let n = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
-    let mut changes = Vec::with_capacity(usize::from(n));
+    let n = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+    let mut changes = Vec::with_capacity((n as usize).min(p.len() / 9));
     for _ in 0..n {
         let tag = r.take(1)?[0];
         let pid = PageId::from_raw(r.u64()?)?;
@@ -130,6 +140,7 @@ fn decode(p: &[u8]) -> Option<Record> {
                 pid,
                 key: r.bytes()?,
             },
+            TAG_FREE => Redo::Free { pid },
             _ => return None,
         });
     }
@@ -277,6 +288,9 @@ mod tests {
                 Redo::Del {
                     pid: PageId::new(0, 3),
                     key: b"x".to_vec(),
+                },
+                Redo::Free {
+                    pid: PageId::new(2, 7),
                 },
             ],
         };

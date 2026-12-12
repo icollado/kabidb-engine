@@ -18,13 +18,25 @@
 //!   un `fsync` de commit falló, quizá esa transacción entera): nada de transacciones a
 //!   medias ni de las que estaban vivas.
 //!
+//!
+//! Además, la purga corre a menudo con horizontes al azar, hay lecturas `AS OF` contra
+//! el historial del modelo (y `SnapshotTooOld` por debajo del horizonte), valores que
+//! desbordan y árboles creados dentro de transacciones (con filas propias; si la
+//! transacción aborta, se liberan) y borrados después por otras (se liberan al purgar).
+//! Cada árbol vivo tiene una fila marcadora en la primera tabla, así que el modelo sabe
+//! cuáles existen. De vez en cuando, y tras la mitad de las caídas, se abortan las sesiones, se purga
+//! todo y se comprueba que no queda nada en el almacén de versiones ni en la tabla de
+//! estado, que todas las filas están selladas y sin borrados, y que toda página está en
+//! un árbol vivo o en la lista de libres.
+//!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
 use kabi_sim::{Rng, SimDisk};
-use kabi_storage::{BufferConfig, PageId, Store};
+use kabi_storage::{BTree, BufferConfig, PageId, Store};
+use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
 use kabi_txn::{Ts, TxnError, TxnId, TxnManager};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: usize = 2000;
 const SECTOR: usize = 64;
@@ -37,6 +49,8 @@ enum Pending {
     Put(PageId, Vec<u8>, Vec<u8>),
     Del(PageId, Vec<u8>),
     ForUpdate(PageId, Vec<u8>),
+    /// Borra la fila marcadora de un árbol y, si existía, el árbol.
+    DropTree(PageId),
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +59,8 @@ struct Session {
     read_ts: Ts,
     own: BTreeMap<Key, Option<Vec<u8>>>,
     pending: Option<Pending>,
+    /// Árboles creados por la transacción (solo ella escribe en ellos).
+    own_trees: Vec<PageId>,
 }
 
 impl Session {
@@ -66,6 +82,16 @@ struct Totals {
     io_failures: u64,
     ambiguous_kept: u64,
     ambiguous_lost: u64,
+    purges: u64,
+    as_of_reads: u64,
+    too_old: u64,
+    full_checks: u64,
+    trees_created: u64,
+    purged_txns: u64,
+    stamped: u64,
+    tombstones_removed: u64,
+    reverted_by_purge: u64,
+    trees_freed: u64,
 }
 
 impl Totals {
@@ -81,6 +107,16 @@ impl Totals {
         self.io_failures += o.io_failures;
         self.ambiguous_kept += o.ambiguous_kept;
         self.ambiguous_lost += o.ambiguous_lost;
+        self.purges += o.purges;
+        self.as_of_reads += o.as_of_reads;
+        self.too_old += o.too_old;
+        self.full_checks += o.full_checks;
+        self.trees_created += o.trees_created;
+        self.purged_txns += o.purged_txns;
+        self.stamped += o.stamped;
+        self.tombstones_removed += o.tombstones_removed;
+        self.reverted_by_purge += o.reverted_by_purge;
+        self.trees_freed += o.trees_freed;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -90,7 +126,19 @@ impl Totals {
         self.deadlocks += s.deadlocks;
         self.chain_steps += s.chain_steps;
         self.reverted_on_write += s.reverted_on_write;
+        self.purged_txns += s.purged_txns;
+        self.stamped += s.stamped;
+        self.tombstones_removed += s.tombstones_removed;
+        self.reverted_by_purge += s.reverted_by_purge;
+        self.trees_freed += s.trees_freed;
     }
+}
+
+/// Clave de la fila marcadora del árbol `root`.
+fn marker(root: PageId) -> Vec<u8> {
+    let mut k = vec![b'T'];
+    k.extend_from_slice(&root.raw().to_be_bytes());
+    k
 }
 
 struct Sim {
@@ -104,6 +152,8 @@ struct Sim {
     history: Vec<(Ts, Map)>,
     /// Estado si el commit cuyo `fsync` falló llegó a ser duradero.
     ambiguous: Option<Map>,
+    /// Horizonte de purga: no hay lecturas `AS OF` por debajo.
+    horizon: Ts,
     t: Totals,
 }
 
@@ -147,6 +197,7 @@ impl Sim {
             sessions,
             history: vec![(0, Map::new())],
             ambiguous: None,
+            horizon: 0,
             t: Totals::default(),
         }
     }
@@ -230,7 +281,13 @@ impl Sim {
             }
             35..60 => {
                 let k = self.random_key();
-                let v = vec![self.rng.next_u64() as u8; self.rng.below(24) as usize];
+                let len = if self.rng.chance(0.05) {
+                    let base = self.cfg.base_page_size as u64;
+                    self.rng.range(base, base * 3) as usize
+                } else {
+                    self.rng.below(24) as usize
+                };
+                let v = vec![self.rng.next_u64() as u8; len];
                 self.do_locking(i, Pending::Put(k.0, k.1, v))?;
             }
             60..68 => {
@@ -241,12 +298,164 @@ impl Sim {
                 let k = self.random_key();
                 self.do_locking(i, Pending::ForUpdate(k.0, k.1))?;
             }
-            78..92 => self.commit(i)?,
-            _ => {
+            78..90 => self.commit(i)?,
+            90..92 => {
                 self.m().rollback(txn)?;
                 self.sessions[i].clear();
             }
+            92..94 => {
+                // Árbol nuevo dentro de la transacción, con su fila marcadora.
+                let root = self.m().create_tree(txn)?;
+                let t0 = self.tables[0];
+                self.m().put(txn, t0, &marker(root), b"")?;
+                self.t.trees_created += 1;
+                let s = &mut self.sessions[i];
+                s.own.insert((t0, marker(root)), Some(Vec::new()));
+                s.own_trees.push(root);
+            }
+            94..96 => {
+                // Escribe en un árbol propio (su contenido no se modela).
+                let trees = self.sessions[i].own_trees.clone();
+                if let Some(&root) = trees.get(self.rng.below(trees.len().max(1) as u64) as usize) {
+                    let k = self.random_key().1;
+                    let v = vec![7; self.rng.below(40) as usize];
+                    if self.rng.chance(0.3) {
+                        self.m().delete(txn, root, &k)?;
+                    } else {
+                        self.m().put(txn, root, &k, &v)?;
+                    }
+                }
+            }
+            96..97 => {
+                // Borra un árbol confirmado por otra transacción.
+                let t0 = self.tables[0];
+                let live: Vec<PageId> = self
+                    .latest()
+                    .keys()
+                    .filter(|(t, k)| *t == t0 && k.first() == Some(&b'T'))
+                    .map(|(_, k)| {
+                        PageId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
+                            .expect("raíz")
+                    })
+                    .collect();
+                if !live.is_empty() {
+                    let root = live[self.rng.below(live.len() as u64) as usize];
+                    self.do_locking(i, Pending::DropTree(root))?;
+                }
+            }
+            _ => {
+                // Lectura AS OF: lo confirmado en `ts` más lo propio.
+                let t = self.tables[self.rng.below(self.tables.len() as u64) as usize];
+                let floor = self.horizon.max(self.history[0].0);
+                let last = self.history.last().expect("historia").0;
+                if self.horizon > 0 && self.rng.chance(0.1) {
+                    let ts = self.rng.below(self.horizon);
+                    match self.m().scan_as_of(txn, ts, t, &[], None, usize::MAX) {
+                        Err(TxnError::SnapshotTooOld { .. }) => self.t.too_old += 1,
+                        r => panic!("AS OF {ts} bajo el horizonte {}: {r:?}", self.horizon),
+                    }
+                    return Ok(());
+                }
+                if floor > last {
+                    return Ok(());
+                }
+                let ts = self.rng.range(floor, last + 1);
+                let got = self.m().scan_as_of(txn, ts, t, &[], None, usize::MAX)?;
+                let s = &self.sessions[i];
+                let mut view: Map = self.snapshot(ts).clone();
+                apply(&mut view, &s.own);
+                let want: Vec<_> = view
+                    .into_iter()
+                    .filter(|((tt, _), _)| *tt == t)
+                    .map(|((_, k), v)| (k, v))
+                    .collect();
+                assert_eq!(got, want, "AS OF {ts}");
+                self.t.as_of_reads += 1;
+            }
         }
+        Ok(())
+    }
+
+    /// Purga con un horizonte al azar.
+    fn purge(&mut self) -> Result<(), TxnError> {
+        let last = self.m().last_commit();
+        let upto = if self.rng.chance(0.3) {
+            Ts::MAX
+        } else {
+            self.rng.below(last + 1)
+        };
+        let oldest = self
+            .sessions
+            .iter()
+            .filter(|s| s.txn.is_some())
+            .map(|s| s.read_ts)
+            .min();
+        let h = self.m().purge(upto)?;
+        assert!(h >= self.horizon, "el horizonte retrocede");
+        assert!(
+            oldest.is_none_or(|o| h <= o),
+            "el horizonte {h} pasa una instantánea viva {oldest:?}"
+        );
+        self.horizon = h;
+        self.t.purges += 1;
+        Ok(())
+    }
+
+    /// Aborta las sesiones, purga todo y comprueba que no queda nada.
+    fn full_check(&mut self) -> Result<(), TxnError> {
+        for i in 0..self.sessions.len() {
+            if let Some(txn) = self.sessions[i].txn {
+                self.m().rollback(txn)?;
+            }
+            self.sessions[i].clear();
+        }
+        let h = self.m().purge(Ts::MAX)?;
+        assert_eq!(h, self.m().last_commit(), "sin sesiones, se purga todo");
+        self.horizon = h;
+        assert_eq!(self.m().residue()?, (0, 0), "residuo tras purgar todo");
+        let tables = self.tables.clone();
+        for &t in &tables {
+            assert!(self.m().fully_purged(t)?, "filas sin sellar o borrados");
+        }
+        // Cada página, en un solo sitio: árboles vivos o lista de libres.
+        let t0 = self.tables[0];
+        let mut roots = vec![STATUS_ROOT, VERSIONS_ROOT];
+        roots.extend(&tables);
+        roots.extend(
+            self.latest()
+                .keys()
+                .filter(|(t, k)| *t == t0 && k.first() == Some(&b'T'))
+                .map(|(_, k)| {
+                    PageId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
+                        .expect("raíz")
+                }),
+        );
+        let store = self.m().store_mut();
+        let mut owner: BTreeMap<PageId, PageId> = BTreeMap::new();
+        for root in roots {
+            let tree = BTree::open(store, root);
+            for p in tree.pages(store)? {
+                if let Some(prev) = owner.insert(p, root) {
+                    panic!("{p:?} está en los árboles {prev:?} y {root:?}");
+                }
+            }
+        }
+        for &p in store.free_pages() {
+            if let Some(prev) = owner.insert(p, PageId::new(0, 1)) {
+                panic!("{p:?} está libre y en el árbol {prev:?}");
+            }
+        }
+        let all: BTreeSet<PageId> = (1..=store.high_water(0))
+            .map(|n| PageId::new(0, n))
+            .collect();
+        let seen: BTreeSet<PageId> = owner.keys().copied().collect();
+        assert_eq!(
+            all.difference(&seen).collect::<Vec<_>>(),
+            Vec::<&PageId>::new(),
+            "páginas perdidas"
+        );
+        assert!(seen.is_subset(&all), "páginas por encima del máximo");
+        self.t.full_checks += 1;
         Ok(())
     }
 
@@ -256,6 +465,16 @@ impl Sim {
             Pending::Put(t, k, v) => self.m().put(txn, *t, k, v).map(|()| None),
             Pending::Del(t, k) => self.m().delete(txn, *t, k).map(|b| Some(Ok(b))),
             Pending::ForUpdate(t, k) => self.m().get_for_update(txn, *t, k).map(|v| Some(Err(v))),
+            Pending::DropTree(root) => {
+                let t0 = self.tables[0];
+                match self.m().delete(txn, t0, &marker(*root)) {
+                    Ok(true) => self
+                        .m()
+                        .drop_tree(txn, *root, true)
+                        .map(|()| Some(Ok(true))),
+                    r => r.map(|b| Some(Ok(b))),
+                }
+            }
         };
         let result = match r {
             Ok(r) => r,
@@ -279,6 +498,13 @@ impl Sim {
                 let key = (t, k);
                 let want = Self::expected(s, &latest, &key).is_some();
                 assert_eq!(existed, want, "DELETE de {key:?}");
+                if existed {
+                    s.own.insert(key, None);
+                }
+            }
+            (Pending::DropTree(root), Some(Ok(existed))) => {
+                let key = (self.tables[0], marker(root));
+                assert_eq!(existed, Self::expected(s, &latest, &key).is_some());
                 if existed {
                     s.own.insert(key, None);
                 }
@@ -361,10 +587,26 @@ impl Sim {
         } else if self.ambiguous.take().is_some() {
             self.t.ambiguous_lost += 1;
         }
+        self.horizon = m.horizon();
+        let last = m.last_commit();
         self.m = Some(m);
-        self.history = vec![(0, got)];
+        self.history = vec![(last, got)];
         for s in &mut self.sessions {
             s.clear();
+        }
+        // La mitad de las veces se purga todo en el acto; la otra mitad, las versiones
+        // de las transacciones que estaban vivas se revierten al escribir encima.
+        if !self.rng.chance(0.5) {
+            return;
+        }
+        if let Err(e) = self.full_check() {
+            match e {
+                TxnError::Storage(_) => {
+                    self.t.io_failures += 1;
+                    self.crash();
+                }
+                e => panic!("error inesperado al purgar tras la caída: {e}"),
+            }
         }
     }
 
@@ -385,6 +627,8 @@ impl Sim {
                 disk.fail_next_sync();
             }
             45..55 => self.crash(),
+            55..75 => self.purge()?,
+            75..78 => self.full_check()?,
             _ => {
                 let i = self.rng.below(self.sessions.len() as u64) as usize;
                 self.step_session(i)?;
@@ -496,5 +740,8 @@ fn transactions_are_isolated_and_durable() {
         assert!(total.commits > 0 && total.waits > 0 && total.deadlocks > 0);
         assert!(total.chain_steps > 0 && total.reverted_on_write > 0);
         assert!(total.crashes > 0 && total.io_failures > 0);
+        assert!(total.purges > 0 && total.as_of_reads > 0 && total.too_old > 0);
+        assert!(total.stamped > 0 && total.tombstones_removed > 0);
+        assert!(total.reverted_by_purge > 0 && total.trees_freed > 0);
     }
 }

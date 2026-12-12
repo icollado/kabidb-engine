@@ -16,7 +16,33 @@
 //!
 //! 1. Se anota el LSN y el offset actuales del log: desde ahí empezará la recuperación.
 //! 2. Se sincroniza el log, se escriben todas las páginas sucias y se sincronizan.
-//! 3. Se escribe el fichero de control (dos copias alternas con CRC) y se sincroniza.
+//! 3. Se escribe la lista de páginas libres en el fichero de control, en una zona que
+//!    no pisa la del checkpoint anterior, y después el registro de control (dos copias
+//!    alternas con CRC, que guardan también dónde está la lista y su CRC); se
+//!    sincroniza una vez. Si la caída deja a medias la lista o el registro, su CRC no
+//!    cuadra y la recuperación usa el checkpoint anterior, que sigue intacto porque el
+//!    log no se recorta.
+//!
+//! # Páginas libres
+//!
+//! Las páginas que se liberan (hojas vaciadas o fusionadas, árboles borrados, cadenas
+//! de desbordamiento sustituidas) van a una lista en memoria y se reutilizan antes de
+//! hacer crecer el fichero, empezando por la de número más bajo. Liberar es un cambio
+//! `Free` del log, dentro de la misma mini-transacción que deja la página sin
+//! referencias, así que tras una caída una página nunca queda libre y referenciada a la
+//! vez. La recuperación parte de la lista guardada en el checkpoint y repite el log: un
+//! `Free` la añade y una imagen completa de la página (que es como se registra toda
+//! página nueva) la quita. Es el esquema de InnoDB (lista de libres del espacio) con la
+//! reutilización inmediata de SQL Server (GAM/PFS); Oracle y Db2 llevan el mismo
+//! registro por extensiones.
+//!
+//! # Grupos atómicos
+//!
+//! [`Store::atomic`] junta varias operaciones (de uno o varios árboles) en una sola
+//! mini-transacción: todas comparten LSN y van en un único registro del log. Sirve
+//! para que, por ejemplo, borrar la entrada que apunta a un árbol y liberar sus páginas
+//! no se puedan separar en una caída. Las páginas que toca el grupo no se pueden
+//! escribir hasta que el grupo termina, así que un grupo debe caber en el pool.
 //!
 //! # Recuperación
 //!
@@ -36,9 +62,13 @@ use crate::crc::crc32c;
 use crate::page::{self, Lsn, PageId};
 use crate::wal::{Redo, Wal};
 use kabi_env::{Disk, Rng};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const CONTROL_SLOT: usize = 32;
+/// Registro de control: `crc u32 | 0 u32 | seq | offset del log | LSN de inicio |
+/// offset de la lista de libres | su longitud | su crc` (enteros u64 LE).
+const CONTROL_SLOT: usize = 64;
+/// Las listas de libres empiezan detrás de los dos registros de control.
+const BLOB_START: u64 = 2 * CONTROL_SLOT as u64;
 
 /// Qué hizo la última recuperación.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -51,6 +81,8 @@ pub struct RecoveryStats {
     pub deltas: u64,
     /// Páginas rotas o ausentes en disco restauradas desde el doublewrite.
     pub repaired: u64,
+    /// Páginas libres tras la recuperación.
+    pub free_pages: u64,
 }
 
 /// Almacén de un nodo. Ver la documentación del módulo.
@@ -61,8 +93,28 @@ pub struct Store<D> {
     wal: Wal<D>,
     control: D,
     control_seq: u64,
+    /// Zona del fichero de control con la lista de libres del último checkpoint.
+    blob: (u64, u64),
+    free: BTreeSet<PageId>,
+    group: Option<Group>,
     poisoned: bool,
     recovery: RecoveryStats,
+}
+
+/// Grupo atómico abierto: cambios acumulados con el LSN `lsn`.
+#[derive(Debug)]
+struct Group {
+    depth: u32,
+    changes: Vec<Redo>,
+}
+
+/// Estado guardado por un checkpoint.
+struct Control {
+    seq: u64,
+    offset: u64,
+    lsn: Lsn,
+    blob: (u64, u64),
+    free: BTreeSet<PageId>,
 }
 
 enum OnDisk {
@@ -86,8 +138,8 @@ fn read_page<D: Disk>(disks: &[D], pid: PageId, size: usize) -> Result<OnDisk> {
     })
 }
 
-fn read_control<D: Disk>(control: &D) -> Result<Option<(u64, u64, Lsn)>> {
-    let mut best: Option<(u64, u64, Lsn)> = None;
+fn read_control<D: Disk>(control: &D) -> Result<Option<Control>> {
+    let mut best: Option<Control> = None;
     for slot in 0..2 {
         let at = (slot * CONTROL_SLOT) as u64;
         if at + CONTROL_SLOT as u64 > control.len() {
@@ -101,9 +153,33 @@ fn read_control<D: Disk>(control: &D) -> Result<Option<(u64, u64, Lsn)>> {
         }
         let field = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().expect("8"));
         let (seq, offset, lsn) = (field(0), field(1), field(2));
-        if seq > 0 && best.is_none_or(|(s, _, _)| seq > s) {
-            best = Some((seq, offset, lsn));
+        let (blob_off, blob_len, blob_crc) = (field(3), field(4), field(5));
+        if seq == 0 || best.as_ref().is_some_and(|c| c.seq >= seq) {
+            continue;
         }
+        if blob_len % 8 != 0 || blob_off.saturating_add(blob_len) > control.len() {
+            continue;
+        }
+        let mut blob = vec![0u8; blob_len as usize];
+        control.read_at(blob_off, &mut blob).map_err(Error::Io)?;
+        if u64::from(crc32c(&blob)) != blob_crc {
+            continue;
+        }
+        let mut free = BTreeSet::new();
+        for raw in blob.chunks_exact(8) {
+            let raw = u64::from_le_bytes(raw.try_into().expect("8"));
+            let Some(pid) = PageId::from_raw(raw) else {
+                return Err(Error::Corrupt(PageId::new(0, 1)));
+            };
+            free.insert(pid);
+        }
+        best = Some(Control {
+            seq,
+            offset,
+            lsn,
+            blob: (blob_off, blob_len),
+            free,
+        });
     }
     Ok(best)
 }
@@ -119,7 +195,15 @@ impl<D: Disk> Store<D> {
         control: D,
         rng: Rng,
     ) -> Result<Self> {
-        let (seq, start, redo_lsn) = read_control(&control)?.unwrap_or((0, 0, 1));
+        let ctl = read_control(&control)?.unwrap_or(Control {
+            seq: 0,
+            offset: 0,
+            lsn: 1,
+            blob: (BLOB_START, 0),
+            free: BTreeSet::new(),
+        });
+        let (seq, start, redo_lsn) = (ctl.seq, ctl.offset, ctl.lsn);
+        let mut free = ctl.free;
         let (wal, records) = Wal::open(wal, start, redo_lsn)?;
         let page_size = |pid: PageId| cfg.base_page_size << pid.class();
         let mut stats = RecoveryStats {
@@ -164,6 +248,9 @@ impl<D: Disk> Store<D> {
         let mut max_number = vec![0u64; usize::from(cfg.classes)];
         let mut pages: BTreeMap<PageId, OnDisk> = BTreeMap::new();
         for rec in &records {
+            // Un registro puede cambiar varias veces la misma página (grupos atómicos):
+            // se decide una sola vez, con el LSN previo al registro, si se aplica.
+            let mut applies: BTreeMap<PageId, bool> = BTreeMap::new();
             for change in &rec.changes {
                 let pid = change.pid();
                 if pid.class() >= cfg.classes {
@@ -171,6 +258,16 @@ impl<D: Disk> Store<D> {
                 }
                 let n = &mut max_number[usize::from(pid.class())];
                 *n = (*n).max(pid.number());
+                match change {
+                    Redo::Free { .. } => {
+                        free.insert(pid);
+                        continue;
+                    }
+                    Redo::Image { .. } => {
+                        free.remove(&pid);
+                    }
+                    _ => {}
+                }
                 let slot = match pages.entry(pid) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
@@ -181,24 +278,27 @@ impl<D: Disk> Store<D> {
                     OnDisk::Valid(b) => Some(page::lsn(b)),
                     _ => None,
                 };
+                let apply = *applies
+                    .entry(pid)
+                    .or_insert_with(|| current.is_none_or(|l| l < rec.lsn));
+                if !apply {
+                    continue;
+                }
                 match change {
                     Redo::Image { data: img, .. } => {
-                        if current.is_none_or(|l| l < rec.lsn) {
-                            *slot = OnDisk::Valid(img.clone());
-                            stats.images += 1;
-                        }
+                        *slot = OnDisk::Valid(img.clone());
+                        stats.images += 1;
                     }
                     Redo::Put { .. } | Redo::Del { .. } => {
                         let OnDisk::Valid(buf) = slot else {
                             // Página rota sin copia en el doublewrite: no debería ocurrir.
                             return Err(Error::Corrupt(pid));
                         };
-                        if page::lsn(buf) < rec.lsn {
-                            btree::redo_apply(buf, change);
-                            page::set_lsn(buf, rec.lsn);
-                            stats.deltas += 1;
-                        }
+                        btree::redo_apply(buf, change);
+                        page::set_lsn(buf, rec.lsn);
+                        stats.deltas += 1;
                     }
+                    Redo::Free { .. } => unreachable!(),
                 }
             }
         }
@@ -211,6 +311,12 @@ impl<D: Disk> Store<D> {
                     .map_err(Error::Io)?;
             }
         }
+        // Una página libre puede no estar en disco ni en el log desde el checkpoint (se
+        // creó y se liberó antes de escribirse): también cuenta para el próximo número.
+        for pid in &free {
+            let n = &mut max_number[usize::from(pid.class())];
+            *n = (*n).max(pid.number());
+        }
         let mut alloc = PageAlloc::new(cfg.classes);
         for class in 0..cfg.classes {
             let size = (cfg.base_page_size << class) as u64;
@@ -219,12 +325,16 @@ impl<D: Disk> Store<D> {
         }
         let mut bm = BufferManager::new(cfg, data, rng).with_doublewrite(doublewrite);
         bm.set_durable_lsn(wal.durable_lsn());
+        stats.free_pages = free.len() as u64;
         let mut store = Self {
             bm,
             alloc,
             wal,
             control,
             control_seq: seq,
+            blob: ctl.blob,
+            free,
+            group: None,
             poisoned: false,
             recovery: stats,
         };
@@ -258,28 +368,133 @@ impl<D: Disk> Store<D> {
     /// Checkpoint: ver la documentación del módulo.
     pub fn checkpoint(&mut self) -> Result<()> {
         self.check_alive()?;
+        assert!(
+            self.group.is_none(),
+            "checkpoint dentro de un grupo atómico"
+        );
         let begin = self.wal.next_lsn();
         let offset = self.wal.end();
         self.sync()?;
         self.bm.checkpoint()?;
+        let blob: Vec<u8> = self
+            .free
+            .iter()
+            .flat_map(|p| p.raw().to_le_bytes())
+            .collect();
+        let len = blob.len() as u64;
+        // La lista nueva no pisa la vigente: antes de ella si cabe, si no detrás.
+        let (active_off, active_len) = self.blob;
+        let blob_off = if BLOB_START + len <= active_off || active_len == 0 {
+            BLOB_START
+        } else {
+            active_off + active_len
+        };
         let seq = self.control_seq + 1;
         let mut b = [0u8; CONTROL_SLOT];
-        b[8..16].copy_from_slice(&seq.to_le_bytes());
-        b[16..24].copy_from_slice(&offset.to_le_bytes());
-        b[24..32].copy_from_slice(&begin.to_le_bytes());
+        let fields = [seq, offset, begin, blob_off, len, u64::from(crc32c(&blob))];
+        for (i, v) in fields.iter().enumerate() {
+            b[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
         let crc = crc32c(&b[8..]);
         b[0..4].copy_from_slice(&crc.to_le_bytes());
         let at = ((seq % 2) as usize * CONTROL_SLOT) as u64;
         let written = self
             .control
-            .write_at(at, &b)
+            .write_at(blob_off, &blob)
+            .and_then(|()| self.control.write_at(at, &b))
             .and_then(|()| self.control.sync());
         if let Err(e) = written {
             self.poisoned = true;
             return Err(Error::Io(e));
         }
         self.control_seq = seq;
+        self.blob = (blob_off, len);
         Ok(())
+    }
+
+    /// Ejecuta `op` como una sola mini-transacción: ver la documentación del módulo.
+    /// Se pueden anidar. Si `op` falla después de haber cambiado páginas, el almacén
+    /// queda envenenado (los cambios en memoria no se pueden deshacer) y hay que
+    /// reabrirlo, que es lo mismo que una caída.
+    pub fn atomic<T, E: From<Error>>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.check_alive()?;
+        let before = match &mut self.group {
+            Some(g) => {
+                g.depth += 1;
+                g.changes.len()
+            }
+            None => {
+                self.group = Some(Group {
+                    depth: 1,
+                    changes: Vec::new(),
+                });
+                0
+            }
+        };
+        let r = op(self);
+        let g = self.group.as_mut().expect("grupo abierto");
+        g.depth -= 1;
+        let grew = g.changes.len() > before;
+        let outermost = g.depth == 0;
+        if r.is_err() && grew {
+            self.poisoned = true;
+        }
+        if outermost {
+            let g = self.group.take().expect("grupo abierto");
+            if r.is_ok() && !g.changes.is_empty() {
+                self.wal.append(g.changes)?;
+            }
+        }
+        r
+    }
+
+    /// Reserva una página de la clase `class`: la libre de número más bajo o, si no hay,
+    /// una nueva al final del fichero. Toda página reservada debe registrarse en el log
+    /// con su imagen completa en la misma mini-transacción.
+    pub(crate) fn allocate(&mut self, class: u8) -> PageId {
+        let reused = self
+            .free
+            .range(PageId::new(class, 1)..)
+            .next()
+            .copied()
+            .filter(|p| p.class() == class);
+        match reused {
+            Some(pid) => {
+                self.free.remove(&pid);
+                pid
+            }
+            None => self.alloc.allocate(class),
+        }
+    }
+
+    /// Devuelve una página reservada que no llegó a crearse.
+    pub(crate) fn unallocate(&mut self, pid: PageId) {
+        if self.alloc.next(pid.class()) == pid.number() + 1 {
+            self.alloc.set_next(pid.class(), pid.number());
+        } else {
+            self.free.insert(pid);
+        }
+    }
+
+    /// Anota `pid` como libre y devuelve el cambio del log que lo registra, que debe ir
+    /// en la mini-transacción que deja la página sin referencias.
+    pub(crate) fn release_page(&mut self, pid: PageId) -> Redo {
+        let fresh = self.free.insert(pid);
+        assert!(fresh, "{pid:?} liberada dos veces");
+        Redo::Free { pid }
+    }
+
+    /// Páginas libres.
+    pub fn free_pages(&self) -> &BTreeSet<PageId> {
+        &self.free
+    }
+
+    /// Último número de página asignado en la clase `class` (0 si ninguno).
+    pub fn high_water(&self, class: u8) -> u64 {
+        self.alloc.next(class) - 1
     }
 
     /// Devuelve los discos: datos (uno por clase), doublewrite, log y control.
@@ -313,6 +528,11 @@ impl<D: Disk> Store<D> {
         &mut self.control
     }
 
+    /// Deja el almacén inservible tras un fallo a mitad de una modificación.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     pub(crate) fn check_alive(&self) -> Result<()> {
         if self.poisoned {
             Err(Error::Poisoned)
@@ -321,18 +541,25 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// LSN que llevará la próxima mini-transacción.
+    /// LSN que llevará la próxima mini-transacción (dentro de un grupo, la del grupo).
     pub(crate) fn next_lsn(&self) -> Lsn {
         self.wal.next_lsn()
     }
 
-    /// Registra una mini-transacción con LSN `lsn`, que debe ser `next_lsn()`.
+    /// Registra una mini-transacción con LSN `lsn`, que debe ser `next_lsn()`. Dentro
+    /// de un grupo atómico los cambios se acumulan en el registro del grupo.
     pub(crate) fn log(&mut self, lsn: Lsn, changes: Vec<Redo>) -> Result<()> {
         assert_eq!(
             lsn,
             self.wal.next_lsn(),
             "LSN de mini-transacción fuera de orden"
         );
-        self.wal.append(changes).map(|_| ())
+        match &mut self.group {
+            Some(g) => {
+                g.changes.extend(changes);
+                Ok(())
+            }
+            None => self.wal.append(changes).map(|_| ()),
+        }
     }
 }
