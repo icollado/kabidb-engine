@@ -1,0 +1,35 @@
+//! Catálogo transaccional y tablas de un nodo.
+//!
+//! Ver la tabla "Catálogo y formato de filas: qué se toma de cada motor" del documento
+//! de diseño. En resumen:
+//!
+//! - **Catálogo** (MySQL 8, SQL Server, Db2): las definiciones viven en un B+tree MVCC
+//!   del propio motor, con raíz fija ([`CATALOG_ROOT`], como el `bootstrap$` de Oracle).
+//!   Cada tabla es un registro con su definición serializada (la SDI de MySQL 8) y otro
+//!   que traduce su nombre a su identificador.
+//! - **DDL transaccional** (SQL Server, Db2): el DDL escribe en el catálogo dentro de la
+//!   transacción, así que es atómico y sobrevive a caídas sin log de DDL aparte. La capa
+//!   SQL emulará el commit implícito de MySQL.
+//! - **Bloqueos de metadatos** (MySQL MDL): el DML toma la tabla en modo compartido y el
+//!   DDL en exclusivo, en el mismo grafo de esperas que los bloqueos de fila.
+//! - **Tablas en clúster** (InnoDB, SQL Server): la fila entera vive en el árbol de la
+//!   clave primaria; sin ella, un identificador de fila oculto. Los índices secundarios
+//!   guardan sus columnas y la clave primaria.
+//! - **`ADD COLUMN` y `DROP COLUMN` instantáneos** (Oracle, SQL Server, MySQL 8): solo
+//!   cambian el catálogo.
+//!
+//! Límites de este hito: sin varios esquemas con permisos (el esquema es parte del
+//! nombre), sin claves foráneas ni restricciones `CHECK`, y los árboles de una tabla
+//! borrada o de un DDL abortado quedan huérfanos hasta que llegue la purga.
+
+pub mod db;
+pub mod def;
+pub mod export;
+
+pub use db::{
+    CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, Result, Rows, TableSpec, VerifyReport,
+};
+pub use def::{Column, Index, ObjectId, TableDef};
+pub use export::{
+    Edition, Engine, Export, ExportOptions, Pack, Target, export_table, export_tables,
+};

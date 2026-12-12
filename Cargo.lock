@@ -11,6 +11,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kabi-catalog"
+version = "0.0.1"
+dependencies = [
+ "kabi-env",
+ "kabi-sim",
+ "kabi-storage",
+ "kabi-txn",
+ "kabi-types",
+]
+
+[[package]]
 name = "kabi-client"
 version = "0.0.1"
 dependencies = [
@@ -71,6 +82,7 @@ dependencies = [
 name = "kabi-sql"
 version = "0.0.1"
 dependencies = [
+ "kabi-catalog",
  "kabi-txn",
  "kabi-types",
 ]

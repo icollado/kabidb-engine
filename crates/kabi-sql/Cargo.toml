@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 kabi-types.workspace = true
 kabi-txn.workspace = true
+kabi-catalog.workspace = true

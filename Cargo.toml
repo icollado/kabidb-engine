@@ -8,6 +8,7 @@ members = [
     "crates/kabi-storage",
     "crates/kabi-raft",
     "crates/kabi-txn",
+    "crates/kabi-catalog",
     "crates/kabi-sql",
     "crates/kabi-proc",
     "crates/kabi-agent",
@@ -32,6 +33,7 @@ kabi-types = { path = "crates/kabi-types" }
 kabi-storage = { path = "crates/kabi-storage" }
 kabi-raft = { path = "crates/kabi-raft" }
 kabi-txn = { path = "crates/kabi-txn" }
+kabi-catalog = { path = "crates/kabi-catalog" }
 kabi-sql = { path = "crates/kabi-sql" }
 kabi-proc = { path = "crates/kabi-proc" }
 kabi-agent = { path = "crates/kabi-agent" }

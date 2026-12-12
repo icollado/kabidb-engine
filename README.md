@@ -11,8 +11,10 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
 > Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager, con log
-> de redo, doublewrite, checkpoints y recuperación tras caída, y transacciones MVCC con
-> bloqueos de fila y detección de interbloqueos. La fase 0 (simulador, Raft
+> de redo, doublewrite, checkpoints y recuperación tras caída; transacciones MVCC con
+> bloqueos de fila y detección de interbloqueos; y catálogo transaccional con tablas en
+> clúster, índices secundarios, `ADD`/`DROP COLUMN` instantáneos y exportación del DDL a
+> MySQL, MariaDB, Oracle, SQL Server, Db2 y PostgreSQL según versión y edición. La fase 0 (simulador, Raft
 > y buffer manager, cada uno con 100.000 semillas) está completa.
 
 ## Crates
@@ -26,6 +28,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-storage` | Buffer manager, B+tree, MVCC, checkpoints |
 | `kabi-raft` | Multi-Raft, colocación de réplicas, cambios de membresía |
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
+| `kabi-catalog` | Catálogo transaccional, tablas, índices y exportación de DDL |
 | `kabi-sql` | Parser, optimizador y ejecución vectorizada |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
@@ -93,6 +96,25 @@ más las escrituras propias, y tras cada caída solo deben quedar los commits co
 cargo test -p kabi-txn --test txn_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test txn_sim
 ```
+
+El catálogo y las tablas (`kabi-catalog`) se prueban con sesiones que intercalan DDL
+(crear y borrar tablas, añadir y quitar columnas, crear y borrar índices) y DML con
+valores de dominios pequeños, para forzar claves duplicadas, y a veces incorrectos. Un
+modelo guarda cada fila con sus valores físicos y la presenta con la definición actual.
+Cada sentencia debe dar el resultado o el error que predice el modelo; los índices deben
+coincidir con sus filas (`verify`); y tras cada caída deben quedar el catálogo y las
+filas confirmados.
+
+```bash
+cargo test -p kabi-catalog --test catalog_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim
+```
+
+La exportación del DDL se configura con un destino como `mysql:8.4`, `mariadb:10.6`,
+`oracle:19c:enterprise+advanced-security`, `sqlserver:2019:standard`, `db2:11.5` o
+`postgresql:16`, y devuelve las sentencias más los avisos de lo que el destino no puede
+expresar igual (rango de enteros sin signo, orden del texto, `NULL` en índices únicos,
+cifrado según la edición).
 
 ## Licencia
 

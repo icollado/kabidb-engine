@@ -1,0 +1,1099 @@
+//! Base de datos de un nodo: catálogo transaccional, DDL y acceso a filas.
+
+use crate::def::{self, Column, Index, ObjectId, TableDef};
+use kabi_env::Disk;
+use kabi_storage::{PageId, Store, TreeError};
+use kabi_txn::{LockMode, META_SPACE, Ts, TxnError, TxnId, TxnManager, TxnStats};
+use kabi_types::{ColumnType, TypeError, Value, key, row};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+/// Raíz del árbol del catálogo: la tercera página fija, tras las del gestor de
+/// transacciones (como el `bootstrap$` de Oracle o la página de arranque de SQL Server).
+pub const CATALOG_ROOT: PageId = PageId::new(0, 3);
+
+const NAME: u8 = b'N';
+const MAX_NAME: usize = 64;
+
+/// Columna de un `CREATE TABLE` o un `ADD COLUMN`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSpec {
+    /// Nombre.
+    pub name: String,
+    /// Tipo.
+    pub ty: ColumnType,
+    /// Admite `NULL`.
+    pub nullable: bool,
+    /// Cláusula `DEFAULT`.
+    pub default: Option<Value>,
+}
+
+/// Índice de un `CREATE TABLE` o un `CREATE INDEX`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpec {
+    /// Nombre.
+    pub name: String,
+    /// Único.
+    pub unique: bool,
+    /// Columnas por nombre, y si son descendentes.
+    pub columns: Vec<(String, bool)>,
+}
+
+/// Un `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableSpec {
+    /// Columnas en orden.
+    pub columns: Vec<ColumnSpec>,
+    /// Columnas de la clave primaria; vacía para usar un identificador de fila oculto.
+    pub primary_key: Vec<(String, bool)>,
+    /// Índices secundarios.
+    pub indexes: Vec<IndexSpec>,
+}
+
+/// Errores de la base de datos. Los que no son de [`DbError::Txn`] no cambian nada:
+/// la sentencia falla entera y la transacción sigue viva.
+#[derive(Debug)]
+pub enum DbError {
+    /// Error de la transacción: espera, interbloqueo (ya abortada) o E/S.
+    Txn(TxnError),
+    /// Valor rechazado por el tipo de una columna.
+    Type {
+        /// Columna.
+        column: String,
+        /// Motivo.
+        error: TypeError,
+    },
+    /// `NULL` en una columna `NOT NULL` (`ER_BAD_NULL_ERROR`, 1048).
+    NotNull(String),
+    /// Número de valores distinto del de columnas (`ER_WRONG_VALUE_COUNT_ON_ROW`, 1136).
+    ColumnCount {
+        /// Columnas de la tabla.
+        expected: usize,
+        /// Valores recibidos.
+        got: usize,
+    },
+    /// Clave duplicada en el índice nombrado (`ER_DUP_ENTRY`, 1062).
+    DuplicateKey(String),
+    /// La tabla no existe (`ER_NO_SUCH_TABLE`, 1146).
+    NoSuchTable,
+    /// La tabla ya existe (`ER_TABLE_EXISTS_ERROR`, 1050).
+    TableExists,
+    /// La columna no existe (`ER_BAD_FIELD_ERROR`, 1054).
+    NoSuchColumn(String),
+    /// Columna repetida (`ER_DUP_FIELDNAME`, 1060).
+    DuplicateColumn(String),
+    /// El índice no existe (`ER_CANT_DROP_FIELD_OR_KEY`, 1091).
+    NoSuchIndex(String),
+    /// Índice repetido (`ER_DUP_KEYNAME`, 1061).
+    DuplicateIndex(String),
+    /// Nombre vacío, demasiado largo o con un byte nulo.
+    InvalidName(String),
+    /// La columna forma parte de un índice y no se puede quitar todavía.
+    ColumnInIndex(String),
+    /// No se puede quitar la última columna (`ER_CANT_REMOVE_ALL_FIELDS`, 1090).
+    LastColumn,
+    /// La fila o la clave no caben en una página.
+    TooLarge,
+    /// La tabla no tiene clave primaria visible: se accede a sus filas por recorrido.
+    HiddenKey,
+    /// La instantánea es anterior al índice que se quiere leer: repetir la transacción
+    /// (`ER_TABLE_DEF_CHANGED`, 1412, como InnoDB).
+    TableDefChanged,
+    /// Datos o catálogo corruptos.
+    Corrupt(String),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Txn(e) => e.fmt(f),
+            DbError::Type { column, error } => write!(f, "columna '{column}': {error}"),
+            DbError::NotNull(c) => write!(f, "la columna '{c}' no admite NULL"),
+            DbError::ColumnCount { expected, got } => {
+                write!(f, "{got} valores para {expected} columnas")
+            }
+            DbError::DuplicateKey(i) => write!(f, "clave duplicada en el índice '{i}'"),
+            DbError::NoSuchTable => f.write_str("la tabla no existe"),
+            DbError::TableExists => f.write_str("la tabla ya existe"),
+            DbError::NoSuchColumn(c) => write!(f, "la columna '{c}' no existe"),
+            DbError::DuplicateColumn(c) => write!(f, "columna '{c}' repetida"),
+            DbError::NoSuchIndex(i) => write!(f, "el índice '{i}' no existe"),
+            DbError::DuplicateIndex(i) => write!(f, "índice '{i}' repetido"),
+            DbError::InvalidName(n) => write!(f, "nombre no válido: '{n}'"),
+            DbError::ColumnInIndex(c) => write!(f, "la columna '{c}' está en un índice"),
+            DbError::LastColumn => f.write_str("no se pueden quitar todas las columnas"),
+            DbError::TooLarge => f.write_str("fila o clave demasiado grande"),
+            DbError::HiddenKey => f.write_str("la tabla no tiene clave primaria"),
+            DbError::TableDefChanged => {
+                f.write_str("la definición de la tabla cambió: repetir la transacción")
+            }
+            DbError::Corrupt(what) => write!(f, "corrupción: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<TxnError> for DbError {
+    fn from(e: TxnError) -> Self {
+        match e {
+            TxnError::Storage(TreeError::TooLarge) => DbError::TooLarge,
+            e => DbError::Txn(e),
+        }
+    }
+}
+
+/// Resultado de una operación de la base de datos.
+pub type Result<T> = std::result::Result<T, DbError>;
+
+/// Filas leídas: clave primaria codificada (para `update` y `delete`) y valores de las
+/// columnas visibles.
+pub type Rows = Vec<(Vec<u8>, Vec<Value>)>;
+
+/// Resultado de [`Database::verify`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Tablas comprobadas.
+    pub tables: usize,
+    /// Filas visibles.
+    pub rows: usize,
+    /// Entradas de índices secundarios.
+    pub entries: usize,
+}
+
+/// Base de datos de un nodo, dueña del gestor de transacciones.
+///
+/// El DML recibe la [`TableDef`] que devolvió [`Database::table`] en la misma
+/// transacción: ese método toma el bloqueo de metadatos compartido, que dura hasta el
+/// final de la transacción, así que la definición no cambia mientras se usa. El DDL toma
+/// el bloqueo exclusivo (el MDL de MySQL).
+#[derive(Debug)]
+pub struct Database<D> {
+    tm: TxnManager<D>,
+    cache: BTreeMap<ObjectId, Arc<TableDef>>,
+    ddl: BTreeSet<TxnId>,
+}
+
+fn name_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut k = vec![NAME];
+    k.extend_from_slice(schema.as_bytes());
+    k.push(0);
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+/// Separa los registros del catálogo (en orden de clave) en definiciones de tabla.
+fn group(recs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<TableDef>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for r in recs {
+        if cur.first().is_some_and(|(k, _)| k.get(..9) != r.0.get(..9)) {
+            out.push(def::assemble(&cur).ok_or_else(|| corrupt("definición de tabla"))?);
+            cur.clear();
+        }
+        cur.push(r);
+    }
+    if !cur.is_empty() {
+        out.push(def::assemble(&cur).ok_or_else(|| corrupt("definición de tabla"))?);
+    }
+    Ok(out)
+}
+
+const ALL: [u8; 1] = [def::ALL_TABLES];
+const ALL_END: [u8; 1] = [def::ALL_TABLES + 1];
+
+fn check_name(n: &str) -> Result<()> {
+    if n.is_empty() || n.chars().count() > MAX_NAME || n.contains('\0') {
+        return Err(DbError::InvalidName(n.to_string()));
+    }
+    Ok(())
+}
+
+fn corrupt(what: &str) -> DbError {
+    DbError::Corrupt(what.to_string())
+}
+
+impl<D: Disk> Database<D> {
+    /// Prepara un almacén vacío.
+    pub fn create(store: Store<D>) -> Result<Self> {
+        let mut tm = TxnManager::create(store)?;
+        let root = tm.create_table()?;
+        assert_eq!(root, CATALOG_ROOT);
+        Ok(Self::with(tm))
+    }
+
+    /// Abre un almacén preparado (por ejemplo, tras una caída) y registra los árboles de
+    /// todas las tablas.
+    pub fn open(store: Store<D>) -> Result<Self> {
+        let mut tm = TxnManager::open(store)?;
+        tm.open_table(CATALOG_ROOT);
+        let mut db = Self::with(tm);
+        let txn = db.tm.begin()?;
+        let recs = db
+            .tm
+            .scan_latest(txn, CATALOG_ROOT, &ALL, Some(&ALL_END), usize::MAX)?;
+        db.tm.commit(txn)?;
+        for d in group(recs)? {
+            for i in std::iter::once(&d.primary).chain(&d.secondary) {
+                db.tm.open_table(i.root);
+            }
+        }
+        Ok(db)
+    }
+
+    fn with(tm: TxnManager<D>) -> Self {
+        Self {
+            tm,
+            cache: BTreeMap::new(),
+            ddl: BTreeSet::new(),
+        }
+    }
+
+    /// Gestor de transacciones (para checkpoints, estadísticas e inyección de fallos).
+    pub fn txn_manager(&mut self) -> &mut TxnManager<D> {
+        &mut self.tm
+    }
+
+    /// Devuelve el almacén (las transacciones vivas se pierden, como en una caída).
+    pub fn into_store(self) -> Store<D> {
+        self.tm.into_store()
+    }
+
+    /// Contadores de las transacciones.
+    pub fn stats(&self) -> &TxnStats {
+        self.tm.stats()
+    }
+
+    /// Empieza una transacción.
+    pub fn begin(&mut self) -> Result<TxnId> {
+        Ok(self.tm.begin()?)
+    }
+
+    /// Confirma la transacción. Si hizo DDL, la caché de definiciones se vacía.
+    pub fn commit(&mut self, txn: TxnId) -> Result<Ts> {
+        let r = self.tm.commit(txn);
+        self.end(txn);
+        Ok(r?)
+    }
+
+    /// Aborta la transacción, DDL incluido. Los árboles que hubiera creado quedan
+    /// huérfanos.
+    pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
+        let r = self.tm.rollback(txn);
+        self.end(txn);
+        Ok(r?)
+    }
+
+    fn end(&mut self, txn: TxnId) {
+        if self.ddl.remove(&txn) {
+            self.cache.clear();
+        }
+        // Víctimas de interbloqueo que el gestor abortó por su cuenta.
+        let tm = &self.tm;
+        self.ddl.retain(|t| tm.read_ts(*t).is_some());
+    }
+
+    // ---- Catálogo -------------------------------------------------------------------
+
+    /// Tablas que existen para `txn` (última versión confirmada o propia), por esquema y
+    /// nombre.
+    pub fn tables(&mut self, txn: TxnId) -> Result<Vec<(String, String)>> {
+        let rows =
+            self.tm
+                .scan_latest(txn, CATALOG_ROOT, &[NAME], Some(&[NAME + 1]), usize::MAX)?;
+        rows.into_iter()
+            .map(|(k, _)| {
+                let rest = &k[1..];
+                let sep = rest
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| corrupt("nombre"))?;
+                let s = String::from_utf8(rest[..sep].to_vec()).map_err(|_| corrupt("nombre"))?;
+                let n =
+                    String::from_utf8(rest[sep + 1..].to_vec()).map_err(|_| corrupt("nombre"))?;
+                Ok((s, n))
+            })
+            .collect()
+    }
+
+    fn table_id(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<Option<ObjectId>> {
+        let v = self
+            .tm
+            .get_latest(txn, CATALOG_ROOT, &name_key(schema, name))?;
+        v.map(|v| {
+            v.as_slice()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| corrupt("identificador de tabla"))
+        })
+        .transpose()
+    }
+
+    fn load(&mut self, txn: TxnId, id: ObjectId) -> Result<Option<TableDef>> {
+        let p = def::table_prefix(id);
+        let end = key::prefix_end(&p).expect("prefijo de tabla");
+        let recs = self
+            .tm
+            .scan_latest(txn, CATALOG_ROOT, &p, Some(&end), usize::MAX)?;
+        if recs.is_empty() {
+            return Ok(None);
+        }
+        def::assemble(&recs)
+            .map(Some)
+            .ok_or_else(|| corrupt("definición de tabla"))
+    }
+
+    /// Escribe los registros del catálogo que cambian de `old` a `new` (todos si no hay
+    /// `old`, ninguno de `new` si `new` es `None`). Comprueba antes que caben.
+    fn save(&mut self, txn: TxnId, old: Option<&TableDef>, new: Option<&TableDef>) -> Result<()> {
+        let before = old.map(def::records).unwrap_or_default();
+        let after = new.map(def::records).unwrap_or_default();
+        for (k, v) in &after {
+            if !self.tm.fits(CATALOG_ROOT, k.len(), v.len()) {
+                return Err(DbError::TooLarge);
+            }
+        }
+        for k in before.keys() {
+            if !after.contains_key(k) {
+                self.tm.delete(txn, CATALOG_ROOT, k)?;
+            }
+        }
+        for (k, v) in &after {
+            if before.get(k) != Some(v) {
+                self.tm.put(txn, CATALOG_ROOT, k, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lock_meta(&mut self, txn: TxnId, id: ObjectId, mode: LockMode) -> Result<()> {
+        self.tm
+            .lock_object(txn, META_SPACE, &id.to_be_bytes(), mode)?;
+        Ok(())
+    }
+
+    /// Definición de la tabla, con el bloqueo de metadatos compartido hasta el final de
+    /// la transacción. Puede devolver [`TxnError::Wait`] si hay DDL en curso sobre ella.
+    pub fn table(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<Arc<TableDef>> {
+        let id = self
+            .table_id(txn, schema, name)?
+            .ok_or(DbError::NoSuchTable)?;
+        self.lock_meta(txn, id, LockMode::Shared)?;
+        let own_ddl = self.ddl.contains(&txn);
+        if !own_ddl && let Some(d) = self.cache.get(&id) {
+            return Ok(d.clone());
+        }
+        let d = Arc::new(self.load(txn, id)?.ok_or(DbError::NoSuchTable)?);
+        if !own_ddl {
+            self.cache.insert(id, d.clone());
+        }
+        Ok(d)
+    }
+
+    /// Bloqueo exclusivo de metadatos y definición actual, para un DDL.
+    fn alter(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<TableDef> {
+        let id = self
+            .table_id(txn, schema, name)?
+            .ok_or(DbError::NoSuchTable)?;
+        self.lock_meta(txn, id, LockMode::Exclusive)?;
+        self.ddl.insert(txn);
+        self.load(txn, id)?.ok_or(DbError::NoSuchTable)
+    }
+
+    fn new_column(spec: &ColumnSpec) -> Result<Column> {
+        check_name(&spec.name)?;
+        let default = spec
+            .default
+            .as_ref()
+            .map(|v| {
+                spec.ty.coerce(v).map_err(|error| DbError::Type {
+                    column: spec.name.clone(),
+                    error,
+                })
+            })
+            .transpose()?;
+        if default == Some(Value::Null) && !spec.nullable {
+            return Err(DbError::NotNull(spec.name.clone()));
+        }
+        Ok(Column {
+            name: spec.name.clone(),
+            ty: spec.ty,
+            nullable: spec.nullable,
+            default,
+            missing: Value::Null,
+            dropped: false,
+        })
+    }
+
+    fn index_columns(d: &TableDef, cols: &[(String, bool)]) -> Result<Vec<(u16, bool)>> {
+        let mut out: Vec<(u16, bool)> = Vec::with_capacity(cols.len());
+        for (name, desc) in cols {
+            let pos = d
+                .column(name)
+                .ok_or_else(|| DbError::NoSuchColumn(name.clone()))?;
+            if out.iter().any(|&(p, _)| p as usize == pos) {
+                return Err(DbError::DuplicateColumn(name.clone()));
+            }
+            out.push((pos as u16, *desc));
+        }
+        Ok(out)
+    }
+
+    /// `CREATE TABLE`. Devuelve el identificador de la tabla.
+    pub fn create_table(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        spec: &TableSpec,
+    ) -> Result<ObjectId> {
+        check_name(schema)?;
+        check_name(name)?;
+        if spec.columns.is_empty() {
+            return Err(DbError::LastColumn);
+        }
+        let mut columns: Vec<Column> = Vec::with_capacity(spec.columns.len());
+        for c in &spec.columns {
+            if columns.iter().any(|o| o.name.eq_ignore_ascii_case(&c.name)) {
+                return Err(DbError::DuplicateColumn(c.name.clone()));
+            }
+            columns.push(Self::new_column(c)?);
+        }
+        let mut d = TableDef {
+            id: 0,
+            schema: schema.to_string(),
+            name: name.to_string(),
+            columns,
+            primary: Index {
+                id: 0,
+                name: "PRIMARY".into(),
+                root: CATALOG_ROOT,
+                created_by: txn,
+                unique: true,
+                columns: Vec::new(),
+            },
+            secondary: Vec::new(),
+        };
+        d.primary.columns = Self::index_columns(&d, &spec.primary_key)?;
+        // Las columnas de la clave primaria son NOT NULL, como en MySQL.
+        for &(p, _) in &d.primary.columns {
+            d.columns[p as usize].nullable = false;
+            if d.columns[p as usize].default == Some(Value::Null) {
+                return Err(DbError::NotNull(d.columns[p as usize].name.clone()));
+            }
+        }
+        let mut secondary = Vec::new();
+        for i in &spec.indexes {
+            check_name(&i.name)?;
+            if i.name.eq_ignore_ascii_case("PRIMARY")
+                || secondary
+                    .iter()
+                    .any(|(n, _): &(String, _)| n.eq_ignore_ascii_case(&i.name))
+            {
+                return Err(DbError::DuplicateIndex(i.name.clone()));
+            }
+            secondary.push((i.name.clone(), Self::index_columns(&d, &i.columns)?));
+        }
+        // Validado: a partir de aquí se escribe.
+        let nk = name_key(schema, name);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_some() {
+            return Err(DbError::TableExists);
+        }
+        self.ddl.insert(txn);
+        d.id = self.tm.allocate_id()?;
+        d.primary.id = self.tm.allocate_id()?;
+        d.primary.root = self.tm.create_table()?;
+        for ((name, columns), spec) in secondary.into_iter().zip(&spec.indexes) {
+            d.secondary.push(Index {
+                id: self.tm.allocate_id()?,
+                name,
+                root: self.tm.create_table()?,
+                created_by: txn,
+                unique: spec.unique,
+                columns,
+            });
+        }
+        self.lock_meta(txn, d.id, LockMode::Exclusive)?;
+        self.save(txn, None, Some(&d))?;
+        self.tm.put(txn, CATALOG_ROOT, &nk, &d.id.to_be_bytes())?;
+        Ok(d.id)
+    }
+
+    /// `DROP TABLE`. Los árboles de la tabla quedan sin referencias (de ahí saldrá la
+    /// papelera de reciclaje).
+    pub fn drop_table(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<()> {
+        let nk = name_key(schema, name);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_none() {
+            return Err(DbError::NoSuchTable);
+        }
+        let d = self.alter(txn, schema, name)?;
+        self.save(txn, Some(&d), None)?;
+        self.tm.delete(txn, CATALOG_ROOT, &nk)?;
+        Ok(())
+    }
+
+    /// `ALTER TABLE ... ADD COLUMN` (al final), instantáneo: solo cambia el catálogo. Las
+    /// filas ya escritas toman el valor por defecto (o el implícito de MySQL si la
+    /// columna es `NOT NULL` sin `DEFAULT`).
+    pub fn add_column(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        spec: &ColumnSpec,
+    ) -> Result<()> {
+        let mut col = Self::new_column(spec)?;
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        if d.column(&spec.name).is_some() {
+            return Err(DbError::DuplicateColumn(spec.name.clone()));
+        }
+        col.missing = match (&col.default, col.nullable) {
+            (Some(v), _) => v.clone(),
+            (None, true) => Value::Null,
+            (None, false) => col.ty.implicit_default(),
+        };
+        d.columns.push(col);
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    /// `ALTER TABLE ... DROP COLUMN`, instantáneo: la columna deja de verse y su posición
+    /// física queda hasta reconstruir la tabla.
+    pub fn drop_column(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        column: &str,
+    ) -> Result<()> {
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        let pos = d
+            .column(column)
+            .ok_or_else(|| DbError::NoSuchColumn(column.to_string()))?;
+        if d.width() == 1 {
+            return Err(DbError::LastColumn);
+        }
+        let in_index = std::iter::once(&d.primary)
+            .chain(&d.secondary)
+            .any(|i| i.columns.iter().any(|&(p, _)| p as usize == pos));
+        if in_index {
+            return Err(DbError::ColumnInIndex(column.to_string()));
+        }
+        d.columns[pos].dropped = true;
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    /// `CREATE INDEX`: crea el árbol y lo llena con las filas de la tabla. Con el bloqueo
+    /// exclusivo de metadatos no hay escrituras concurrentes en ella.
+    pub fn create_index(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        spec: &IndexSpec,
+    ) -> Result<()> {
+        check_name(&spec.name)?;
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        if spec.name.eq_ignore_ascii_case("PRIMARY") || d.index(&spec.name).is_some() {
+            return Err(DbError::DuplicateIndex(spec.name.clone()));
+        }
+        let columns = Self::index_columns(&d, &spec.columns)?;
+        let rows = self
+            .tm
+            .scan_latest(txn, d.primary.root, &[], None, usize::MAX)?;
+        // El índice se llena con la última versión de cada fila. Si la instantánea de la
+        // transacción no es esa, sus lecturas por el índice no cuadrarían con las de la
+        // tabla: como InnoDB, hay que repetir la transacción.
+        if self.tm.scan(txn, d.primary.root, &[], None, usize::MAX)? != rows {
+            return Err(DbError::TableDefChanged);
+        }
+        let mut idx = Index {
+            id: 0,
+            name: spec.name.clone(),
+            root: CATALOG_ROOT,
+            created_by: txn,
+            unique: spec.unique,
+            columns,
+        };
+        let types = d.types();
+        let mut entries = BTreeMap::new();
+        let mut values = BTreeSet::new();
+        for (pk, bytes) in &rows {
+            let phys = self.physical_of(&d, bytes)?;
+            if let Some(v) = unique_value(&idx, &types, &phys)
+                && !values.insert(v)
+            {
+                return Err(DbError::DuplicateKey(spec.name.clone()));
+            }
+            entries.insert(entry_key(&idx, &types, &phys, pk), pk.clone());
+        }
+        idx.id = self.tm.allocate_id()?;
+        idx.root = self.tm.create_table()?;
+        for (k, pk) in &entries {
+            if !self.tm.fits(idx.root, k.len(), pk.len()) {
+                return Err(DbError::TooLarge);
+            }
+        }
+        for (k, pk) in entries {
+            self.tm.put(txn, idx.root, &k, &pk)?;
+        }
+        d.secondary.push(idx);
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    /// `DROP INDEX`.
+    pub fn drop_index(&mut self, txn: TxnId, schema: &str, name: &str, index: &str) -> Result<()> {
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        let i = d
+            .secondary
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(index))
+            .ok_or_else(|| DbError::NoSuchIndex(index.to_string()))?;
+        d.secondary.remove(i);
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    // ---- Filas ----------------------------------------------------------------------
+
+    /// Valores físicos (uno por columna, `NULL` en las quitadas) de una fila visible.
+    fn physical(d: &TableDef, row: &[Value]) -> Result<Vec<Value>> {
+        let expected = d.width();
+        if row.len() != expected {
+            return Err(DbError::ColumnCount {
+                expected,
+                got: row.len(),
+            });
+        }
+        let mut vals = row.iter();
+        let mut out = Vec::with_capacity(d.columns.len());
+        for c in &d.columns {
+            if c.dropped {
+                out.push(Value::Null);
+                continue;
+            }
+            let v =
+                c.ty.coerce(vals.next().expect("contadas"))
+                    .map_err(|error| DbError::Type {
+                        column: c.name.clone(),
+                        error,
+                    })?;
+            if v == Value::Null && !c.nullable {
+                return Err(DbError::NotNull(c.name.clone()));
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Valores físicos de una fila guardada, con el valor de `missing` para las columnas
+    /// añadidas después de escribirla.
+    fn physical_of(&self, d: &TableDef, bytes: &[u8]) -> Result<Vec<Value>> {
+        let mut vals = row::decode(&d.types(), bytes).map_err(|_| corrupt("fila"))?;
+        for c in &d.columns[vals.len()..] {
+            vals.push(c.missing.clone());
+        }
+        Ok(vals)
+    }
+
+    fn visible_of(d: &TableDef, phys: Vec<Value>) -> Vec<Value> {
+        phys.into_iter()
+            .zip(&d.columns)
+            .filter(|(_, c)| !c.dropped)
+            .map(|(v, _)| v)
+            .collect()
+    }
+
+    /// Clave codificada de un prefijo de las columnas de `idx`.
+    fn prefix(d: &TableDef, idx: &Index, vals: &[Value]) -> Result<Vec<u8>> {
+        if vals.len() > idx.columns.len() {
+            return Err(DbError::ColumnCount {
+                expected: idx.columns.len(),
+                got: vals.len(),
+            });
+        }
+        let mut out = Vec::new();
+        for (&(pos, desc), v) in idx.columns.iter().zip(vals) {
+            let c = &d.columns[pos as usize];
+            let v = c.ty.coerce(v).map_err(|error| DbError::Type {
+                column: c.name.clone(),
+                error,
+            })?;
+            key::encode(&mut out, c.ty, &v, desc);
+        }
+        Ok(out)
+    }
+
+    /// Clave primaria codificada a partir de los valores de sus columnas.
+    pub fn primary_key(&self, d: &TableDef, vals: &[Value]) -> Result<Vec<u8>> {
+        if d.hidden_key() {
+            return Err(DbError::HiddenKey);
+        }
+        if vals.len() != d.primary.columns.len() {
+            return Err(DbError::ColumnCount {
+                expected: d.primary.columns.len(),
+                got: vals.len(),
+            });
+        }
+        Self::prefix(d, &d.primary, vals)
+    }
+
+    /// Lectura de la instantánea por clave primaria (valores de sus columnas).
+    pub fn get(&mut self, txn: TxnId, d: &TableDef, pk: &[Value]) -> Result<Option<Vec<Value>>> {
+        let k = self.primary_key(d, pk)?;
+        self.get_by_key(txn, d, &k)
+    }
+
+    /// Lectura de la instantánea por clave primaria codificada.
+    pub fn get_by_key(&mut self, txn: TxnId, d: &TableDef, k: &[u8]) -> Result<Option<Vec<Value>>> {
+        match self.tm.get(txn, d.primary.root, k)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(Self::visible_of(d, self.physical_of(d, &bytes)?))),
+        }
+    }
+
+    fn range(
+        d: &TableDef,
+        idx: &Index,
+        lo: &[Value],
+        hi: &[Value],
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let lo = Self::prefix(d, idx, lo)?;
+        // Sin sucesor (prefijo todo 0xFF), el límite superior es el final del árbol.
+        let hi = if hi.is_empty() {
+            None
+        } else {
+            key::prefix_end(&Self::prefix(d, idx, hi)?)
+        };
+        Ok((lo, hi))
+    }
+
+    /// Hasta `limit` filas de la instantánea en orden de clave primaria, con
+    /// `lo <= clave <= hi` comparando prefijos en el orden del índice (un prefijo vacío no
+    /// limita).
+    pub fn scan(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        lo: &[Value],
+        hi: &[Value],
+        limit: usize,
+    ) -> Result<Rows> {
+        let (lo, hi) = Self::range(d, &d.primary, lo, hi)?;
+        let raw = self
+            .tm
+            .scan(txn, d.primary.root, &lo, hi.as_deref(), limit)?;
+        raw.into_iter()
+            .map(|(k, v)| Ok((k, Self::visible_of(d, self.physical_of(d, &v)?))))
+            .collect()
+    }
+
+    /// Como [`Database::scan`] pero por un índice secundario: filas en el orden del índice.
+    pub fn scan_index(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        index: &str,
+        lo: &[Value],
+        hi: &[Value],
+        limit: usize,
+    ) -> Result<Rows> {
+        let idx = d
+            .index(index)
+            .ok_or_else(|| DbError::NoSuchIndex(index.to_string()))?
+            .clone();
+        if !self.tm.sees(txn, idx.created_by)? {
+            return Err(DbError::TableDefChanged);
+        }
+        let (lo, hi) = Self::range(d, &idx, lo, hi)?;
+        let entries = self
+            .tm
+            .scan(txn, idx.root, &lo, hi.as_deref(), usize::MAX)?;
+        let types = d.types();
+        let mut out = Vec::new();
+        for (k, pk) in entries {
+            if out.len() >= limit {
+                break;
+            }
+            // La entrada puede ser de otra versión de la fila: una transacción que
+            // escribe sobre un cambio posterior a su instantánea ve la entrada vieja de la
+            // instantánea, y la fila quizá ya no (la borró) o tiene otra clave (ve su
+            // versión). Vale solo la entrada de la versión visible (InnoDB:
+            // row_sel_sec_rec_is_for_clust_rec). Las incoherencias reales las busca
+            // `verify`, que lee sin escrituras propias.
+            let Some(bytes) = self.tm.get(txn, d.primary.root, &pk)? else {
+                continue;
+            };
+            let phys = self.physical_of(d, &bytes)?;
+            if entry_key(&idx, &types, &phys, &pk) != k {
+                continue;
+            }
+            out.push((pk, Self::visible_of(d, phys)));
+        }
+        Ok(out)
+    }
+
+    /// Lectura bloqueante (`SELECT ... FOR UPDATE`) por clave primaria codificada.
+    pub fn get_for_update(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        pk: &[u8],
+    ) -> Result<Option<Vec<Value>>> {
+        match self.tm.get_for_update(txn, d.primary.root, pk)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(Self::visible_of(d, self.physical_of(d, &bytes)?))),
+        }
+    }
+
+    /// Entradas de los índices secundarios para una fila.
+    fn entries(d: &TableDef, phys: &[Value], pk: &[u8]) -> Vec<(PageId, Vec<u8>)> {
+        let types = d.types();
+        d.secondary
+            .iter()
+            .map(|i| (i.root, entry_key(i, &types, phys, pk)))
+            .collect()
+    }
+
+    /// Bloquea las entradas nuevas y comprueba la unicidad. Las entradas de índices no
+    /// únicos llevan la clave primaria, así que no pueden chocar.
+    /// Comprueba que ninguna fila viva, salvo las de `allowed`, tenga `value` en el
+    /// índice único `idx`. Bloquea antes el valor, como el bloqueo del hueco de InnoDB,
+    /// así que quien escriba el mismo valor espera: lo que se lee es lo confirmado o lo
+    /// propio.
+    fn check_unique(
+        &mut self,
+        txn: TxnId,
+        idx: &Index,
+        value: &[u8],
+        allowed: &[&[u8]],
+    ) -> Result<()> {
+        self.tm
+            .lock_object(txn, idx.root.raw(), value, LockMode::Exclusive)?;
+        let end = key::prefix_end(value);
+        let live = self
+            .tm
+            .scan_latest(txn, idx.root, value, end.as_deref(), usize::MAX)?;
+        if live.iter().any(|(_, pk)| !allowed.contains(&pk.as_slice())) {
+            return Err(DbError::DuplicateKey(idx.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Bloquea las entradas nuevas de una fila y comprueba los índices únicos.
+    fn claim(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        phys: &[Value],
+        entries: &[(PageId, Vec<u8>)],
+        allowed: &[&[u8]],
+    ) -> Result<()> {
+        let types = d.types();
+        for (i, (root, k)) in d.secondary.iter().zip(entries) {
+            debug_assert_eq!(i.root, *root);
+            if let Some(v) = unique_value(i, &types, phys) {
+                self.check_unique(txn, i, &v, allowed)?;
+            }
+            self.tm.get_for_update(txn, *root, k)?;
+        }
+        Ok(())
+    }
+
+    fn check_fits(
+        &self,
+        d: &TableDef,
+        pk: &[u8],
+        value: &[u8],
+        entries: &[(PageId, Vec<u8>)],
+    ) -> Result<()> {
+        let ok = self.tm.fits(d.primary.root, pk.len(), value.len())
+            && entries
+                .iter()
+                .all(|(root, k)| self.tm.fits(*root, k.len(), pk.len()));
+        if ok { Ok(()) } else { Err(DbError::TooLarge) }
+    }
+
+    /// `INSERT`: devuelve la clave primaria codificada de la fila. Primero bloquea y
+    /// comprueba todas las claves y después escribe, así que un error no deja la
+    /// sentencia a medias.
+    pub fn insert(&mut self, txn: TxnId, d: &TableDef, row_vals: &[Value]) -> Result<Vec<u8>> {
+        let phys = Self::physical(d, row_vals)?;
+        let value = row::encode(&d.types(), &phys).map_err(|_| DbError::TooLarge)?;
+        let pk = if d.hidden_key() {
+            self.tm.allocate_id()?.to_be_bytes().to_vec()
+        } else {
+            encode_columns(&d.primary, &d.types(), &phys)
+        };
+        let entries = Self::entries(d, &phys, &pk);
+        self.check_fits(d, &pk, &value, &entries)?;
+        if self.tm.get_for_update(txn, d.primary.root, &pk)?.is_some() {
+            return Err(DbError::DuplicateKey("PRIMARY".into()));
+        }
+        self.claim(txn, d, &phys, &entries, &[])?;
+        self.tm.put(txn, d.primary.root, &pk, &value)?;
+        for (root, k) in entries {
+            self.tm.put(txn, root, &k, &pk)?;
+        }
+        Ok(pk)
+    }
+
+    /// `DELETE` de la fila con esa clave primaria codificada. Devuelve si existía.
+    pub fn delete(&mut self, txn: TxnId, d: &TableDef, pk: &[u8]) -> Result<bool> {
+        let Some(bytes) = self.tm.get_for_update(txn, d.primary.root, pk)? else {
+            return Ok(false);
+        };
+        let phys = self.physical_of(d, &bytes)?;
+        let entries = Self::entries(d, &phys, pk);
+        for (root, k) in &entries {
+            self.tm.get_for_update(txn, *root, k)?;
+        }
+        for (root, k) in &entries {
+            self.tm.delete(txn, *root, k)?;
+        }
+        self.tm.delete(txn, d.primary.root, pk)?;
+        Ok(true)
+    }
+
+    /// `UPDATE` de la fila con esa clave primaria codificada, sustituyendo todas sus
+    /// columnas visibles. Devuelve la clave nueva (cambia si cambia la clave primaria), o
+    /// `None` si la fila no existe.
+    pub fn update(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        pk: &[u8],
+        row_vals: &[Value],
+    ) -> Result<Option<Vec<u8>>> {
+        let new_phys = Self::physical(d, row_vals)?;
+        let value = row::encode(&d.types(), &new_phys).map_err(|_| DbError::TooLarge)?;
+        let new_pk = if d.hidden_key() {
+            pk.to_vec()
+        } else {
+            encode_columns(&d.primary, &d.types(), &new_phys)
+        };
+        let new_entries = Self::entries(d, &new_phys, &new_pk);
+        self.check_fits(d, &new_pk, &value, &new_entries)?;
+        let Some(bytes) = self.tm.get_for_update(txn, d.primary.root, pk)? else {
+            return Ok(None);
+        };
+        let old_entries = Self::entries(d, &self.physical_of(d, &bytes)?, pk);
+        if new_pk != pk
+            && self
+                .tm
+                .get_for_update(txn, d.primary.root, &new_pk)?
+                .is_some()
+        {
+            return Err(DbError::DuplicateKey("PRIMARY".into()));
+        }
+        for (root, k) in &old_entries {
+            self.tm.get_for_update(txn, *root, k)?;
+        }
+        self.claim(txn, d, &new_phys, &new_entries, &[pk, &new_pk])?;
+        // Todo bloqueado y comprobado: escribir.
+        for (old, new) in old_entries.iter().zip(&new_entries) {
+            if old.1 != new.1 {
+                self.tm.delete(txn, old.0, &old.1)?;
+            }
+            // Una entrada que no cambia se reescribe solo si la instantánea no la ve (la
+            // escribió una transacción posterior): si no, la propia transacción no
+            // encontraría su fila al leer por el índice.
+            let rewrite = old.1 != new.1
+                || new_pk != pk
+                || self.tm.get(txn, new.0, &new.1)?.as_deref() != Some(new_pk.as_slice());
+            if rewrite {
+                self.tm.put(txn, new.0, &new.1, &new_pk)?;
+            }
+        }
+        if new_pk != pk {
+            self.tm.delete(txn, d.primary.root, pk)?;
+        }
+        self.tm.put(txn, d.primary.root, &new_pk, &value)?;
+        Ok(Some(new_pk))
+    }
+
+    /// Comprueba todas las tablas (como `CHECK TABLE`): cada fila se decodifica, y cada
+    /// índice secundario tiene exactamente las entradas de las filas de la instantánea.
+    pub fn verify(&mut self, txn: TxnId) -> Result<VerifyReport> {
+        let mut report = VerifyReport::default();
+        let recs = self
+            .tm
+            .scan(txn, CATALOG_ROOT, &ALL, Some(&ALL_END), usize::MAX)?;
+        for d in group(recs)? {
+            report.tables += 1;
+            let rows = self.tm.scan(txn, d.primary.root, &[], None, usize::MAX)?;
+            let mut expected: Vec<BTreeMap<Vec<u8>, Vec<u8>>> =
+                vec![BTreeMap::new(); d.secondary.len()];
+            let mut unique: Vec<BTreeSet<Vec<u8>>> = vec![BTreeSet::new(); d.secondary.len()];
+            for (pk, bytes) in &rows {
+                let phys = self.physical_of(&d, bytes)?;
+                if !d.hidden_key() && encode_columns(&d.primary, &d.types(), &phys) != *pk {
+                    return Err(corrupt("clave primaria distinta de la fila"));
+                }
+                let types = d.types();
+                for ((e, seen), (i, (_, k))) in expected
+                    .iter_mut()
+                    .zip(unique.iter_mut())
+                    .zip(d.secondary.iter().zip(Self::entries(&d, &phys, pk)))
+                {
+                    if let Some(v) = unique_value(i, &types, &phys)
+                        && !seen.insert(v)
+                    {
+                        return Err(corrupt("valor único repetido"));
+                    }
+                    e.insert(k, pk.clone());
+                }
+            }
+            report.rows += rows.len();
+            for (i, e) in d.secondary.iter().zip(expected) {
+                let actual: BTreeMap<_, _> = self
+                    .tm
+                    .scan(txn, i.root, &[], None, usize::MAX)?
+                    .into_iter()
+                    .collect();
+                if actual != e {
+                    return Err(DbError::Corrupt(format!(
+                        "índice {}.{}: {} entradas, {} esperadas",
+                        d.name,
+                        i.name,
+                        actual.len(),
+                        e.len()
+                    )));
+                }
+                report.entries += actual.len();
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Columnas de `idx` codificadas desde los valores físicos de la fila.
+fn encode_columns(idx: &Index, types: &[ColumnType], phys: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(pos, desc) in &idx.columns {
+        key::encode(&mut out, types[pos as usize], &phys[pos as usize], desc);
+    }
+    out
+}
+
+/// Clave de la entrada de un índice secundario: sus columnas y la clave primaria detrás,
+/// también en los únicos (InnoDB). Así dos versiones de filas distintas con el mismo
+/// valor son entradas distintas, y una instantánea ve la suya.
+fn entry_key(idx: &Index, types: &[ColumnType], phys: &[Value], pk: &[u8]) -> Vec<u8> {
+    let mut k = encode_columns(idx, types, phys);
+    k.extend_from_slice(pk);
+    k
+}
+
+/// Valor que debe ser único: las columnas de un índice único si ninguna es `NULL`
+/// (MySQL admite varios `NULL` en un índice único).
+fn unique_value(idx: &Index, types: &[ColumnType], phys: &[Value]) -> Option<Vec<u8>> {
+    let has_null = idx
+        .columns
+        .iter()
+        .any(|&(p, _)| phys[p as usize] == Value::Null);
+    (idx.unique && !has_null).then(|| encode_columns(idx, types, phys))
+}

@@ -21,11 +21,13 @@
 //!   un interbloqueo aborta a la transacción que lo provoca ([`TxnError::Deadlock`]).
 //!
 //! Límites de este hito: sin purga de versiones antiguas, sin bloqueos de hueco
-//! (next-key) ni SERIALIZABLE, y la creación de tablas no es transaccional. Las raíces de
-//! los árboles del sistema son fijas hasta que llegue el catálogo.
+//! (next-key) ni SERIALIZABLE, y la creación de un árbol no es transaccional: si la
+//! transacción que lo crea aborta, el árbol queda huérfano. Las raíces de los árboles del
+//! sistema son fijas, como el `bootstrap$` de Oracle o la página de arranque de SQL
+//! Server.
 
 use crate::TxnId;
-use crate::lock::{Acquire, LockManager};
+use crate::lock::{Acquire, LockManager, LockMode};
 use kabi_env::Disk;
 use kabi_storage::{BTree, PageId, Store, TreeError};
 use std::collections::BTreeMap;
@@ -38,6 +40,9 @@ pub type Ts = u64;
 pub const STATUS_ROOT: PageId = PageId::new(0, 1);
 /// Raíz del almacén de versiones.
 pub const VERSIONS_ROOT: PageId = PageId::new(0, 2);
+/// Espacio de bloqueos reservado para objetos que no son filas (metadatos). No choca con
+/// las raíces de las tablas.
+pub const META_SPACE: u64 = u64::MAX;
 
 const CLOCK_KEY: &[u8] = b"clock";
 const CLOCK_BLOCK: u64 = 1024;
@@ -242,6 +247,17 @@ impl<D: Disk> TxnManager<D> {
         Ok(root)
     }
 
+    /// `true` si una fila con esa clave y ese valor cabe en la tabla (y su versión
+    /// anterior, en el almacén de versiones).
+    pub fn fits(&self, table: PageId, key_len: usize, value_len: usize) -> bool {
+        let tree = self.tree(table);
+        let rec = REC_HDR + value_len;
+        let version_key = 12;
+        key_len <= tree.max_key()
+            && key_len + rec <= tree.max_entry()
+            && version_key + rec <= self.versions.max_entry()
+    }
+
     /// Registra una tabla existente.
     pub fn open_table(&mut self, root: PageId) {
         let tree = BTree::open(&self.store, root);
@@ -302,8 +318,8 @@ impl<D: Disk> TxnManager<D> {
     fn tree(&self, table: PageId) -> BTree {
         self.tables
             .get(&table)
-            .expect("tabla no registrada")
-            .clone()
+            .cloned()
+            .unwrap_or_else(|| BTree::open(&self.store, table))
     }
 
     fn status_of(&mut self, writer: TxnId, me: TxnId) -> Result<Status> {
@@ -387,6 +403,18 @@ impl<D: Disk> TxnManager<D> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let read_ts = self.check_active(txn)?;
+        self.scan_at(txn, read_ts, table, lo, hi, limit)
+    }
+
+    fn scan_at(
+        &mut self,
+        txn: TxnId,
+        read_ts: Ts,
+        table: PageId,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.tree(table);
         let mut out = Vec::new();
         for (k, mut rec) in tree.scan(&mut self.store, lo, hi, usize::MAX)? {
@@ -400,8 +428,64 @@ impl<D: Disk> TxnManager<D> {
         Ok(out)
     }
 
+    /// Última versión confirmada (o propia) de `key`, sin bloquear: la lectura
+    /// confirmada de InnoDB. Sirve para el catálogo, protegido por bloqueos de metadatos.
+    pub fn get_latest(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.check_active(txn)?;
+        self.visible(table, key, txn, Ts::MAX)
+    }
+
+    /// Como [`TxnManager::scan`] pero con la última versión confirmada (o propia) de cada
+    /// fila, sin bloquear.
+    pub fn scan_latest(
+        &mut self,
+        txn: TxnId,
+        table: PageId,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.check_active(txn)?;
+        self.scan_at(txn, Ts::MAX, table, lo, hi, limit)
+    }
+
+    /// `true` si la instantánea de `txn` ve lo que escribió `writer`: es ella misma o
+    /// una transacción confirmada con timestamp menor o igual que el de lectura.
+    pub fn sees(&mut self, txn: TxnId, writer: TxnId) -> Result<bool> {
+        let read_ts = self.check_active(txn)?;
+        Ok(match self.status_of(writer, txn)? {
+            Status::Mine => true,
+            Status::Committed(ts) => ts <= read_ts,
+            Status::Active | Status::Aborted => false,
+        })
+    }
+
+    /// Bloquea un objeto que no es una fila (por ejemplo, los metadatos de una tabla en
+    /// el espacio [`META_SPACE`]) hasta el final de la transacción.
+    pub fn lock_object(
+        &mut self,
+        txn: TxnId,
+        space: u64,
+        key: &[u8],
+        mode: LockMode,
+    ) -> Result<()> {
+        self.check_active(txn)?;
+        self.lock_mode(txn, (space, key.to_vec()), mode)
+    }
+
+    /// Reserva un identificador único y creciente, que no se reutiliza tras una caída
+    /// (como una secuencia con caché de Oracle). Comparte contador con transacciones y
+    /// timestamps.
+    pub fn allocate_id(&mut self) -> Result<u64> {
+        self.tick()
+    }
+
     fn lock(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<()> {
-        match self.locks.acquire(txn, &(table.raw(), key.to_vec())) {
+        self.lock_mode(txn, (table.raw(), key.to_vec()), LockMode::Exclusive)
+    }
+
+    fn lock_mode(&mut self, txn: TxnId, key: (u64, Vec<u8>), mode: LockMode) -> Result<()> {
+        match self.locks.acquire_mode(txn, &key, mode) {
             Acquire::Granted => Ok(()),
             Acquire::Wait(h) => {
                 self.stats.waits += 1;
@@ -477,6 +561,9 @@ impl<D: Disk> TxnManager<D> {
         payload: Option<&[u8]>,
     ) -> Result<bool> {
         self.check_active(txn)?;
+        if !self.fits(table, key.len(), payload.map_or(0, <[u8]>::len)) {
+            return Err(TxnError::Storage(TreeError::TooLarge));
+        }
         self.lock(txn, table, key)?;
         let head = self.current_head(txn, table, key)?;
         let existed = head.as_ref().is_some_and(|r| !decode_header(r).tombstone);

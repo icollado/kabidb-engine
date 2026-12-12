@@ -8,7 +8,7 @@ mediante multi-Raft. Repositorio **público**, licencia **Apache 2.0**. El clien
 
 Workspace de Cargo; un crate por capa en `crates/`. Las dependencias bajan de capa, nunca suben:
 
-`kabi-server` → `kabi-agent` → `kabi-proc` → `kabi-sql` → `kabi-txn` → `kabi-raft` → `kabi-storage` → `kabi-types`
+`kabi-server` → `kabi-agent` → `kabi-proc` → `kabi-sql` → `kabi-catalog` → `kabi-txn` → `kabi-raft` → `kabi-storage` → `kabi-types`
 
 `kabi-wire` y `kabi-client` solo dependen de `kabi-types`. `kabi-env` define las interfaces
 de disco, reloj y aleatoriedad; `kabi-sim` y `kabi-runtime` las implementan y solo dependen
@@ -26,6 +26,8 @@ de `kabi-env`.
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en
   transacciones o MVCC: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test txn_sim`.
+  Un cambio en el catálogo, el DDL, el formato de filas o los índices (o en transacciones):
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
 - En cada pieza de diseño, partir de la mejor estrategia conocida de Oracle, SQL Server,
   MySQL/InnoDB e IBM Db2 (y de la investigación reciente), y dejar escrito de dónde viene.
