@@ -136,6 +136,7 @@ struct Frame {
 pub struct BufferManager<D> {
     cfg: BufferConfig,
     disks: Vec<D>,
+    doublewrite: Option<D>,
     rng: Rng,
     frames: Vec<Option<Frame>>,
     free: Vec<u32>,
@@ -163,6 +164,7 @@ impl<D: Disk> BufferManager<D> {
         Self {
             cfg,
             disks,
+            doublewrite: None,
             rng,
             frames: Vec::new(),
             free: Vec::new(),
@@ -193,9 +195,27 @@ impl<D: Disk> BufferManager<D> {
         &self.stats
     }
 
-    /// Devuelve los discos, por ejemplo para simular una caída.
+    /// Activa el doublewrite (como InnoDB): antes de sobrescribir páginas en su sitio,
+    /// se escriben y sincronizan en `disk`; tras una caída, una página rota se restaura
+    /// desde allí. El formato es una secuencia de `longitud u32 LE | página con CRC`.
+    pub fn with_doublewrite(mut self, disk: D) -> Self {
+        self.doublewrite = Some(disk);
+        self
+    }
+
+    /// Devuelve los discos de datos, por ejemplo para simular una caída.
     pub fn into_disks(self) -> Vec<D> {
         self.disks
+    }
+
+    /// Devuelve los discos de datos y el de doublewrite.
+    pub fn into_parts(self) -> (Vec<D>, Option<D>) {
+        (self.disks, self.doublewrite)
+    }
+
+    /// Disco de doublewrite, si lo hay.
+    pub fn doublewrite_mut(&mut self) -> Option<&mut D> {
+        self.doublewrite.as_mut()
     }
 
     /// Disco de la clase `class`.
@@ -381,6 +401,21 @@ impl<D: Disk> BufferManager<D> {
         page::format(&mut frame.buf, pid, swips, lsn);
     }
 
+    /// Copia de la página tal como iría a disco (con los *swips* desswizzleados), sin
+    /// CRC. Es la imagen completa que se guarda en el log.
+    pub(crate) fn page_image(&self, f: FrameId) -> Vec<u8> {
+        let mut image = self.frame(f).buf.to_vec();
+        for slot in 0..page::swip_count(&image) {
+            let at = page::swip_at(slot);
+            let raw = page::get_u64(&image, at);
+            if raw & HOT != 0 {
+                let child = self.frame(FrameId((raw & !HOT) as u32)).pid;
+                page::put_u64(&mut image, at, child.raw());
+            }
+        }
+        image
+    }
+
     /// `PageId` del marco.
     pub fn page_id(&self, f: FrameId) -> PageId {
         self.frame(f).pid
@@ -448,8 +483,8 @@ impl<D: Disk> BufferManager<D> {
                     .is_some_and(|fr| fr.dirty && page::lsn(&fr.buf) <= durable)
             })
             .collect();
-        for f in targets {
-            self.write_frame(f)?;
+        for batch in targets.chunks(64) {
+            self.write_batch(batch)?;
         }
         for i in 0..self.disks.len() {
             if let Err(e) = self.disks[i].sync() {
@@ -566,26 +601,52 @@ impl<D: Disk> BufferManager<D> {
     }
 
     /// Escribe la página con sus *swips* desswizzleados. No sincroniza.
-    fn write_frame(&mut self, f: FrameId) -> Result<()> {
-        let frame = self.frame(f);
-        let mut image = frame.buf.to_vec();
-        for slot in 0..page::swip_count(&image) {
-            let at = page::swip_at(slot);
-            let raw = page::get_u64(&image, at);
-            if raw & HOT != 0 {
-                let child = self.frame(FrameId((raw & !HOT) as u32)).pid;
-                page::put_u64(&mut image, at, child.raw());
+    /// Escribe las páginas en su sitio, pasando antes por el doublewrite si lo hay. Con
+    /// doublewrite sincroniza también los datos, para que la zona se pueda reutilizar en
+    /// el siguiente lote sin perder la copia de una escritura aún no duradera.
+    fn write_batch(&mut self, frames: &[FrameId]) -> Result<()> {
+        let images: Vec<(PageId, Vec<u8>)> = frames
+            .iter()
+            .map(|&f| {
+                let mut image = self.page_image(f);
+                page::seal(&mut image);
+                (self.frame(f).pid, image)
+            })
+            .collect();
+        if let Some(dw) = &mut self.doublewrite {
+            let mut area = Vec::new();
+            for (_, image) in &images {
+                area.extend_from_slice(&(image.len() as u32).to_le_bytes());
+                area.extend_from_slice(image);
+            }
+            if let Err(e) = dw.write_at(0, &area).and_then(|()| dw.sync()) {
+                self.poisoned = true;
+                return Err(Error::Io(e));
             }
         }
-        page::seal(&mut image);
-        let pid = frame.pid;
-        let offset = self.offset(pid);
-        if let Err(e) = self.disks[usize::from(pid.class())].write_at(offset, &image) {
-            self.poisoned = true;
-            return Err(Error::Io(e));
+        let mut classes = Vec::new();
+        for (pid, image) in &images {
+            let offset = self.offset(*pid);
+            if let Err(e) = self.disks[usize::from(pid.class())].write_at(offset, image) {
+                self.poisoned = true;
+                return Err(Error::Io(e));
+            }
+            if !classes.contains(&pid.class()) {
+                classes.push(pid.class());
+            }
         }
-        self.frame_mut(f).dirty = false;
-        self.stats.writes += 1;
+        if self.doublewrite.is_some() {
+            for class in classes {
+                if let Err(e) = self.disks[usize::from(class)].sync() {
+                    self.poisoned = true;
+                    return Err(Error::Io(e));
+                }
+            }
+        }
+        for &f in frames {
+            self.frame_mut(f).dirty = false;
+        }
+        self.stats.writes += frames.len() as u64;
         Ok(())
     }
 
@@ -683,7 +744,7 @@ impl<D: Disk> BufferManager<D> {
                     self.cooling_queue.push_back((f, generation));
                     continue;
                 }
-                self.write_frame(f)?;
+                self.write_batch(&[f])?;
             }
             self.release(f);
             self.stats.evicted += 1;

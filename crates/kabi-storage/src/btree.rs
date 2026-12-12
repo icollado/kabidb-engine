@@ -33,11 +33,17 @@
 //! - Como en LeanStore, un nodo con hijas en memoria no se puede enfriar: el pool debe
 //!   poder contener un camino entero de la raíz a una hoja, más tres nodos fijados al
 //!   partir. Con páginas de producción (64 KiB) eso son unos pocos megabytes.
-//! - Sin WAL todavía: tras una caída solo vale lo que dejó un checkpoint sin cambios
-//!   posteriores. La durabilidad llega con el log en el siguiente hito.
+//!
+//! # Durabilidad
+//!
+//! Cada operación que modifica páginas es una mini-transacción del log
+//! ([`crate::wal`]): una inserción o un borrado en hoja se registra como cambio pequeño;
+//! una partición, como imagen de las páginas que toca. Ver [`crate::store`].
 
 use crate::buffer::{self, BufferManager, FrameId};
-use crate::page::{HEADER, Lsn, PageId, SWIP};
+use crate::page::{self, HEADER, PageId, SWIP};
+use crate::store::Store;
+use crate::wal::Redo;
 use kabi_env::Disk;
 use std::cmp::Ordering;
 use std::fmt;
@@ -76,8 +82,8 @@ impl From<buffer::Error> for TreeError {
 /// Resultado del B+tree.
 pub type Result<T> = std::result::Result<T, TreeError>;
 
-/// Reparte números de página nuevos por clase. En el motor completo su estado irá en el
-/// log; de momento vive en memoria y quien lo usa lo conserva entre reinicios.
+/// Reparte números de página nuevos por clase. Tras una caída, [`Store`] lo reconstruye a
+/// partir del tamaño de los ficheros y de las páginas que aparecen en el log.
 #[derive(Debug, Clone)]
 pub struct PageAlloc {
     next: Vec<u64>,
@@ -89,6 +95,11 @@ impl PageAlloc {
         Self {
             next: vec![1; usize::from(classes)],
         }
+    }
+
+    /// Fija el próximo número de la clase `class`.
+    pub(crate) fn set_next(&mut self, class: u8, next: u64) {
+        self.next[usize::from(class)] = next;
     }
 
     /// Página nueva de la clase `class`.
@@ -226,7 +237,66 @@ fn remove_at(p: &mut [u8], i: usize) {
     put_u32(p, 8, used);
 }
 
-/// B+tree cuya raíz es una página fija del buffer manager.
+/// Inserta o sustituye `k → v` en una hoja. Mismo código en la operación normal y en el
+/// redo, para que la recuperación reproduzca la página byte a byte.
+fn leaf_put(p: &mut [u8], k: &[u8], v: &[u8]) {
+    match search(p, k) {
+        Ok(i) => {
+            remove_at(p, i);
+            insert_at(p, i, k, v);
+        }
+        Err(i) => insert_at(p, i, k, v),
+    }
+}
+
+fn leaf_del(p: &mut [u8], k: &[u8]) -> bool {
+    match search(p, k) {
+        Ok(i) => {
+            remove_at(p, i);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Aplica un cambio pequeño del log a una página completa (cabecera incluida).
+pub(crate) fn redo_apply(buf: &mut [u8], change: &Redo) {
+    let start = page::swip_at(page::swip_count(buf));
+    let p = &mut buf[start..];
+    match change {
+        Redo::Put { key, val, .. } => leaf_put(p, key, val),
+        Redo::Del { key, .. } => {
+            leaf_del(p, key);
+        }
+        Redo::Image { .. } => unreachable!("las imágenes no se aplican aquí"),
+    }
+}
+
+fn image<D: Disk>(bm: &BufferManager<D>, f: FrameId) -> Redo {
+    Redo::Image {
+        pid: bm.page_id(f),
+        data: bm.page_image(f),
+    }
+}
+
+/// Ejecuta `op`; si el pool está lleno de páginas sucias por delante del log, sincroniza
+/// el log (para poder desalojarlas) y reintenta una vez. Las operaciones del árbol solo
+/// fallan por memoria antes de modificar nada, así que reintentar es seguro.
+fn retry<D: Disk, T>(
+    store: &mut Store<D>,
+    mut op: impl FnMut(&mut Store<D>) -> Result<T>,
+) -> Result<T> {
+    store.check_alive()?;
+    match op(store) {
+        Err(TreeError::Buffer(buffer::Error::PoolFull)) => {
+            store.sync()?;
+            op(store)
+        }
+        r => r,
+    }
+}
+
+/// B+tree cuya raíz es una página fija del almacén.
 #[derive(Debug, Clone)]
 pub struct BTree {
     root: PageId,
@@ -236,8 +306,7 @@ pub struct BTree {
 }
 
 impl BTree {
-    fn sizes<D: Disk>(bm: &BufferManager<D>, root: PageId) -> Self {
-        let size = bm.page_size(root.class());
+    fn sizes(size: usize, root: PageId) -> Self {
         let fanout = (size / 64).clamp(4, 1024) as u16;
         let leaf_cap = size - HEADER;
         let inner_cap = size - HEADER - usize::from(fanout) * SWIP;
@@ -252,24 +321,24 @@ impl BTree {
     }
 
     /// Crea un árbol vacío con páginas de la clase `class`.
-    pub fn create<D: Disk>(
-        bm: &mut BufferManager<D>,
-        alloc: &mut PageAlloc,
-        class: u8,
-        lsn: Lsn,
-    ) -> Result<Self> {
-        let root = alloc.allocate(class);
-        let tree = Self::sizes(bm, root);
-        let f = bm.create(root, 0, lsn)?;
-        init(bm.payload_mut(f, lsn), LEAF);
-        bm.make_root(f);
-        bm.unfix(f);
-        Ok(tree)
+    pub fn create<D: Disk>(store: &mut Store<D>, class: u8) -> Result<Self> {
+        retry(store, |store| {
+            let lsn = store.next_lsn();
+            let root = store.alloc.allocate(class);
+            let tree = Self::sizes(store.bm.page_size(class), root);
+            let f = store.bm.create(root, 0, lsn)?;
+            init(store.bm.payload_mut(f, lsn), LEAF);
+            store.bm.make_root(f);
+            let img = image(&store.bm, f);
+            store.bm.unfix(f);
+            store.log(lsn, vec![img])?;
+            Ok(tree)
+        })
     }
 
     /// Abre un árbol existente a partir de su raíz.
-    pub fn open<D: Disk>(bm: &BufferManager<D>, root: PageId) -> Self {
-        Self::sizes(bm, root)
+    pub fn open<D: Disk>(store: &Store<D>, root: PageId) -> Self {
+        Self::sizes(store.bm.page_size(root.class()), root)
     }
 
     /// Página raíz.
@@ -296,12 +365,15 @@ impl BTree {
     }
 
     /// Valor de `k`, si existe.
-    pub fn get<D: Disk>(&self, bm: &mut BufferManager<D>, k: &[u8]) -> Result<Option<Vec<u8>>> {
-        let leaf = self.find_leaf(bm, k)?;
-        let p = bm.payload(leaf);
-        let out = search(p, k).ok().map(|i| val(p, i).to_vec());
-        bm.unfix(leaf);
-        Ok(out)
+    pub fn get<D: Disk>(&self, store: &mut Store<D>, k: &[u8]) -> Result<Option<Vec<u8>>> {
+        retry(store, |store| {
+            let bm = &mut store.bm;
+            let leaf = self.find_leaf(bm, k)?;
+            let p = bm.payload(leaf);
+            let out = search(p, k).ok().map(|i| val(p, i).to_vec());
+            bm.unfix(leaf);
+            Ok(out)
+        })
     }
 
     /// Baja hasta la hoja que contendría `k` y la devuelve fijada.
@@ -319,110 +391,127 @@ impl BTree {
         Ok(f)
     }
 
-    /// Inserta `k → v`, o sustituye el valor si `k` ya existe.
-    pub fn insert<D: Disk>(
-        &self,
-        bm: &mut BufferManager<D>,
-        alloc: &mut PageAlloc,
-        k: &[u8],
-        v: &[u8],
-        lsn: Lsn,
-    ) -> Result<()> {
+    /// Inserta `k → v`, o sustituye el valor si `k` ya existe. Es duradero cuando
+    /// [`Store::sync`] devuelve un LSN posterior.
+    pub fn insert<D: Disk>(&self, store: &mut Store<D>, k: &[u8], v: &[u8]) -> Result<()> {
         self.check_size(k, v)?;
+        retry(store, |store| self.insert_once(store, k, v))
+    }
+
+    fn insert_once<D: Disk>(&self, store: &mut Store<D>, k: &[u8], v: &[u8]) -> Result<()> {
         let need = k.len() + v.len() + SLOT;
-        let mut f = bm.fix_root(self.root)?;
-        if !self.has_room(bm, f, need) {
-            if let Err(e) = self.split_root(bm, alloc, f, lsn) {
-                bm.unfix(f);
+        let mut f = store.bm.fix_root(self.root)?;
+        if !self.has_room(&store.bm, f, need) {
+            if let Err(e) = self.split_root(store, f) {
+                store.bm.unfix(f);
                 return Err(e);
             }
         }
         for depth in 0.. {
             assert!(depth < 64, "árbol con ciclo o demasiado profundo");
-            if kind(bm.payload(f)) == LEAF {
-                let p = bm.payload_mut(f, lsn);
-                match search(p, k) {
-                    Ok(i) => {
-                        remove_at(p, i);
-                        insert_at(p, i, k, v);
-                    }
-                    Err(i) => insert_at(p, i, k, v),
-                }
-                bm.unfix(f);
+            if kind(store.bm.payload(f)) == LEAF {
+                let lsn = store.next_lsn();
+                leaf_put(store.bm.payload_mut(f, lsn), k, v);
+                let pid = store.bm.page_id(f);
+                store.bm.unfix(f);
+                let change = Redo::Put {
+                    pid,
+                    key: k.to_vec(),
+                    val: v.to_vec(),
+                };
+                store.log(lsn, vec![change])?;
                 return Ok(());
             }
-            let mut i = child_index(bm.payload(f), k);
-            let mut c = match fix(bm, f, i) {
+            let mut i = child_index(store.bm.payload(f), k);
+            let mut c = match fix(&mut store.bm, f, i) {
                 Ok(c) => c,
                 Err(e) => {
-                    bm.unfix(f);
+                    store.bm.unfix(f);
                     return Err(e);
                 }
             };
-            while !self.has_room(bm, c, need) {
-                let sep = match self.split_child(bm, alloc, f, i, c, lsn) {
+            while !self.has_room(&store.bm, c, need) {
+                let sep = match self.split_child(store, f, i, c) {
                     Ok(sep) => sep,
                     Err(e) => {
-                        bm.unfix(c);
-                        bm.unfix(f);
+                        store.bm.unfix(c);
+                        store.bm.unfix(f);
                         return Err(e);
                     }
                 };
                 if k >= sep.as_slice() {
-                    bm.unfix(c);
+                    store.bm.unfix(c);
                     i += 1;
-                    c = match fix(bm, f, i) {
+                    c = match fix(&mut store.bm, f, i) {
                         Ok(c) => c,
                         Err(e) => {
-                            bm.unfix(f);
+                            store.bm.unfix(f);
                             return Err(e);
                         }
                     };
                 }
             }
-            bm.unfix(f);
+            store.bm.unfix(f);
             f = c;
         }
         unreachable!()
     }
 
     /// Borra `k`. Devuelve si existía.
-    pub fn delete<D: Disk>(&self, bm: &mut BufferManager<D>, k: &[u8], lsn: Lsn) -> Result<bool> {
-        let leaf = self.find_leaf(bm, k)?;
-        let found = search(bm.payload(leaf), k).ok();
-        if let Some(i) = found {
-            remove_at(bm.payload_mut(leaf, lsn), i);
-        }
-        bm.unfix(leaf);
-        Ok(found.is_some())
+    pub fn delete<D: Disk>(&self, store: &mut Store<D>, k: &[u8]) -> Result<bool> {
+        retry(store, |store| {
+            let leaf = self.find_leaf(&mut store.bm, k)?;
+            if search(store.bm.payload(leaf), k).is_err() {
+                store.bm.unfix(leaf);
+                return Ok(false);
+            }
+            let lsn = store.next_lsn();
+            leaf_del(store.bm.payload_mut(leaf, lsn), k);
+            let pid = store.bm.page_id(leaf);
+            store.bm.unfix(leaf);
+            store.log(
+                lsn,
+                vec![Redo::Del {
+                    pid,
+                    key: k.to_vec(),
+                }],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Hasta `limit` entradas con `lo <= clave < hi` (`hi = None`: sin cota), en orden.
     pub fn scan<D: Disk>(
         &self,
-        bm: &mut BufferManager<D>,
+        store: &mut Store<D>,
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        if limit == 0 {
-            return Ok(out);
-        }
-        let root = bm.fix_root(self.root)?;
-        let r = scan_node(bm, root, lo, hi, limit, &mut out, 0);
-        bm.unfix(root);
-        r.map(|_| out)
+        retry(store, |store| {
+            let mut out = Vec::new();
+            if limit == 0 {
+                return Ok(out);
+            }
+            let bm = &mut store.bm;
+            let root = bm.fix_root(self.root)?;
+            let r = scan_node(bm, root, lo, hi, limit, &mut out, 0);
+            bm.unfix(root);
+            r.map(|_| out)
+        })
     }
 
     /// Comprueba la estructura del árbol: claves ordenadas y dentro de las cotas de sus
     /// separadores, hojas a la misma profundidad. Devuelve el número de entradas.
-    pub fn check<D: Disk>(&self, bm: &mut BufferManager<D>) -> Result<usize> {
-        let root = bm.fix_root(self.root)?;
-        let mut leaf_depth = None;
-        let r = check_node(bm, root, None, None, 0, &mut leaf_depth);
-        bm.unfix(root);
-        r
+    pub fn check<D: Disk>(&self, store: &mut Store<D>) -> Result<usize> {
+        retry(store, |store| {
+            let bm = &mut store.bm;
+            let root = bm.fix_root(self.root)?;
+            let mut leaf_depth = None;
+            let r = check_node(bm, root, None, None, 0, &mut leaf_depth);
+            bm.unfix(root);
+            r
+        })
     }
 
     fn has_room<D: Disk>(&self, bm: &BufferManager<D>, f: FrameId, need: usize) -> bool {
@@ -434,18 +523,20 @@ impl BTree {
         }
     }
 
-    /// Parte la hija `c` (en la posición `i` de `parent`) y devuelve el separador.
+    /// Parte la hija `c` (en la posición `i` de `parent`) y devuelve el separador. Es
+    /// una mini-transacción con la imagen de las tres páginas.
     fn split_child<D: Disk>(
         &self,
-        bm: &mut BufferManager<D>,
-        alloc: &mut PageAlloc,
+        store: &mut Store<D>,
         parent: FrameId,
         i: usize,
         c: FrameId,
-        lsn: Lsn,
     ) -> Result<Vec<u8>> {
-        let swips = bm.swip_count(c) as u16;
-        let n = bm.create(alloc.allocate(self.root.class()), swips, lsn)?;
+        let lsn = store.next_lsn();
+        let swips = store.bm.swip_count(c) as u16;
+        let pid = store.alloc.allocate(self.root.class());
+        let bm = &mut store.bm;
+        let n = bm.create(pid, swips, lsn)?;
         let k = kind(bm.payload(c));
         let items = entries(bm.payload(c));
         let total: usize = items.iter().map(|(a, b)| a.len() + b.len() + SLOT).sum();
@@ -480,21 +571,21 @@ impl BTree {
         }
         bm.link_child(parent, i + 1, n, lsn);
         insert_at(bm.payload_mut(parent, lsn), i, &sep, &[]);
+        let changes = vec![image(bm, c), image(bm, n), image(bm, parent)];
         bm.unfix(n);
+        store.log(lsn, changes)?;
         Ok(sep)
     }
 
-    /// La raíz conserva su `PageId`: su contenido pasa a una hija nueva, la raíz se
-    /// convierte en un nodo interno con esa única hija y después la hija se parte.
-    fn split_root<D: Disk>(
-        &self,
-        bm: &mut BufferManager<D>,
-        alloc: &mut PageAlloc,
-        root: FrameId,
-        lsn: Lsn,
-    ) -> Result<()> {
-        let swips = bm.swip_count(root);
-        let a = bm.create(alloc.allocate(self.root.class()), swips as u16, lsn)?;
+    /// La raíz conserva su `PageId`: su contenido pasa a una hija nueva y la raíz se
+    /// convierte en un nodo interno con esa única hija (una mini-transacción); después
+    /// la hija se parte (otra).
+    fn split_root<D: Disk>(&self, store: &mut Store<D>, root: FrameId) -> Result<()> {
+        let lsn = store.next_lsn();
+        let swips = store.bm.swip_count(root);
+        let pid = store.alloc.allocate(self.root.class());
+        let bm = &mut store.bm;
+        let a = bm.create(pid, swips as u16, lsn)?;
         let data = bm.payload(root).to_vec();
         bm.payload_mut(a, lsn).copy_from_slice(&data);
         for s in 0..swips {
@@ -505,8 +596,12 @@ impl BTree {
         bm.reformat(root, self.fanout, lsn);
         init(bm.payload_mut(root, lsn), INNER);
         bm.link_child(root, 0, a, lsn);
-        let r = self.split_child(bm, alloc, root, 0, a, lsn);
-        bm.unfix(a);
+        let changes = vec![image(bm, root), image(bm, a)];
+        let r = store
+            .log(lsn, changes)
+            .map_err(TreeError::from)
+            .and_then(|()| self.split_child(store, root, 0, a));
+        store.bm.unfix(a);
         r.map(|_| ())
     }
 }
@@ -651,16 +746,15 @@ mod tests {
         }
     }
 
-    fn setup(budget_pages: usize) -> (BufferManager<MemDisk>, PageAlloc) {
+    fn setup(budget_pages: usize) -> Store<MemDisk> {
         let cfg = BufferConfig {
             base_page_size: 512,
             classes: 1,
             memory_budget: budget_pages * 512,
             cooling_percent: 20,
         };
-        let mut bm = BufferManager::new(cfg, vec![MemDisk::default()], Rng::new(1));
-        bm.set_durable_lsn(u64::MAX);
-        (bm, PageAlloc::new(1))
+        let d = MemDisk::default;
+        Store::open(cfg, vec![d()], d(), d(), d(), Rng::new(1)).unwrap()
     }
 
     #[test]
@@ -685,29 +779,32 @@ mod tests {
 
     #[test]
     fn many_inserts_with_tiny_pool() {
-        let (mut bm, mut alloc) = setup(12);
-        let tree = BTree::create(&mut bm, &mut alloc, 0, 1).unwrap();
+        let mut store = setup(12);
+        let tree = BTree::create(&mut store, 0).unwrap();
         let mut model = BTreeMap::new();
         let mut rng = Rng::new(7);
-        for lsn in 2..5000 {
+        for n in 2..5000u32 {
             let k = rng.below(2000).to_be_bytes().to_vec();
             if rng.chance(0.2) {
                 assert_eq!(
-                    tree.delete(&mut bm, &k, lsn).unwrap(),
+                    tree.delete(&mut store, &k).unwrap(),
                     model.remove(&k).is_some()
                 );
             } else {
-                let v = vec![lsn as u8; rng.below(40) as usize];
-                tree.insert(&mut bm, &mut alloc, &k, &v, lsn).unwrap();
+                let v = vec![n as u8; rng.below(40) as usize];
+                tree.insert(&mut store, &k, &v).unwrap();
                 model.insert(k, v);
             }
         }
-        assert_eq!(tree.check(&mut bm).unwrap(), model.len());
+        assert_eq!(tree.check(&mut store).unwrap(), model.len());
         for (k, v) in &model {
-            assert_eq!(tree.get(&mut bm, k).unwrap().as_ref(), Some(v));
+            assert_eq!(tree.get(&mut store, k).unwrap().as_ref(), Some(v));
         }
-        let all = tree.scan(&mut bm, &[], None, usize::MAX).unwrap();
+        let all = tree.scan(&mut store, &[], None, usize::MAX).unwrap();
         assert_eq!(all, model.into_iter().collect::<Vec<_>>());
-        assert!(bm.stats().evicted > 0, "el pool debía desalojar");
+        assert!(
+            store.buffer().stats().evicted > 0,
+            "el pool debía desalojar"
+        );
     }
 }

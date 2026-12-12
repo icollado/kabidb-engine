@@ -10,8 +10,9 @@ Motor de base de datos SQL distribuido, open source (Apache 2.0) y escrito en Ru
 
 El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 
-> Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager. La fase 0
-> (simulador, Raft y buffer manager, cada uno con 100.000 semillas) está completa.
+> Estado: fase 1a en curso (nodo único). Hecho: B+tree sobre el buffer manager, con log
+> de redo, doublewrite, checkpoints y recuperación tras caída. La fase 0 (simulador, Raft
+> y buffer manager, cada uno con 100.000 semillas) está completa.
 
 ## Crates
 
@@ -67,8 +68,15 @@ KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim
 ```
 
 El B+tree se contrasta con un `BTreeMap` de referencia: inserciones, borrados, lecturas
-y recorridos por rango con claves de longitud variable, páginas pequeñas para forzar
-árboles profundos, comprobación de la estructura completa y reaperturas desde disco.
+y recorridos por rango con claves de longitud variable y páginas pequeñas para forzar
+árboles profundos, mezclados con `sync`, checkpoints, `fsync` fallidos y caídas en los
+cuatro discos (datos, doublewrite, log y control). Tras cada caída, el árbol debe
+contener lo confirmado más un prefijo de lo pendiente, con la estructura intacta.
+
+La durabilidad combina lo mejor de cada motor: redo ARIES con LSN por página (IBM Db2),
+mini-transacciones atómicas en el log y doublewrite para páginas rotas (InnoDB), y
+checksum por página con reparación desde réplica prevista para el clúster (SQL Server,
+Oracle).
 
 ```bash
 cargo test -p kabi-storage --test btree_sim

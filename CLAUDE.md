@@ -26,6 +26,8 @@ de `kabi-env`.
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
+- En cada pieza de diseño, partir de la mejor estrategia conocida de Oracle, SQL Server,
+  MySQL/InnoDB e IBM Db2 (y de la investigación reciente), y dejar escrito de dónde viene.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.
 - Dependencias externas con licencia compatible con Apache 2.0 (MIT, Apache, BSD, ISC).
