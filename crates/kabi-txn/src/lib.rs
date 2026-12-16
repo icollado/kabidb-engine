@@ -10,5 +10,5 @@ pub mod lock;
 /// Identificador de transacción.
 pub type TxnId = u64;
 
-pub use local::{META_SPACE, Ts, TxnError, TxnManager, TxnStats};
+pub use local::{META_SPACE, Savepoint, Ts, TxnError, TxnManager, TxnStats};
 pub use lock::{Acquire, LockManager, LockMode};

@@ -17,7 +17,7 @@
 use crate::def::{self, Column, Index, ObjectId, TableDef};
 use kabi_env::Disk;
 use kabi_storage::{KeyId, KeyState, PageId, Store, TreeError};
-use kabi_txn::{LockMode, META_SPACE, Ts, TxnError, TxnId, TxnManager, TxnStats};
+use kabi_txn::{LockMode, META_SPACE, Savepoint, Ts, TxnError, TxnId, TxnManager, TxnStats};
 use kabi_types::{ColumnType, TypeError, Value, key, row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -123,6 +123,8 @@ pub enum DbError {
     /// La instantánea es anterior al índice que se quiere leer: repetir la transacción
     /// (`ER_TABLE_DEF_CHANGED`, 1412, como InnoDB).
     TableDefChanged,
+    /// El punto de guardado no existe (`ER_SP_DOES_NOT_EXIST`, 1305).
+    NoSuchSavepoint(String),
     /// Datos o catálogo corruptos.
     Corrupt(String),
 }
@@ -150,6 +152,7 @@ impl fmt::Display for DbError {
             DbError::LastColumn => f.write_str("no se pueden quitar todas las columnas"),
             DbError::TooLarge => f.write_str("fila o clave demasiado grande"),
             DbError::HiddenKey => f.write_str("la tabla no tiene clave primaria"),
+            DbError::NoSuchSavepoint(n) => write!(f, "el punto de guardado '{n}' no existe"),
             DbError::TableDefChanged => {
                 f.write_str("la definición de la tabla cambió: repetir la transacción")
             }
@@ -337,6 +340,8 @@ pub struct Database<D> {
     tm: TxnManager<D>,
     cache: BTreeMap<ObjectId, Arc<TableDef>>,
     ddl: BTreeSet<TxnId>,
+    /// Puntos de guardado con nombre de cada transacción, del más viejo al más nuevo.
+    savepoints: BTreeMap<TxnId, Vec<(String, Savepoint)>>,
 }
 
 fn schema_key(schema: &str) -> Vec<u8> {
@@ -442,6 +447,7 @@ impl<D: Disk> Database<D> {
             tm,
             cache: BTreeMap::new(),
             ddl: BTreeSet::new(),
+            savepoints: BTreeMap::new(),
         }
     }
 
@@ -483,9 +489,68 @@ impl<D: Disk> Database<D> {
         if self.ddl.remove(&txn) {
             self.cache.clear();
         }
-        // Víctimas de interbloqueo que el gestor abortó por su cuenta.
+        // Puntos de guardado de `txn` y de las víctimas de interbloqueo que el gestor
+        // abortó por su cuenta.
         let tm = &self.tm;
         self.ddl.retain(|t| tm.read_ts(*t).is_some());
+        self.savepoints.retain(|t, _| tm.read_ts(*t).is_some());
+    }
+
+    // ---- Puntos de guardado -----------------------------------------------------------
+
+    /// `SAVEPOINT name`. Si ya había uno con ese nombre (sin distinguir mayúsculas), el
+    /// viejo desaparece, como en MySQL.
+    pub fn savepoint(&mut self, txn: TxnId, name: &str) -> Result<()> {
+        check_name(name)?;
+        let sp = self.tm.savepoint(txn)?;
+        let list = self.savepoints.entry(txn).or_default();
+        list.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        list.push((name.to_string(), sp));
+        Ok(())
+    }
+
+    fn savepoint_at(&self, txn: TxnId, name: &str) -> Result<usize> {
+        self.savepoints
+            .get(&txn)
+            .and_then(|l| l.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| DbError::NoSuchSavepoint(name.to_string()))
+    }
+
+    /// `ROLLBACK TO SAVEPOINT name`: deshace lo posterior, DDL incluido, y conserva los
+    /// bloqueos. El punto sigue valiendo; los posteriores desaparecen.
+    pub fn rollback_to_savepoint(&mut self, txn: TxnId, name: &str) -> Result<()> {
+        self.tm.ensure_active(txn)?;
+        let at = self.savepoint_at(txn, name)?;
+        let list = self.savepoints.get_mut(&txn).expect("puntos");
+        list.truncate(at + 1);
+        let sp = list[at].1;
+        self.tm.rollback_to(txn, sp)?;
+        Ok(())
+    }
+
+    /// `RELEASE SAVEPOINT name`: lo quita, con los posteriores, sin deshacer nada.
+    pub fn release_savepoint(&mut self, txn: TxnId, name: &str) -> Result<()> {
+        self.tm.ensure_active(txn)?;
+        let at = self.savepoint_at(txn, name)?;
+        self.savepoints.get_mut(&txn).expect("puntos").truncate(at);
+        Ok(())
+    }
+
+    /// Ejecuta `f` como una sentencia atómica: si falla, se deshace solo lo que hizo
+    /// ella (con sus cascadas) y la transacción sigue viva, como en MySQL. Un
+    /// [`TxnError::Wait`] también la deshace: se repite entera cuando el titular termine.
+    /// Si el gestor abortó la transacción (interbloqueo), no queda nada que deshacer.
+    pub fn statement<T>(
+        &mut self,
+        txn: TxnId,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let sp = self.tm.savepoint(txn)?;
+        let r = f(self);
+        if r.is_err() && self.tm.read_ts(txn).is_some() {
+            self.tm.rollback_to(txn, sp)?;
+        }
+        r
     }
 
     // ---- Catálogo -------------------------------------------------------------------

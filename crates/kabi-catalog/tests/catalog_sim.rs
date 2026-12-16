@@ -292,6 +292,8 @@ enum Op {
     ScanIndex(String, String),
     Get(String, Vec<Value>),
     Insert(String, Vec<Value>),
+    /// Varias filas en una sola sentencia atómica: todas o ninguna.
+    InsertMany(String, Vec<Vec<Value>>),
     Update(String, RowId, Vec<Value>),
     Delete(String, RowId),
     Create(String, TableSpec),
@@ -327,6 +329,39 @@ struct Session {
     bin_maybe_locked: BTreeSet<u64>,
     wrote: bool,
     pending: Option<Op>,
+    /// Puntos de guardado con nombre, del más viejo al más nuevo, con lo propio en ese
+    /// punto. Los bloqueos no vuelven atrás.
+    savepoints: Vec<(String, Own)>,
+}
+
+/// Lo que una transacción ha hecho, tal como lo restaura volver a un punto de guardado.
+#[derive(Debug, Clone, Default)]
+struct Own {
+    schema: BTreeMap<String, Option<MSchema>>,
+    rows: BTreeMap<(u64, RowId), Option<Vec<Value>>>,
+    db: Option<bool>,
+    bin_added: Vec<MBin>,
+    bin_removed: BTreeSet<u64>,
+}
+
+impl Session {
+    fn own(&self) -> Own {
+        Own {
+            schema: self.own_schema.clone(),
+            rows: self.own_rows.clone(),
+            db: self.own_db,
+            bin_added: self.bin_added.clone(),
+            bin_removed: self.bin_removed.clone(),
+        }
+    }
+
+    fn restore(&mut self, o: Own) {
+        self.own_schema = o.schema;
+        self.own_rows = o.rows;
+        self.own_db = o.db;
+        self.bin_added = o.bin_added;
+        self.bin_removed = o.bin_removed;
+    }
 }
 
 impl Session {
@@ -361,6 +396,12 @@ struct Totals {
     full_checks: u64,
     ai_ci_duplicates: u64,
     shredded_purges: u64,
+    multi_inserts: u64,
+    statements_undone: u64,
+    savepoints: u64,
+    savepoint_rollbacks: u64,
+    savepoint_releases: u64,
+    missing_savepoints: u64,
 }
 
 impl Totals {
@@ -389,6 +430,12 @@ impl Totals {
         self.full_checks += o.full_checks;
         self.ai_ci_duplicates += o.ai_ci_duplicates;
         self.shredded_purges += o.shredded_purges;
+        self.multi_inserts += o.multi_inserts;
+        self.statements_undone += o.statements_undone;
+        self.savepoints += o.savepoints;
+        self.savepoint_rollbacks += o.savepoint_rollbacks;
+        self.savepoint_releases += o.savepoint_releases;
+        self.missing_savepoints += o.missing_savepoints;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -418,6 +465,7 @@ fn kind(e: &DbError) -> String {
         DbError::TableDefChanged => "TableDefChanged".into(),
         DbError::NoSuchSchema(_) => "NoSuchSchema".into(),
         DbError::SchemaExists(_) => "SchemaExists".into(),
+        DbError::NoSuchSavepoint(n) => format!("NoSuchSavepoint({n})"),
         other => panic!("error inesperado: {other}"),
     }
 }
@@ -514,6 +562,7 @@ enum Done {
     Rows(Vec<(Vec<u8>, Vec<Value>)>),
     Row(Option<Vec<Value>>),
     Key(Vec<u8>),
+    Keys(Vec<Vec<u8>>),
     Updated(Option<Vec<u8>>),
     Deleted(bool),
     Created(u64),
@@ -835,7 +884,16 @@ impl Sim {
                 };
                 Op::Get(name, pk)
             }
-            25..48 => Op::Insert(name, self.row(&s)),
+            25..44 => Op::Insert(name, self.row(&s)),
+            44..48 => {
+                let n = self.rng.range(2, 5) as usize;
+                let mut rows: Vec<Vec<Value>> = (0..n).map(|_| self.row(&s)).collect();
+                // A veces dos filas iguales: la segunda choca con la primera.
+                if self.rng.chance(0.3) {
+                    rows[n - 1] = rows[0].clone();
+                }
+                Op::InsertMany(name, rows)
+            }
             48..50 => {
                 let rename = self.rng.chance(0.7).then(|| self.table_name());
                 Op::Undrop(self.table_name(), rename)
@@ -930,6 +988,7 @@ impl Sim {
             | Op::ScanIndex(n, _)
             | Op::Get(n, _)
             | Op::Insert(n, _)
+            | Op::InsertMany(n, _)
             | Op::Update(n, _, _)
             | Op::Delete(n, _) => n,
             _ => unreachable!(),
@@ -946,6 +1005,14 @@ impl Sim {
                 .map(Done::Rows),
             Op::Get(_, pk) => self.db().get(txn, &d, pk).map(Done::Row),
             Op::Insert(_, vals) => self.db().insert(txn, &d, vals).map(Done::Key),
+            Op::InsertMany(_, rows) => self
+                .db()
+                .statement(txn, |db| {
+                    rows.iter()
+                        .map(|vals| db.insert(txn, &d, vals))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map(Done::Keys),
             Op::Update(_, rid, vals) => {
                 let k = self.key_of(&d, rid)?;
                 self.db().update(txn, &d, &k, vals).map(Done::Updated)
@@ -1091,6 +1158,7 @@ impl Sim {
             | Op::ScanIndex(n, _)
             | Op::Get(n, _)
             | Op::Insert(n, _)
+            | Op::InsertMany(n, _)
             | Op::Update(n, _, _)
             | Op::Delete(n, _)
             | Op::Create(n, _)
@@ -1220,20 +1288,53 @@ impl Sim {
                 self.t.reads += 1;
                 return;
             }
-            Op::Insert(_, vals) => {
-                let rows = self.latest_rows(i, s.id);
-                let r = s.physical(vals).and_then(|phys| {
-                    let rid = s.row_id(&phys);
-                    if rid.as_ref().is_some_and(|r| rows.contains_key(r)) {
-                        return Err("Dup(PRIMARY)".into());
-                    }
-                    for idx in &s.indexes {
-                        if let Some(clash) = unique_clash(&s, idx, &rows, &phys, None) {
-                            return Err(clash);
+            Op::InsertMany(_, many) => {
+                // Fila a fila sobre lo que va dejando la sentencia; el primer error la
+                // deshace entera.
+                let mut rows = self.latest_rows(i, s.id);
+                let mut added = Vec::new();
+                let mut failed = None;
+                for (n, vals) in many.iter().enumerate() {
+                    match model_insert(&s, &rows, vals) {
+                        Ok((rid, phys)) => {
+                            let rid = match (rid, &got) {
+                                (Some(r), _) => r,
+                                (None, Ok(Done::Keys(k))) => RowId::Hidden(k[n].clone()),
+                                // Sin clave del motor no hay choque posible: oculta.
+                                (None, _) => RowId::Hidden(vec![0xFF; 9 + n]),
+                            };
+                            rows.insert(rid.clone(), phys.clone());
+                            added.push((rid, phys));
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
                         }
                     }
-                    Ok((rid, phys))
-                });
+                }
+                match (failed, got) {
+                    (None, Ok(Done::Keys(_))) => {
+                        let sess = &mut self.sessions[i];
+                        for (rid, phys) in added {
+                            sess.own_rows.insert((s.id, rid), Some(phys));
+                        }
+                        sess.wrote = true;
+                        self.t.dml += 1;
+                        self.t.multi_inserts += 1;
+                    }
+                    (None, got) => panic!("INSERT de varias filas en {name}: {:?}", got.err()),
+                    (Some(e), got) => {
+                        assert_eq!(got.err(), Some(e), "INSERT de varias filas en {name}");
+                        if !added.is_empty() {
+                            self.t.statements_undone += 1;
+                        }
+                    }
+                }
+                return;
+            }
+            Op::Insert(_, vals) => {
+                let rows = self.latest_rows(i, s.id);
+                let r = model_insert(&s, &rows, vals);
                 match (r, got) {
                     (Ok((rid, phys)), Ok(Done::Key(k))) => {
                         let rid = rid.unwrap_or(RowId::Hidden(k));
@@ -1445,6 +1546,9 @@ impl Sim {
             }
             return self.do_op(i, op);
         }
+        if self.rng.chance(0.04) {
+            return self.savepoint_op(i);
+        }
         match self.rng.below(100) {
             0..86 => {
                 let op = self.gen_op(i);
@@ -1457,6 +1561,63 @@ impl Sim {
                 Ok(())
             }
         }
+    }
+
+    /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` o `RELEASE SAVEPOINT` con un nombre al azar
+    /// (pocos, para que se repitan y para que a veces no existan). Volver a un punto deja
+    /// lo propio como estaba entonces; los bloqueos se conservan.
+    fn savepoint_op(&mut self, i: usize) -> Result<(), TxnError> {
+        let txn = self.sessions[i].txn.expect("transacción");
+        let name = format!("sp{}", self.rng.below(3));
+        // Los nombres no distinguen mayúsculas.
+        let asked = if self.rng.chance(0.2) {
+            name.to_uppercase()
+        } else {
+            name.clone()
+        };
+        let at = self.sessions[i]
+            .savepoints
+            .iter()
+            .position(|(n, _)| *n == name);
+        let kind = self.rng.below(3);
+        if std::env::var_os("KABI_SIM_TRACE").is_some() {
+            let what = ["SAVEPOINT", "ROLLBACK TO", "RELEASE"][kind as usize];
+            eprintln!("s{i} txn{txn} {what} {asked} (existe: {})", at.is_some());
+        }
+        if kind == 0 {
+            self.db().savepoint(txn, &asked).map_err(unwrap_txn)?;
+            let own = self.sessions[i].own();
+            let sps = &mut self.sessions[i].savepoints;
+            sps.retain(|(n, _)| *n != name);
+            sps.push((name, own));
+            self.t.savepoints += 1;
+            return Ok(());
+        }
+        let r = if kind == 1 {
+            self.db().rollback_to_savepoint(txn, &asked)
+        } else {
+            self.db().release_savepoint(txn, &asked)
+        };
+        let Some(at) = at else {
+            match r {
+                Err(DbError::NoSuchSavepoint(n)) => assert_eq!(n, asked),
+                other => panic!("punto de guardado {name} inexistente: {other:?}"),
+            }
+            self.t.missing_savepoints += 1;
+            return Ok(());
+        };
+        r.map_err(unwrap_txn)?;
+        let sess = &mut self.sessions[i];
+        if kind == 1 {
+            let own = sess.savepoints[at].1.clone();
+            sess.restore(own);
+            sess.savepoints.truncate(at + 1);
+            self.t.savepoint_rollbacks += 1;
+        } else {
+            sess.savepoints.truncate(at);
+            self.t.savepoint_releases += 1;
+        }
+        Ok(())
     }
 
     fn apply(&self, i: usize, ts: Ts) -> State {
@@ -1507,7 +1668,11 @@ impl Sim {
 
     fn commit(&mut self, i: usize) -> Result<(), TxnError> {
         let txn = self.sessions[i].txn.expect("transacción");
-        match self.db().commit(txn) {
+        let r = self.db().commit(txn);
+        if std::env::var_os("KABI_SIM_TRACE").is_some() {
+            eprintln!("s{i} txn{txn} COMMIT -> {r:?}");
+        }
+        match r {
             Ok(ts) => {
                 if self.sessions[i].wrote {
                     assert!(ts > self.history.last().expect("historia").0);
@@ -1609,6 +1774,34 @@ impl Sim {
         db.txn_manager().check().expect("estructura tras recuperar");
         let got = Self::engine_summary(&mut db);
         let latest = self.latest().clone();
+        // Un commit dudoso de una transacción conocida se decide por su estado, no por el
+        // aspecto de los datos: dos estados pueden verse iguales (0.0 y -0.0 son iguales
+        // como `f64`, y un borrado más una inserción pueden dejar las mismas filas).
+        if let Some((a, Some(txn))) = self.ambiguous.clone() {
+            self.ambiguous = None;
+            let state = match db.txn_manager().commit_ts(txn).expect("estado") {
+                Some(ts) => {
+                    self.t.ambiguous_kept += 1;
+                    let mut a = a;
+                    for b in &mut a.bin {
+                        if b.dropped == 0 {
+                            b.dropped = ts;
+                        }
+                    }
+                    a
+                }
+                None => {
+                    self.t.ambiguous_lost += 1;
+                    latest
+                }
+            };
+            assert_eq!(
+                got,
+                Self::model_summary(&state),
+                "tras la caída el estado no es el del commit dudoso decidido por su estado"
+            );
+            return self.reopened(db, state);
+        }
         let state = if got == Self::model_summary(&latest) {
             if let Some((a, txn)) = self.ambiguous.take() {
                 self.t.ambiguous_lost += 1;
@@ -1645,6 +1838,10 @@ impl Sim {
                 ),
             }
         };
+        self.reopened(db, state);
+    }
+
+    fn reopened(&mut self, db: Database<SimDisk>, state: State) {
         self.db = Some(db);
         self.history = vec![(0, state)];
         for s in &mut self.sessions {
@@ -1997,7 +2194,28 @@ impl Sim {
         self.t.purged_tables += n as u64;
         Ok(())
     }
+}
 
+/// Fila que dejaría un `INSERT` de `vals` sobre `rows`, o su error.
+fn model_insert(
+    s: &MSchema,
+    rows: &Rows,
+    vals: &[Value],
+) -> Result<(Option<RowId>, Vec<Value>), String> {
+    let phys = s.physical(vals)?;
+    let rid = s.row_id(&phys);
+    if rid.as_ref().is_some_and(|r| rows.contains_key(r)) {
+        return Err("Dup(PRIMARY)".into());
+    }
+    for idx in &s.indexes {
+        if let Some(clash) = unique_clash(s, idx, rows, &phys, None) {
+            return Err(clash);
+        }
+    }
+    Ok((rid, phys))
+}
+
+impl Sim {
     /// Si un `Dup` lo causan dos textos distintos que `utf8mb4_0900_ai_ci` iguala.
     fn ai_ci_clash(&self, i: usize, op: &Op) -> bool {
         let (Op::Insert(n, vals) | Op::Update(n, _, vals)) = op else {
@@ -2131,6 +2349,9 @@ fn catalog_and_rows_are_consistent_and_durable() {
         assert!(total.undrops > 0 && total.renamed_undrops > 0, "sin UNDROP");
         assert!(total.schema_drops > 0, "sin DROP DATABASE");
         assert!(total.shredded_purges > 0, "ningún borrado completo");
+        assert!(total.multi_inserts > 0 && total.statements_undone > 0);
+        assert!(total.savepoints > 0 && total.savepoint_rollbacks > 0);
+        assert!(total.savepoint_releases > 0 && total.missing_savepoints > 0);
         assert!(
             total.purged_tables > 0 && total.full_checks > 0,
             "sin purga"

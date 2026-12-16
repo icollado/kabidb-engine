@@ -44,6 +44,14 @@
 //!   abortar quien lo creó) deja ilegibles también sus versiones. Crear y retirar claves
 //!   de esquema es transaccional, como crear y borrar árboles.
 //!
+//! - **Puntos de guardado** (undo por cambio de InnoDB): [`TxnManager::savepoint`] marca
+//!   la posición del conjunto de escritura. Una fila que la transacción ya había escrito
+//!   antes de la marca deja, al reescribirla, otra entrada con su versión propia
+//!   intermedia; así [`TxnManager::rollback_to`] deshace, de la más nueva a la más vieja,
+//!   las entradas posteriores a la marca (filas, árboles y claves) y la fila vuelve a lo
+//!   que la transacción tenía en ese punto. Los bloqueos se conservan, como en InnoDB.
+//!   Es la base de la atomicidad de cada sentencia y del `SAVEPOINT` de SQL.
+//!
 //! Límites de este hito: sin bloqueos de hueco (next-key) ni SERIALIZABLE. Las raíces de
 //! los árboles del sistema son fijas, como el `bootstrap$` de Oracle o la página de
 //! arranque de SQL Server.
@@ -169,6 +177,8 @@ pub struct TxnStats {
     pub reverted_by_purge: u64,
     /// Árboles liberados (borrados confirmados o creados por transacciones abortadas).
     pub trees_freed: u64,
+    /// Vueltas a un punto de guardado.
+    pub savepoint_rollbacks: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,8 +193,16 @@ enum Status {
 struct Active {
     read_ts: Ts,
     next_seq: u32,
-    /// Filas ya escritas por la transacción (para no duplicar su entrada).
-    written: std::collections::BTreeSet<(PageId, Vec<u8>)>,
+    /// Posición del punto de guardado más reciente: una fila cuya entrada es anterior
+    /// necesita otra al reescribirla.
+    mark: u32,
+}
+
+/// Punto de guardado de una transacción: la posición de su conjunto de escritura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Savepoint {
+    txn: TxnId,
+    seq: u32,
 }
 
 /// Quién escribió una versión.
@@ -539,10 +557,15 @@ impl<D: Disk> TxnManager<D> {
             Active {
                 read_ts: self.last_commit,
                 next_seq: 1,
-                written: Default::default(),
+                mark: 0,
             },
         );
         Ok(id)
+    }
+
+    /// Error [`TxnError::NotActive`] si `txn` no está viva.
+    pub fn ensure_active(&self, txn: TxnId) -> Result<()> {
+        self.check_active(txn).map(|_| ())
     }
 
     /// Timestamp de la instantánea de `txn`.
@@ -962,8 +985,25 @@ impl<D: Disk> TxnManager<D> {
             return Ok(false);
         }
         let tree = self.tree(table);
+        let mark = self.active[&txn].mark;
         let roll = match &head {
-            Some(rec) if decode_header(rec).writer == Writer::Txn(txn) => decode_header(rec).roll,
+            // Ya escrita por la transacción después del último punto de guardado: su
+            // entrada ya cubre este cambio.
+            Some(rec)
+                if decode_header(rec).writer == Writer::Txn(txn)
+                    && decode_header(rec).roll.is_some_and(|(_, s)| s >= mark) =>
+            {
+                decode_header(rec).roll
+            }
+            // Escrita antes del punto de guardado: otra entrada con la versión propia
+            // intermedia, para poder volver a ella.
+            Some(rec) if decode_header(rec).writer == Writer::Txn(txn) => {
+                let vk = self.next_version_key(txn);
+                let seq = u32::from_be_bytes(vk[8..12].try_into().expect("4"));
+                let entry = self.seal_entry(&vk, table, key, Some(rec))?;
+                self.versions.insert(&mut self.store, &vk, &entry)?;
+                Some((txn, seq))
+            }
             _ => {
                 // Primera escritura de la fila: entrada con la versión anterior, sellada
                 // si su escritora ya confirmó.
@@ -994,11 +1034,6 @@ impl<D: Disk> TxnManager<D> {
             key,
             &encode_record(header, payload.unwrap_or(&[])),
         )?;
-        self.active
-            .get_mut(&txn)
-            .expect("activa")
-            .written
-            .insert((table, key.to_vec()));
         Ok(existed)
     }
 
@@ -1045,6 +1080,61 @@ impl<D: Disk> TxnManager<D> {
         self.locks.release_all(txn);
         self.stats.commits += 1;
         Ok(ts)
+    }
+
+    /// Punto de guardado en la posición actual de `txn`.
+    pub fn savepoint(&mut self, txn: TxnId) -> Result<Savepoint> {
+        self.check_active(txn)?;
+        let a = self.active.get_mut(&txn).expect("activa");
+        a.mark = a.next_seq;
+        Ok(Savepoint {
+            txn,
+            seq: a.next_seq,
+        })
+    }
+
+    /// Deshace lo que `txn` hizo después de `sp`, de lo más nuevo a lo más viejo: las
+    /// filas vuelven a su versión en ese punto, los árboles creados se liberan, las
+    /// claves creadas se retiran y los borrados de árboles y claves se olvidan. Los
+    /// bloqueos se conservan. Los puntos de guardado posteriores dejan de valer; `sp`
+    /// sigue valiendo. Si una caída lo corta, la transacción queda abortada y la purga
+    /// la deshace entera.
+    pub fn rollback_to(&mut self, txn: TxnId, sp: Savepoint) -> Result<()> {
+        self.check_active(txn)?;
+        assert_eq!(sp.txn, txn, "punto de guardado de otra transacción");
+        assert!(
+            sp.seq <= self.active[&txn].next_seq,
+            "punto de guardado posterior a la posición actual"
+        );
+        let lo = version_key(txn, sp.seq);
+        let hi = (txn + 1).to_be_bytes();
+        let raw = self
+            .versions
+            .scan(&mut self.store, &lo, Some(&hi), usize::MAX)?;
+        for (vk, v) in raw.into_iter().rev() {
+            match self.open_entry(&vk, &v)? {
+                Entry::Row { table, key, before } => {
+                    let tree = self.tree(table);
+                    if let Some(rec) = tree.get(&mut self.store, &key)?
+                        && decode_header(&rec).writer == Writer::Txn(txn)
+                    {
+                        self.restore(table, &key, before.as_deref())?;
+                    }
+                    self.versions.delete(&mut self.store, &vk)?;
+                }
+                Entry::CreateTree(root) => {
+                    self.free_tree_with(root, &vk)?;
+                    self.locks.release_space(txn, root.raw());
+                }
+                Entry::CreateKey(k) => self.retire_key_with(k, &vk)?,
+                Entry::DropTree(_) | Entry::FreeTree(_) | Entry::DropKey(_) | Entry::Dead => {
+                    self.versions.delete(&mut self.store, &vk)?;
+                }
+            }
+        }
+        self.active.get_mut(&txn).expect("activa").mark = sp.seq;
+        self.stats.savepoint_rollbacks += 1;
+        Ok(())
     }
 
     /// Aborta: revierte sus filas, libera los árboles que creó, borra sus entradas y
@@ -1363,7 +1453,7 @@ impl<D: Disk> TxnManager<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kabi_storage::BufferConfig;
+    use kabi_storage::{BufferConfig, KeyState};
     use std::io;
 
     #[derive(Debug, Default)]
@@ -1411,6 +1501,147 @@ mod tests {
         let mut m = TxnManager::create(store).unwrap();
         let t = m.create_table().unwrap();
         (m, t)
+    }
+
+    #[test]
+    fn rollback_to_a_savepoint_restores_own_intermediate_versions() {
+        let (mut m, t) = manager();
+        let setup = m.begin().unwrap();
+        m.put(setup, t, b"a", b"confirmada").unwrap();
+        m.commit(setup).unwrap();
+        let w = m.begin().unwrap();
+        m.put(w, t, b"a", b"uno").unwrap();
+        m.put(w, t, b"b", b"uno").unwrap();
+        let sp1 = m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"dos").unwrap();
+        m.delete(w, t, b"b").unwrap();
+        m.put(w, t, b"c", b"dos").unwrap();
+        let sp2 = m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"tres").unwrap();
+        m.put(w, t, b"a", b"cuatro").unwrap();
+        let schema = m.create_key(w).unwrap();
+        let tree = m.create_tree(w, schema).unwrap();
+        m.put(w, tree, b"x", b"y").unwrap();
+        let key = m.tree_key(tree).unwrap();
+        // Otra transacción sigue viendo lo confirmado.
+        let r = m.begin().unwrap();
+        assert_eq!(
+            m.get(r, t, b"a").unwrap().as_deref(),
+            Some(&b"confirmada"[..])
+        );
+        m.rollback_to(w, sp2).unwrap();
+        assert_eq!(m.get(w, t, b"a").unwrap().as_deref(), Some(&b"dos"[..]));
+        assert_eq!(m.store.key_state(key), KeyState::Pending, "árbol liberado");
+        assert_eq!(
+            m.store.key_state(schema),
+            KeyState::Pending,
+            "clave retirada"
+        );
+        // Volver dos veces al mismo punto, con escrituras entre medias.
+        m.put(w, t, b"a", b"cinco").unwrap();
+        m.rollback_to(w, sp2).unwrap();
+        assert_eq!(m.get(w, t, b"a").unwrap().as_deref(), Some(&b"dos"[..]));
+        m.rollback_to(w, sp1).unwrap();
+        assert_eq!(m.get(w, t, b"a").unwrap().as_deref(), Some(&b"uno"[..]));
+        assert_eq!(m.get(w, t, b"b").unwrap().as_deref(), Some(&b"uno"[..]));
+        assert_eq!(m.get(w, t, b"c").unwrap(), None);
+        assert_eq!(
+            m.get(r, t, b"a").unwrap().as_deref(),
+            Some(&b"confirmada"[..])
+        );
+        m.commit(r).unwrap();
+        m.commit(w).unwrap();
+        let r = m.begin().unwrap();
+        assert_eq!(m.get(r, t, b"a").unwrap().as_deref(), Some(&b"uno"[..]));
+        assert_eq!(m.get(r, t, b"b").unwrap().as_deref(), Some(&b"uno"[..]));
+        assert_eq!(m.get(r, t, b"c").unwrap(), None);
+        m.commit(r).unwrap();
+        m.purge(Ts::MAX).unwrap();
+        assert_eq!(m.residue().unwrap(), (0, 0));
+        assert_eq!(m.stats().savepoint_rollbacks, 3);
+    }
+
+    #[test]
+    fn rolling_back_past_nested_savepoints_undoes_newest_first() {
+        let (mut m, t) = manager();
+        let w = m.begin().unwrap();
+        m.put(w, t, b"a", b"uno").unwrap();
+        let sp1 = m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"dos").unwrap();
+        m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"tres").unwrap();
+        m.savepoint(w).unwrap();
+        m.delete(w, t, b"a").unwrap();
+        // Tres entradas posteriores a `sp1` para la misma fila.
+        m.rollback_to(w, sp1).unwrap();
+        assert_eq!(m.get(w, t, b"a").unwrap().as_deref(), Some(&b"uno"[..]));
+        m.commit(w).unwrap();
+        m.purge(Ts::MAX).unwrap();
+        assert_eq!(m.residue().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn a_tree_freed_by_a_savepoint_leaves_no_locks_behind() {
+        let (mut m, _) = manager();
+        let w = m.begin().unwrap();
+        let sp = m.savepoint(w).unwrap();
+        let schema = m.store.system_key();
+        let tree = m.create_tree(w, schema).unwrap();
+        m.put(w, tree, b"x", b"1").unwrap();
+        m.rollback_to(w, sp).unwrap();
+        // Otra transacción reutiliza la página como raíz de su árbol y escribe la misma
+        // clave sin esperar a `w`, que sigue viva.
+        let o = m.begin().unwrap();
+        let again = m.create_tree(o, schema).unwrap();
+        assert_eq!(again, tree, "la página liberada se reutiliza");
+        m.put(o, again, b"x", b"2").unwrap();
+        m.commit(o).unwrap();
+        m.commit(w).unwrap();
+    }
+
+    #[test]
+    fn an_aborted_transaction_with_savepoints_is_undone_whole() {
+        let (mut m, t) = manager();
+        let setup = m.begin().unwrap();
+        m.put(setup, t, b"a", b"confirmada").unwrap();
+        m.commit(setup).unwrap();
+        let w = m.begin().unwrap();
+        m.put(w, t, b"a", b"uno").unwrap();
+        m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"dos").unwrap();
+        m.savepoint(w).unwrap();
+        m.delete(w, t, b"a").unwrap();
+        // Un lector antiguo recorre la cadena entera.
+        m.rollback(w).unwrap();
+        let r = m.begin().unwrap();
+        assert_eq!(
+            m.get(r, t, b"a").unwrap().as_deref(),
+            Some(&b"confirmada"[..])
+        );
+        m.commit(r).unwrap();
+        m.purge(Ts::MAX).unwrap();
+        assert_eq!(m.residue().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn readers_follow_a_committed_chain_through_intermediate_versions() {
+        let (mut m, t) = manager();
+        let setup = m.begin().unwrap();
+        m.put(setup, t, b"a", b"vieja").unwrap();
+        m.commit(setup).unwrap();
+        let old = m.begin().unwrap();
+        let w = m.begin().unwrap();
+        m.put(w, t, b"a", b"uno").unwrap();
+        m.savepoint(w).unwrap();
+        m.put(w, t, b"a", b"dos").unwrap();
+        m.commit(w).unwrap();
+        assert_eq!(m.get(old, t, b"a").unwrap().as_deref(), Some(&b"vieja"[..]));
+        let new = m.begin().unwrap();
+        assert_eq!(m.get(new, t, b"a").unwrap().as_deref(), Some(&b"dos"[..]));
+        m.commit(old).unwrap();
+        m.commit(new).unwrap();
+        m.purge(Ts::MAX).unwrap();
+        assert_eq!(m.residue().unwrap(), (0, 0));
     }
 
     #[test]

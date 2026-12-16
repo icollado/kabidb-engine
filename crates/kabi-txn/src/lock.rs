@@ -164,6 +164,27 @@ impl LockManager {
         });
     }
 
+    /// Suelta los bloqueos de `txn` en el espacio `space` (un árbol que la transacción
+    /// liberó al volver a un punto de guardado: sus páginas se pueden reutilizar).
+    pub fn release_space(&mut self, txn: TxnId, space: u64) {
+        let Some(mine) = self.by_txn.get_mut(&txn) else {
+            return;
+        };
+        let keys: Vec<LockKey> = mine.iter().filter(|k| k.0 == space).cloned().collect();
+        for key in keys {
+            mine.remove(&key);
+            if let Some(h) = self.held.get_mut(&key) {
+                if h.exclusive == Some(txn) {
+                    h.exclusive = None;
+                }
+                h.shared.remove(&txn);
+                if h.is_empty() {
+                    self.held.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Claves con algún bloqueo concedido.
     pub fn len(&self) -> usize {
         self.held.len()
@@ -182,6 +203,18 @@ mod tests {
 
     fn k(n: u8) -> LockKey {
         (1, vec![n])
+    }
+
+    #[test]
+    fn releasing_a_space_keeps_the_other_locks() {
+        let mut m = LockManager::default();
+        assert_eq!(m.acquire(1, &(7, vec![1])), Acquire::Granted);
+        assert_eq!(m.acquire(1, &(8, vec![1])), Acquire::Granted);
+        m.release_space(1, 7);
+        assert!(!m.holds(1, &(7, vec![1])));
+        assert!(m.holds(1, &(8, vec![1])));
+        assert_eq!(m.acquire(2, &(7, vec![1])), Acquire::Granted);
+        assert_eq!(m.acquire(2, &(8, vec![1])), Acquire::Wait(1));
     }
 
     #[test]

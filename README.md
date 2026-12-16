@@ -28,6 +28,9 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   borrado si espera a la purga, al checkpoint o ya está completo.
 > - Transacciones MVCC con bloqueos de fila y detección de interbloqueos. Las versiones
 >   antiguas se purgan con un horizonte, y se puede leer en el pasado (`AS OF`).
+> - Puntos de guardado (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, con las reglas de MySQL)
+>   que deshacen también el DDL, y sentencias atómicas: una que falla deshace solo lo
+>   suyo y la transacción sigue.
 > - Catálogo transaccional:
 >   - esquemas, tablas en clúster e índices secundarios;
 >   - `ADD`/`DROP COLUMN` instantáneos y DDL transaccional;
@@ -137,7 +140,9 @@ También se prueban:
 
 - la purga y las lecturas `AS OF`, que por debajo del horizonte dan `SnapshotTooOld`;
 - los valores grandes;
-- los árboles creados y borrados dentro de transacciones.
+- los árboles creados y borrados dentro de transacciones;
+- los puntos de guardado: volver a uno deja lo propio como estaba entonces y libera
+  los árboles creados después.
 
 A veces, y tras la mitad de las caídas, se abortan todas las sesiones y se purga todo.
 Entonces no debe quedar ninguna versión, y ninguna página debe perderse.
@@ -162,7 +167,10 @@ filas confirmados. Además:
 - la purga debe eliminar justo las tablas borradas hasta el horizonte, y al purgarlo
   todo cada página vuelve a la lista libre;
 - al purgarlo todo solo quedan las claves de los árboles vivos y del esquema, y tras
-  un checkpoint la vista del estado de los borrados los da todos por completos.
+  un checkpoint la vista del estado de los borrados los da todos por completos;
+- hay puntos de guardado con nombre (repetidos, en mayúsculas o inexistentes) que
+  deshacen DML y DDL, e `INSERT` de varias filas como sentencia atómica: todas o
+  ninguna.
 
 ```bash
 cargo test -p kabi-catalog --test catalog_sim

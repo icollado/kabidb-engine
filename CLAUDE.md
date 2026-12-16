@@ -49,6 +49,10 @@ de `kabi-env`.
   clave de su esquema; `BTree::create` (clave del sistema) solo para árboles del sistema y del
   catálogo. Nada que dependa de una tabla se guarda fuera de su árbol sin sellarlo con su clave
   (`Store::seal_value`), o sobreviviría a su borrado.
+- Una sentencia que escribe varias filas o tablas (cascadas incluidas) va dentro de
+  `Database::statement`: si falla, se deshace solo ella. Toda escritura nueva en el
+  almacén de versiones debe poder deshacerse con `TxnManager::rollback_to` (filas, árboles,
+  claves), de lo más nuevo a lo más viejo.
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

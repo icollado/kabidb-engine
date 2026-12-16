@@ -38,7 +38,7 @@
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BTree, BufferConfig, PageId, Store};
 use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
-use kabi_txn::{Ts, TxnError, TxnId, TxnManager};
+use kabi_txn::{Savepoint, Ts, TxnError, TxnId, TxnManager};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: usize = 2000;
@@ -46,6 +46,8 @@ const SECTOR: usize = 64;
 
 type Key = (PageId, Vec<u8>);
 type Map = BTreeMap<Key, Vec<u8>>;
+/// Lo que una transacción ha escrito: `None` es un borrado.
+type Own = BTreeMap<Key, Option<Vec<u8>>>;
 
 #[derive(Debug, Clone)]
 enum Pending {
@@ -64,6 +66,9 @@ struct Session {
     pending: Option<Pending>,
     /// Árboles creados por la transacción (solo ella escribe en ellos).
     own_trees: Vec<PageId>,
+    /// Puntos de guardado, del más viejo al más nuevo, con lo que la transacción había
+    /// escrito y cuántos árboles había creado en ese punto.
+    savepoints: Vec<(Savepoint, Own, usize)>,
 }
 
 impl Session {
@@ -95,6 +100,10 @@ struct Totals {
     tombstones_removed: u64,
     reverted_by_purge: u64,
     trees_freed: u64,
+    savepoints: u64,
+    savepoint_rollbacks: u64,
+    savepoint_releases: u64,
+    statements_undone: u64,
 }
 
 impl Totals {
@@ -120,6 +129,10 @@ impl Totals {
         self.tombstones_removed += o.tombstones_removed;
         self.reverted_by_purge += o.reverted_by_purge;
         self.trees_freed += o.trees_freed;
+        self.savepoints += o.savepoints;
+        self.savepoint_rollbacks += o.savepoint_rollbacks;
+        self.savepoint_releases += o.savepoint_releases;
+        self.statements_undone += o.statements_undone;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -134,6 +147,7 @@ impl Totals {
         self.tombstones_removed += s.tombstones_removed;
         self.reverted_by_purge += s.reverted_by_purge;
         self.trees_freed += s.trees_freed;
+        self.savepoint_rollbacks += s.savepoint_rollbacks;
     }
 }
 
@@ -307,6 +321,9 @@ impl Sim {
             }
             return self.do_locking(i, op);
         }
+        if self.rng.chance(0.06) {
+            return self.savepoint_op(i);
+        }
         match self.rng.below(100) {
             0..25 => {
                 let k = self.random_key();
@@ -353,11 +370,27 @@ impl Sim {
                 self.sessions[i].clear();
             }
             92..94 => {
-                // Árbol nuevo dentro de la transacción, con su fila marcadora.
+                // Árbol nuevo dentro de la transacción, con su fila marcadora, como una
+                // sentencia atómica: si la marcadora espera (la tiene bloqueada quien
+                // liberó un árbol con esa misma raíz al volver a un punto de guardado),
+                // la sentencia se deshace entera.
                 let parent = self.m().store_mut().system_key();
+                let sp = self.m().savepoint(txn)?;
                 let root = self.m().create_tree(txn, parent)?;
                 let t0 = self.tables[0];
-                self.m().put(txn, t0, &marker(root), b"")?;
+                match self.m().put(txn, t0, &marker(root), b"") {
+                    Err(TxnError::Wait(_)) => {
+                        self.m().rollback_to(txn, sp)?;
+                        self.t.statements_undone += 1;
+                        return Ok(());
+                    }
+                    // El gestor ya abortó la transacción entera.
+                    Err(TxnError::Deadlock) => {
+                        self.sessions[i].clear();
+                        return Ok(());
+                    }
+                    r => r?,
+                }
                 self.t.trees_created += 1;
                 let s = &mut self.sessions[i];
                 s.own.insert((t0, marker(root)), Some(Vec::new()));
@@ -422,6 +455,35 @@ impl Sim {
                 assert_eq!(got, want, "AS OF {ts}");
                 self.t.as_of_reads += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// `SAVEPOINT`, `ROLLBACK TO` o `RELEASE` sobre un punto de guardado al azar. Volver
+    /// a uno deja lo propio como estaba entonces y libera los árboles creados después;
+    /// el resto de comprobaciones (lecturas, caídas, purga, páginas y claves) lo vigila.
+    fn savepoint_op(&mut self, i: usize) -> Result<(), TxnError> {
+        let txn = self.sessions[i].txn.expect("transacción");
+        let n = self.sessions[i].savepoints.len();
+        if n == 0 || self.rng.chance(0.4) {
+            let sp = self.m().savepoint(txn)?;
+            let s = &mut self.sessions[i];
+            let snap = (sp, s.own.clone(), s.own_trees.len());
+            s.savepoints.push(snap);
+            self.t.savepoints += 1;
+            return Ok(());
+        }
+        let at = self.rng.below(n as u64) as usize;
+        if self.rng.chance(0.75) {
+            let (sp, own, trees) = self.sessions[i].savepoints[at].clone();
+            self.m().rollback_to(txn, sp)?;
+            let s = &mut self.sessions[i];
+            s.own = own;
+            s.own_trees.truncate(trees);
+            s.savepoints.truncate(at + 1);
+        } else {
+            self.sessions[i].savepoints.truncate(at);
+            self.t.savepoint_releases += 1;
         }
         Ok(())
     }
@@ -815,5 +877,7 @@ fn transactions_are_isolated_and_durable() {
         assert!(total.purges > 0 && total.as_of_reads > 0 && total.too_old > 0);
         assert!(total.stamped > 0 && total.tombstones_removed > 0);
         assert!(total.reverted_by_purge > 0 && total.trees_freed > 0);
+        assert!(total.savepoints > 0 && total.savepoint_rollbacks > 0);
+        assert!(total.savepoint_releases > 0);
     }
 }
