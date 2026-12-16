@@ -4,9 +4,12 @@
 //! como las tablas del diccionario de MySQL 8, en un formato binario con número de
 //! versión.
 
+use kabi_expr::{Expr, Typed};
 use kabi_storage::PageId;
 use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 /// Identificador de tabla o índice. Sale del reloj duradero y nunca se reutiliza.
 pub type ObjectId = u64;
@@ -49,6 +52,65 @@ pub struct Index {
     pub columns: Vec<(u16, bool)>,
 }
 
+/// Restricción `CHECK`. Solo se guarda el árbol serializado; el texto normalizado
+/// (`CHECK_CLAUSE` de MySQL) se obtiene imprimiéndolo, así que no hay dos copias que
+/// puedan discrepar.
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// Nombre, único en el esquema.
+    pub name: String,
+    /// Expresión booleana.
+    pub expr: Expr,
+    /// Impuesta (`ENFORCED`): se comprueba en cada escritura.
+    pub enforced: bool,
+    /// Fiable: todas las filas la cumplen, porque se validó al imponerla o después. Solo
+    /// una impuesta puede ser fiable, y solo una fiable puede usarla el optimizador.
+    pub trusted: bool,
+    /// Transacción que la impuso por última vez. Una validación en línea necesita una
+    /// instantánea que la vea: lo escrito antes lo valida el recorrido y lo escrito
+    /// después ya se comprobó al escribirse.
+    pub created_by: u64,
+    /// Expresión enlazada con las columnas físicas de la tabla.
+    pub(crate) compiled: Compiled,
+}
+
+impl Check {
+    /// Texto normalizado, como el `CHECK_CLAUSE` de `information_schema`.
+    pub fn clause(&self) -> String {
+        self.expr.to_string()
+    }
+
+    /// Expresión enlazada (`None` si la definición no pasó por el catálogo).
+    pub fn compiled(&self) -> Option<&Typed> {
+        self.compiled.0.as_deref()
+    }
+}
+
+impl PartialEq for Check {
+    fn eq(&self, o: &Self) -> bool {
+        // La forma enlazada se deriva de la expresión y de las columnas.
+        self.name == o.name
+            && self.expr == o.expr
+            && self.enforced == o.enforced
+            && self.trusted == o.trusted
+            && self.created_by == o.created_by
+    }
+}
+
+/// Forma enlazada de un `CHECK`, compartida entre copias de la definición.
+#[derive(Clone, Default)]
+pub(crate) struct Compiled(pub(crate) Option<Arc<Typed>>);
+
+impl fmt::Debug for Compiled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "enlazada"
+        } else {
+            "sin enlazar"
+        })
+    }
+}
+
 /// Definición de una tabla.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -64,6 +126,8 @@ pub struct TableDef {
     pub primary: Index,
     /// Índices secundarios.
     pub secondary: Vec<Index>,
+    /// Restricciones `CHECK`, en el orden en que se definieron (el de evaluación).
+    pub checks: Vec<Check>,
 }
 
 impl TableDef {
@@ -99,6 +163,36 @@ impl TableDef {
     pub(crate) fn types(&self) -> Vec<ColumnType> {
         self.columns.iter().map(|c| c.ty).collect()
     }
+
+    /// Esquema para enlazar expresiones con las columnas físicas: las quitadas llevan un
+    /// nombre vacío, que ninguna expresión puede usar.
+    pub(crate) fn expr_schema(&self) -> Vec<(&str, ColumnType)> {
+        self.columns
+            .iter()
+            .map(|c| (if c.dropped { "" } else { c.name.as_str() }, c.ty))
+            .collect()
+    }
+
+    /// `CHECK` con ese nombre (sin distinguir mayúsculas ni acentos).
+    pub fn check(&self, name: &str) -> Option<&Check> {
+        self.checks
+            .iter()
+            .find(|c| kabi_types::uca::equal(&c.name, name))
+    }
+
+    /// Enlaza los `CHECK` con las columnas. `None` si alguno no enlaza (corrupción: se
+    /// comprobó al crearlo, y sus columnas no se pueden quitar ni cambiar).
+    pub(crate) fn compile_checks(&mut self) -> Option<()> {
+        let schema = self.expr_schema();
+        let mut out = Vec::with_capacity(self.checks.len());
+        for c in &self.checks {
+            out.push(Arc::new(kabi_expr::bind(&c.expr, &schema[..]).ok()?));
+        }
+        for (c, t) in self.checks.iter_mut().zip(out) {
+            c.compiled = Compiled(Some(t));
+        }
+        Some(())
+    }
 }
 
 const FORMAT: u8 = 1;
@@ -106,6 +200,7 @@ const DEF: u8 = b'T';
 const HEADER: u8 = 0;
 const COLUMN: u8 = 1;
 const INDEX: u8 = 2;
+const CHECK: u8 = 3;
 
 /// Prefijo de todos los registros de la tabla `id` en el catálogo.
 pub(crate) fn table_prefix(id: ObjectId) -> Vec<u8> {
@@ -152,7 +247,36 @@ pub(crate) fn records(def: &TableDef) -> BTreeMap<Vec<u8>, Vec<u8>> {
         put_index(&mut w, i);
         out.insert(key(INDEX, &i.id.to_be_bytes()), w);
     }
+    for (pos, c) in def.checks.iter().enumerate() {
+        let mut w = vec![c.enforced as u8 | (c.trusted as u8) << 1];
+        w.extend_from_slice(&c.created_by.to_le_bytes());
+        put_str(&mut w, &c.name);
+        // Un árbol grande va a páginas de desbordamiento, como cualquier valor.
+        w.extend_from_slice(&kabi_expr::encode(&c.expr));
+        out.insert(key(CHECK, &(pos as u16).to_be_bytes()), w);
+    }
     out
+}
+
+/// Lee un `CHECK` de su registro.
+fn read_check(blob: &[u8]) -> Option<Check> {
+    let mut r = Reader { buf: blob, at: 0 };
+    let flags = r.u8()?;
+    if flags > 3 || flags == 2 {
+        // Fiable sin estar impuesta no existe.
+        return None;
+    }
+    let created_by = r.u64()?;
+    let name = r.str()?;
+    let expr = kabi_expr::decode(&blob[r.at..]).ok()?;
+    Some(Check {
+        name,
+        expr,
+        enforced: flags & 1 != 0,
+        trusted: flags & 2 != 0,
+        created_by,
+        compiled: Compiled::default(),
+    })
 }
 
 /// Reconstruye una tabla a partir de sus registros en orden de clave (los de
@@ -173,6 +297,7 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
     let mut columns = Vec::new();
     let mut primary = None;
     let mut secondary = Vec::new();
+    let mut checks = Vec::new();
     for (k, v) in &recs[1..] {
         if k.len() < 10 || k[..9] != first[..9] {
             return None;
@@ -215,6 +340,13 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
                     secondary.push(i);
                 }
             }
+            CHECK => {
+                let pos = u16::from_be_bytes(k.get(10..12)?.try_into().ok()?);
+                if pos as usize != checks.len() || k.len() != 12 {
+                    return None;
+                }
+                checks.push(read_check(v)?);
+            }
             _ => return None,
         }
     }
@@ -223,14 +355,20 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
         .chain(&secondary)
         .flat_map(|i| &i.columns)
         .all(|&(p, _)| (p as usize) < columns.len());
-    (ok && !columns.is_empty()).then_some(TableDef {
+    if !ok || columns.is_empty() {
+        return None;
+    }
+    let mut d = TableDef {
         id,
         schema,
         name,
         columns,
         primary,
         secondary,
-    })
+        checks,
+    };
+    d.compile_checks()?;
+    Some(d)
 }
 
 fn put_str(w: &mut Vec<u8>, s: &str) {
@@ -503,23 +641,65 @@ mod tests {
                 unique: false,
                 columns: vec![(1, true)],
             }],
+            checks: vec![
+                Check {
+                    name: "sbtest1_chk_1".into(),
+                    expr: kabi_expr::parse("`id` > 0").unwrap(),
+                    enforced: true,
+                    trusted: true,
+                    created_by: 41,
+                    compiled: Compiled::default(),
+                },
+                // Un árbol que no cabe en una página.
+                Check {
+                    name: "grande".into(),
+                    expr: kabi_expr::parse(&format!(
+                        "`id` NOT IN ({})",
+                        (0..400)
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .unwrap(),
+                    enforced: false,
+                    trusted: false,
+                    created_by: 0,
+                    compiled: Compiled::default(),
+                },
+            ],
         };
         let recs: Vec<_> = records(&def).into_iter().collect();
-        assert_eq!(recs.len(), 1 + 2 + 2);
-        assert_eq!(assemble(&recs), Some(def));
-        // Un registro truncado o ausente no pasa por bueno.
+        assert_eq!(recs.len(), 1 + 2 + 2 + 2);
+        assert!(recs.last().unwrap().1.len() > 1024);
+        let back = assemble(&recs).expect("definición");
+        assert_eq!(back, def);
+        assert!(back.checks.iter().all(|c| c.compiled().is_some()));
+        assert_eq!(back.checks[0].clause(), "(`id` > 0)");
+        // Un registro truncado no pasa por bueno, y uno ausente nunca da la misma tabla.
+        // Solo faltar un índice secundario o el último `CHECK` deja una tabla válida: la
+        // misma que si se hubiera quitado.
         for i in 0..recs.len() {
             let mut bad = recs.clone();
             let v = &mut bad[i].1;
             v.pop();
             assert_eq!(assemble(&bad), None, "registro {i} truncado");
-            // Sin el último (un índice secundario) la tabla sigue siendo válida: es la
-            // misma que si se hubiera borrado el índice.
-            if i + 1 < recs.len() {
-                let mut missing = recs.clone();
-                missing.remove(i);
-                assert_eq!(assemble(&missing), None, "registro {i} ausente");
+            let mut missing = recs.clone();
+            missing.remove(i);
+            let got = assemble(&missing);
+            assert_ne!(got.as_ref(), Some(&def), "registro {i} ausente");
+            if i < 4 || i == 5 {
+                assert_eq!(got, None, "registro {i} ausente");
             }
         }
+        // Fiable sin estar impuesta no existe.
+        let mut bad = recs.clone();
+        let first_check = recs.iter().position(|(k, _)| k[9] == CHECK).unwrap();
+        bad[first_check].1[0] = 2;
+        assert_eq!(assemble(&bad), None);
+        // Un `CHECK` que no enlaza (columna desconocida) es corrupción.
+        let mut odd = def.clone();
+        odd.checks[0].expr = kabi_expr::parse("`nada` > 0").unwrap();
+        let recs: Vec<_> = records(&odd).into_iter().collect();
+        assert_eq!(assemble(&recs), None);
     }
 }

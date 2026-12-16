@@ -18,19 +18,23 @@
 //! - **`ADD COLUMN` y `DROP COLUMN` instantáneos** (Oracle, SQL Server, MySQL 8): solo
 //!   cambian el catálogo.
 //!
+//! - **`CHECK`** (MySQL 8.4): se imponen aquí, en cada escritura, con las expresiones de
+//!   `kabi-expr`; ver [`db`].
+//!
 //! Límites de este hito: sin varios esquemas con permisos (el esquema es parte del
-//! nombre), sin claves foráneas ni restricciones `CHECK`, y los árboles de una tabla
-//! borrada o de un DDL abortado quedan huérfanos hasta que llegue la purga.
+//! nombre) ni claves foráneas.
 
 pub mod db;
 pub mod def;
+mod dialect;
 pub mod export;
 
 pub use db::{
-    BinEntry, CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, PurgeKind, PurgeReport,
-    PurgeState, PurgeStatus, Result, Rows, TableSpec, VerifyReport,
+    BinEntry, CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, IndexSpec, MAX_CHECK_DEPTH,
+    PurgeKind, PurgeReport, PurgeState, PurgeStatus, Result, Rows, TableSpec, Validate,
+    VerifyReport,
 };
-pub use def::{Column, Index, ObjectId, TableDef};
+pub use def::{Check, Column, Index, ObjectId, TableDef};
 pub use export::{
     Edition, Engine, Export, ExportOptions, Pack, Target, export_table, export_tables,
 };

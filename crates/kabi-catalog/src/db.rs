@@ -13,9 +13,14 @@
 //!   árbol de tabla o índice, la suya, hija de la del esquema. Al liberar un árbol se
 //!   destruye su clave; al borrar un esquema, la suya se destruye con su última tabla.
 //!   [`Database::purge_status`] es la vista del estado de cada borrado.
+//! - **`CHECK`** (MySQL 8.4, con el `NOVALIDATE` de Oracle): se imponen en cada `insert`
+//!   y `update`, sobre la fila ya convertida y antes de tomar bloqueos. Al añadirlos se
+//!   validan las filas existentes ([`Validate::Now`]) o se deja para
+//!   [`Database::validate_check`], que recorre la tabla sin parar las escrituras.
 
-use crate::def::{self, Column, Index, ObjectId, TableDef};
+use crate::def::{self, Check, Column, Compiled, Index, ObjectId, TableDef};
 use kabi_env::Disk;
+use kabi_expr::{Ctx, EvalError, Expr};
 use kabi_storage::{KeyId, KeyState, PageId, Store, TreeError};
 use kabi_txn::{LockMode, META_SPACE, Savepoint, Ts, TxnError, TxnId, TxnManager, TxnStats};
 use kabi_types::{ColumnType, TypeError, Value, key, row};
@@ -31,6 +36,14 @@ const NAME: u8 = b'N';
 const SCHEMA: u8 = b'S';
 const BIN: u8 = b'B';
 const PURGED: u8 = b'P';
+/// Nombres de los `CHECK`, únicos por esquema: `K` + esquema + 0 + clave de orden del
+/// nombre (sin mayúsculas ni acentos) → identificador de la tabla.
+const CHECK_NAME: u8 = b'K';
+/// Profundidad máxima de un `CHECK`: se evalúa en cada escritura y en cualquier hilo, así
+/// que su pila debe caber de sobra también en debug.
+pub const MAX_CHECK_DEPTH: usize = 64;
+/// Filas por lote al recorrer una tabla para validar.
+const SCAN_BATCH: usize = 1024;
 const MAX_NAME: usize = 64;
 /// Espacio de bloqueos de los esquemas (los de tablas van en [`META_SPACE`]).
 const SCHEMA_SPACE: u64 = META_SPACE - 1;
@@ -68,6 +81,30 @@ pub struct TableSpec {
     pub primary_key: Vec<(String, bool)>,
     /// Índices secundarios.
     pub indexes: Vec<IndexSpec>,
+    /// Restricciones `CHECK`.
+    pub checks: Vec<CheckSpec>,
+}
+
+/// Un `[CONSTRAINT [nombre]] CHECK (expr) [[NOT] ENFORCED]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckSpec {
+    /// Nombre; sin él se genera `<tabla>_chk_<n>`.
+    pub name: Option<String>,
+    /// Expresión.
+    pub expr: Expr,
+    /// `ENFORCED` (por defecto en MySQL).
+    pub enforced: bool,
+}
+
+/// Qué hacer con las filas que ya existen al imponer un `CHECK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Validate {
+    /// Comprobarlas ya, con el bloqueo exclusivo de metadatos, como MySQL: si alguna no
+    /// cumple, falla con 3819 y no cambia nada. La restricción queda fiable.
+    Now,
+    /// Imponerla solo a lo nuevo y dejarla no fiable (el `ENABLE NOVALIDATE` de Oracle,
+    /// el `WITH NOCHECK` de SQL Server) hasta [`Database::validate_check`].
+    Later,
 }
 
 /// Errores de la base de datos. Los que no son de [`DbError::Txn`] no cambian nada:
@@ -125,6 +162,59 @@ pub enum DbError {
     TableDefChanged,
     /// El punto de guardado no existe (`ER_SP_DOES_NOT_EXIST`, 1305).
     NoSuchSavepoint(String),
+    /// Una fila no cumple el `CHECK` (`ER_CHECK_CONSTRAINT_VIOLATED`, 3819).
+    CheckViolated(String),
+    /// La expresión del `CHECK` no es booleana
+    /// (`ER_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT`, 3812).
+    CheckNotBoolean(String),
+    /// Función no determinista en un `CHECK`
+    /// (`ER_CHECK_CONSTRAINT_NAMED_FUNCTION_IS_NOT_ALLOWED`, 3814).
+    CheckFunction {
+        /// Restricción.
+        check: String,
+        /// Función.
+        function: &'static str,
+    },
+    /// El `CHECK` usa una columna que no existe
+    /// (`ER_CHECK_CONSTRAINT_REFERS_UNKNOWN_COLUMN`, 3820).
+    CheckUnknownColumn {
+        /// Restricción.
+        check: String,
+        /// Columna.
+        column: String,
+    },
+    /// El `CHECK` no existe (`ER_CHECK_CONSTRAINT_NOT_FOUND`, 3821).
+    NoSuchCheck(String),
+    /// Ya hay un `CHECK` con ese nombre en el esquema (`ER_CHECK_CONSTRAINT_DUP_NAME`,
+    /// 3822).
+    DuplicateCheck(String),
+    /// La columna la usa un `CHECK` (`ER_DEPENDENT_BY_CHECK_CONSTRAINT`, 3959).
+    ColumnInCheck {
+        /// Restricción.
+        check: String,
+        /// Columna.
+        column: String,
+    },
+    /// El `CHECK` anida demasiado (`ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT`, 1473).
+    CheckTooDeep(String),
+    /// La expresión del `CHECK` no enlaza: mezcla de colaciones (1267) u otra (ver
+    /// [`kabi_expr::BindError::code`]).
+    CheckBind {
+        /// Restricción.
+        check: String,
+        /// Error.
+        error: kabi_expr::BindError,
+    },
+    /// Error al evaluar un `CHECK`: desbordamiento (1690) o un aviso de conversión, que
+    /// es error como en el modo estricto (ver [`EvalError::code`]).
+    CheckEval {
+        /// Restricción.
+        check: String,
+        /// Error.
+        error: EvalError,
+    },
+    /// Solo se puede validar un `CHECK` impuesto.
+    CheckNotEnforced(String),
     /// Datos o catálogo corruptos.
     Corrupt(String),
 }
@@ -155,6 +245,36 @@ impl fmt::Display for DbError {
             DbError::NoSuchSavepoint(n) => write!(f, "el punto de guardado '{n}' no existe"),
             DbError::TableDefChanged => {
                 f.write_str("la definición de la tabla cambió: repetir la transacción")
+            }
+            DbError::CheckViolated(c) => write!(f, "no se cumple la restricción '{c}'"),
+            DbError::CheckNotBoolean(c) => {
+                write!(f, "la expresión de la restricción '{c}' no es booleana")
+            }
+            DbError::CheckFunction { check, function } => write!(
+                f,
+                "la restricción '{check}' usa una función no permitida: {function}"
+            ),
+            DbError::CheckUnknownColumn { check, column } => write!(
+                f,
+                "la restricción '{check}' usa la columna '{column}', que no existe"
+            ),
+            DbError::NoSuchCheck(c) => write!(f, "la restricción '{c}' no existe"),
+            DbError::DuplicateCheck(c) => write!(f, "restricción '{c}' repetida"),
+            DbError::ColumnInCheck { check, column } => write!(
+                f,
+                "la restricción '{check}' usa la columna '{column}': no se puede quitar"
+            ),
+            DbError::CheckTooDeep(c) => write!(
+                f,
+                "la restricción '{c}' anida más de {MAX_CHECK_DEPTH} niveles"
+            ),
+            DbError::CheckBind { check, error } => write!(f, "restricción '{check}': {error}"),
+            DbError::CheckEval { check, error } => write!(f, "restricción '{check}': {error}"),
+            DbError::CheckNotEnforced(c) => {
+                write!(
+                    f,
+                    "la restricción '{c}' no está impuesta: no se puede validar"
+                )
             }
             DbError::Corrupt(what) => write!(f, "corrupción: {what}"),
         }
@@ -327,6 +447,10 @@ pub struct VerifyReport {
     pub rows: usize,
     /// Entradas de índices secundarios.
     pub entries: usize,
+    /// `CHECK` fiables comprobados en todas las filas.
+    pub checks: usize,
+    /// `CHECK` no fiables (no impuestos o sin validar), que no se comprueban.
+    pub untrusted_checks: usize,
 }
 
 /// Base de datos de un nodo, dueña del gestor de transacciones.
@@ -373,6 +497,48 @@ fn bin_entry(k: &[u8], v: &[u8]) -> Result<BinEntry> {
         id,
         seq,
     })
+}
+
+fn check_name_key(schema: &str, check: &str) -> Vec<u8> {
+    let mut k = vec![CHECK_NAME];
+    k.extend_from_slice(schema.as_bytes());
+    k.push(0);
+    kabi_types::uca::sort_key(check, &mut k);
+    k
+}
+
+/// Ordinal de un nombre generado `<tabla>_chk_<n>`.
+fn generated_ordinal(table: &str, check: &str) -> Option<u64> {
+    let rest = check.strip_prefix(table)?.strip_prefix("_chk_")?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// Evalúa los `CHECK` impuestos sobre los valores físicos de una fila, en su orden.
+fn check_row(d: &TableDef, phys: &[Value]) -> Result<()> {
+    for c in d.checks.iter().filter(|c| c.enforced) {
+        holds(c, phys)?;
+    }
+    Ok(())
+}
+
+/// Comprueba un `CHECK` sobre una fila: `NULL` pasa; `FALSE`, un desbordamiento o un
+/// aviso de conversión no.
+fn holds(c: &Check, phys: &[Value]) -> Result<()> {
+    let t = c
+        .compiled()
+        .ok_or_else(|| corrupt("restricción sin enlazar"))?;
+    let mut cx = Ctx::new(true);
+    match t.truth(phys, &mut cx) {
+        Ok(Some(false)) => Err(DbError::CheckViolated(c.name.clone())),
+        Ok(_) => Ok(()),
+        Err(error) => Err(DbError::CheckEval {
+            check: c.name.clone(),
+            error,
+        }),
+    }
 }
 
 fn name_key(schema: &str, name: &str) -> Vec<u8> {
@@ -703,6 +869,8 @@ impl<D: Disk> Database<D> {
             self.lock_meta(txn, id, LockMode::Exclusive)?;
             self.tm
                 .get_for_update(txn, CATALOG_ROOT, &name_key(schema, n))?;
+            let d = self.load(txn, id)?.ok_or(DbError::NoSuchTable)?;
+            self.lock_check_names(txn, &d)?;
         }
         for n in &names {
             self.drop_table(txn, schema, n, false)?;
@@ -839,6 +1007,178 @@ impl<D: Disk> Database<D> {
         Ok(out)
     }
 
+    /// Comprueba un `CHECK` nuevo contra las columnas de `d` y lo enlaza.
+    fn new_check(d: &TableDef, name: String, spec: &CheckSpec, txn: TxnId) -> Result<Check> {
+        check_name(&name)?;
+        if spec.expr.depth() > MAX_CHECK_DEPTH {
+            return Err(DbError::CheckTooDeep(name));
+        }
+        if let Some(f) = spec.expr.nondeterministic().first() {
+            return Err(DbError::CheckFunction {
+                check: name,
+                function: f.name(),
+            });
+        }
+        for c in spec.expr.columns() {
+            if d.column(&c).is_none() {
+                return Err(DbError::CheckUnknownColumn {
+                    check: name,
+                    column: c,
+                });
+            }
+        }
+        if !spec.expr.is_boolean() {
+            return Err(DbError::CheckNotBoolean(name));
+        }
+        let schema = d.expr_schema();
+        let t = kabi_expr::bind(&spec.expr, &schema[..]).map_err(|error| DbError::CheckBind {
+            check: name.clone(),
+            error,
+        })?;
+        Ok(Check {
+            name,
+            expr: spec.expr.clone(),
+            enforced: spec.enforced,
+            trusted: false,
+            created_by: txn,
+            compiled: Compiled(Some(Arc::new(t))),
+        })
+    }
+
+    /// Nombres de los `CHECK` nuevos: los dados o `<tabla>_chk_<n>`, con `n` uno más que
+    /// el mayor generado de la tabla (como MySQL), saltando los que ya usa el esquema.
+    fn check_names(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        specs: &[CheckSpec],
+    ) -> Result<Vec<String>> {
+        let mut next = d
+            .checks
+            .iter()
+            .filter_map(|c| generated_ordinal(&d.name, &c.name))
+            .chain(
+                specs
+                    .iter()
+                    .filter_map(|s| s.name.as_deref())
+                    .filter_map(|n| generated_ordinal(&d.name, n)),
+            )
+            .max()
+            .unwrap_or(0);
+        let mut out: Vec<String> = Vec::with_capacity(specs.len());
+        for s in specs {
+            let n = match &s.name {
+                Some(n) => n.clone(),
+                None => loop {
+                    next += 1;
+                    let n = format!("{}_chk_{next}", d.name);
+                    let taken = out.iter().any(|o| kabi_types::uca::equal(o, &n))
+                        || self
+                            .tm
+                            .get_latest(txn, CATALOG_ROOT, &check_name_key(&d.schema, &n))?
+                            .is_some();
+                    if !taken {
+                        break n;
+                    }
+                },
+            };
+            if out.iter().any(|o| kabi_types::uca::equal(o, &n))
+                || d.checks.iter().any(|c| kabi_types::uca::equal(&c.name, &n))
+            {
+                return Err(DbError::DuplicateCheck(n));
+            }
+            out.push(n);
+        }
+        Ok(out)
+    }
+
+    /// Bloquea los nombres de `CHECK` en el esquema y comprueba que están libres. No
+    /// escribe nada: [`Database::take_check_names`] los apunta después.
+    fn claim_check_names<'a>(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        for n in names {
+            if self
+                .tm
+                .get_for_update(txn, CATALOG_ROOT, &check_name_key(schema, n))?
+                .is_some()
+            {
+                return Err(DbError::DuplicateCheck(n.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    fn take_check_names<'a>(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        id: ObjectId,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        for n in names {
+            self.tm.put(
+                txn,
+                CATALOG_ROOT,
+                &check_name_key(schema, n),
+                &id.to_be_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Bloquea los nombres de los `CHECK` de `d`, para quitarlos después sin esperas a
+    /// medias (otra transacción pudo bloquear uno al intentar tomarlo).
+    fn lock_check_names(&mut self, txn: TxnId, d: &TableDef) -> Result<()> {
+        for c in &d.checks {
+            self.tm
+                .get_for_update(txn, CATALOG_ROOT, &check_name_key(&d.schema, &c.name))?;
+        }
+        Ok(())
+    }
+
+    /// Quita los nombres de los `CHECK` de `d`, ya bloqueados.
+    fn release_check_names(&mut self, txn: TxnId, d: &TableDef) -> Result<()> {
+        for c in &d.checks {
+            self.tm
+                .delete(txn, CATALOG_ROOT, &check_name_key(&d.schema, &c.name))?;
+        }
+        Ok(())
+    }
+
+    /// Recorre las filas de la tabla por lotes: las últimas confirmadas (con el bloqueo
+    /// exclusivo de metadatos no hay otras) o las de la instantánea.
+    fn each_row(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        latest: bool,
+        mut f: impl FnMut(&[Value]) -> Result<()>,
+    ) -> Result<()> {
+        let mut lo = Vec::new();
+        loop {
+            let batch = if latest {
+                self.tm
+                    .scan_latest(txn, d.primary.root, &lo, None, SCAN_BATCH)?
+            } else {
+                self.tm.scan(txn, d.primary.root, &lo, None, SCAN_BATCH)?
+            };
+            for (_, bytes) in &batch {
+                f(&self.physical_of(d, bytes)?)?;
+            }
+            match batch.last() {
+                Some((k, _)) if batch.len() == SCAN_BATCH => {
+                    lo = k.clone();
+                    lo.push(0);
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
     /// `CREATE TABLE`. Devuelve el identificador de la tabla.
     pub fn create_table(
         &mut self,
@@ -873,6 +1213,7 @@ impl<D: Disk> Database<D> {
                 columns: Vec::new(),
             },
             secondary: Vec::new(),
+            checks: Vec::new(),
         };
         d.primary.columns = Self::index_columns(&d, &spec.primary_key)?;
         // Las columnas de la clave primaria son NOT NULL, como en MySQL.
@@ -894,12 +1235,20 @@ impl<D: Disk> Database<D> {
             }
             secondary.push((i.name.clone(), Self::index_columns(&d, &i.columns)?));
         }
-        // Validado: a partir de aquí se escribe.
         let key = self.use_schema(txn, schema)?;
         let nk = name_key(schema, name);
         if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_some() {
             return Err(DbError::TableExists);
         }
+        let names = self.check_names(txn, &d, &spec.checks)?;
+        for (n, c) in names.into_iter().zip(&spec.checks) {
+            let mut c = Self::new_check(&d, n, c, txn)?;
+            // Sin filas, uno impuesto ya es fiable.
+            c.trusted = c.enforced;
+            d.checks.push(c);
+        }
+        self.claim_check_names(txn, schema, d.checks.iter().map(|c| c.name.as_str()))?;
+        // Validado: a partir de aquí se escribe.
         self.ddl.insert(txn);
         d.id = self.tm.allocate_id()?;
         d.primary.id = self.tm.allocate_id()?;
@@ -917,6 +1266,8 @@ impl<D: Disk> Database<D> {
         self.lock_meta(txn, d.id, LockMode::Exclusive)?;
         self.save(txn, None, Some(&d))?;
         self.tm.put(txn, CATALOG_ROOT, &nk, &d.id.to_be_bytes())?;
+        let names: Vec<String> = d.checks.iter().map(|c| c.name.clone()).collect();
+        self.take_check_names(txn, schema, d.id, names.iter().map(String::as_str))?;
         Ok(d.id)
     }
 
@@ -929,6 +1280,9 @@ impl<D: Disk> Database<D> {
             return Err(DbError::NoSuchTable);
         }
         let d = self.alter(txn, schema, name)?;
+        // Los nombres de sus `CHECK` quedan libres; `UNDROP` los recupera si siguen libres.
+        self.lock_check_names(txn, &d)?;
+        self.release_check_names(txn, &d)?;
         if purge {
             self.save(txn, Some(&d), None)?;
             let keys = self.table_keys(&d)?;
@@ -993,7 +1347,10 @@ impl<D: Disk> Database<D> {
         let old = self
             .load(txn, e.id)?
             .ok_or_else(|| corrupt("tabla de la papelera"))?;
+        self.claim_check_names(txn, schema, old.checks.iter().map(|c| c.name.as_str()))?;
         self.ddl.insert(txn);
+        let names: Vec<String> = old.checks.iter().map(|c| c.name.clone()).collect();
+        self.take_check_names(txn, schema, e.id, names.iter().map(String::as_str))?;
         if target != name {
             let mut d = old.clone();
             d.name = target.to_string();
@@ -1126,6 +1483,17 @@ impl<D: Disk> Database<D> {
         if in_index {
             return Err(DbError::ColumnInIndex(column.to_string()));
         }
+        if let Some(c) = d.checks.iter().find(|c| {
+            c.expr
+                .columns()
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(column))
+        }) {
+            return Err(DbError::ColumnInCheck {
+                check: c.name.clone(),
+                column: d.columns[pos].name.clone(),
+            });
+        }
         d.columns[pos].dropped = true;
         self.save(txn, Some(&old), Some(&d))
     }
@@ -1206,6 +1574,137 @@ impl<D: Disk> Database<D> {
         self.tm.drop_tree(txn, gone.root, true)?;
         self.record_purge(txn, PurgeKind::Index, [schema, name, &gone.name], &[key])?;
         Ok(())
+    }
+
+    // ---- Restricciones CHECK ----------------------------------------------------------
+
+    /// `ALTER TABLE ... ADD [CONSTRAINT [nombre]] CHECK (expr) [[NOT] ENFORCED]`. Con
+    /// [`Validate::Now`] comprueba las filas existentes y falla con 3819 si alguna no
+    /// cumple; con [`Validate::Later`] la deja no fiable. Devuelve el nombre.
+    pub fn add_check(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        spec: &CheckSpec,
+        validate: Validate,
+    ) -> Result<String> {
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        let n = self
+            .check_names(txn, &d, std::slice::from_ref(spec))?
+            .pop()
+            .expect("un nombre");
+        let mut c = Self::new_check(&d, n.clone(), spec, txn)?;
+        if c.enforced && validate == Validate::Now {
+            self.each_row(txn, &d, true, |phys| holds(&c, phys))?;
+            c.trusted = true;
+        }
+        self.claim_check_names(txn, schema, [n.as_str()])?;
+        d.checks.push(c);
+        self.save(txn, Some(&old), Some(&d))?;
+        self.take_check_names(txn, schema, d.id, [n.as_str()])?;
+        Ok(n)
+    }
+
+    /// `ALTER TABLE ... DROP CHECK nombre`.
+    pub fn drop_check(&mut self, txn: TxnId, schema: &str, name: &str, check: &str) -> Result<()> {
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        let i = d
+            .checks
+            .iter()
+            .position(|c| kabi_types::uca::equal(&c.name, check))
+            .ok_or_else(|| DbError::NoSuchCheck(check.to_string()))?;
+        let gone = d.checks.remove(i);
+        let nk = check_name_key(schema, &gone.name);
+        self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?;
+        self.save(txn, Some(&old), Some(&d))?;
+        self.tm.delete(txn, CATALOG_ROOT, &nk)?;
+        Ok(())
+    }
+
+    /// `ALTER TABLE ... ALTER CHECK nombre [NOT] ENFORCED`. Al imponerla se trata como al
+    /// añadirla (ver [`Database::add_check`]); al dejar de imponerla deja de ser fiable.
+    pub fn alter_check(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        check: &str,
+        enforced: bool,
+        validate: Validate,
+    ) -> Result<()> {
+        let old = self.alter(txn, schema, name)?;
+        let mut d = old.clone();
+        let i = d
+            .checks
+            .iter()
+            .position(|c| kabi_types::uca::equal(&c.name, check))
+            .ok_or_else(|| DbError::NoSuchCheck(check.to_string()))?;
+        if d.checks[i].enforced == enforced {
+            return Ok(());
+        }
+        if enforced {
+            if validate == Validate::Now {
+                let c = d.checks[i].clone();
+                self.each_row(txn, &d, true, |phys| holds(&c, phys))?;
+            }
+            let c = &mut d.checks[i];
+            c.enforced = true;
+            c.trusted = validate == Validate::Now;
+            c.created_by = txn;
+        } else {
+            let c = &mut d.checks[i];
+            c.enforced = false;
+            c.trusted = false;
+        }
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    /// Valida un `CHECK` impuesto pero no fiable (el `VALIDATE` de Oracle, el `SET
+    /// INTEGRITY` de Db2) y lo marca fiable. Recorre la instantánea con el bloqueo de
+    /// metadatos compartido, así que no para las escrituras: lo escrito después de la
+    /// instantánea ya se comprobó al escribirse, porque la instantánea ve la transacción
+    /// que impuso la restricción (si no, [`DbError::TableDefChanged`]: repetir con una
+    /// transacción nueva). Si la impuso la misma transacción, recorre lo último
+    /// confirmado. Falla con 3819 si una fila no cumple, sin cambiar nada.
+    pub fn validate_check(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        check: &str,
+    ) -> Result<()> {
+        let d = self.table(txn, schema, name)?;
+        let i = d
+            .checks
+            .iter()
+            .position(|c| kabi_types::uca::equal(&c.name, check))
+            .ok_or_else(|| DbError::NoSuchCheck(check.to_string()))?;
+        let c = d.checks[i].clone();
+        if !c.enforced {
+            return Err(DbError::CheckNotEnforced(c.name));
+        }
+        if c.trusted {
+            return Ok(());
+        }
+        // Si la impuso esta misma transacción, su instantánea puede ser anterior a filas
+        // que otras confirmaron antes de que tomara el bloqueo exclusivo: se valida lo
+        // último confirmado, que con ese bloqueo está completo. Si la impuso otra, lo
+        // escrito sin imponerla se confirmó antes que ella, y basta una instantánea que
+        // la vea.
+        let own = c.created_by == txn;
+        if !own && !self.tm.sees(txn, c.created_by)? {
+            return Err(DbError::TableDefChanged);
+        }
+        self.each_row(txn, &d, own, |phys| holds(&c, phys))?;
+        let mut new = (*d).clone();
+        new.checks[i].trusted = true;
+        // Escribe el catálogo con el bloqueo compartido: ningún DDL puede cruzarse, y
+        // dos validaciones a la vez chocan en el registro como cualquier escritura.
+        self.ddl.insert(txn);
+        self.save(txn, Some(&d), Some(&new))
     }
 
     // ---- Filas ----------------------------------------------------------------------
@@ -1473,6 +1972,7 @@ impl<D: Disk> Database<D> {
     /// sentencia a medias.
     pub fn insert(&mut self, txn: TxnId, d: &TableDef, row_vals: &[Value]) -> Result<Vec<u8>> {
         let phys = Self::physical(d, row_vals)?;
+        check_row(d, &phys)?;
         let value = row::encode(&d.types(), &phys).map_err(|_| DbError::TooLarge)?;
         let pk = if d.hidden_key() {
             self.tm.allocate_id()?.to_be_bytes().to_vec()
@@ -1520,6 +2020,7 @@ impl<D: Disk> Database<D> {
         row_vals: &[Value],
     ) -> Result<Option<Vec<u8>>> {
         let new_phys = Self::physical(d, row_vals)?;
+        check_row(d, &new_phys)?;
         let value = row::encode(&d.types(), &new_phys).map_err(|_| DbError::TooLarge)?;
         let new_pk = if d.hidden_key() {
             pk.to_vec()
@@ -1599,6 +2100,25 @@ impl<D: Disk> Database<D> {
                 }
             }
             report.rows += rows.len();
+            // Un `CHECK` fiable se cumple en todas las filas; uno no fiable puede tener
+            // filas viejas que no lo cumplen, y eso no es corrupción.
+            for c in &d.checks {
+                if !c.trusted {
+                    report.untrusted_checks += 1;
+                    continue;
+                }
+                report.checks += 1;
+                for (_, bytes) in &rows {
+                    let phys = self.physical_of(&d, bytes)?;
+                    // Al escribirla se cumplió, y la evaluación es determinista.
+                    if let Err(e) = holds(c, &phys) {
+                        return Err(DbError::Corrupt(format!(
+                            "fila de {} y restricción fiable '{}': {e}",
+                            d.name, c.name
+                        )));
+                    }
+                }
+            }
             for (i, e) in d.secondary.iter().zip(expected) {
                 let actual: BTreeMap<_, _> = self
                     .tm

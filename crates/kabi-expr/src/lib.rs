@@ -1,4 +1,4 @@
-//! Expresiones de MySQL 8.4.
+//! Expresiones de MySQL 8.4 (reexportadas como `kabi_sql::expr`).
 //!
 //! Ver "Diseño del hito 5b" en el documento de diseño. El recorrido es:
 //!
@@ -540,6 +540,22 @@ impl Expr {
             }
         });
         out
+    }
+
+    /// `true` si es una expresión booleana, la única que admite un `CHECK` (el
+    /// `is_bool_func` de MySQL; si no, `ER_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT`, 3812):
+    /// una comparación, `AND`, `OR`, `XOR`, `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`, `TRUE` o
+    /// `FALSE`.
+    pub fn is_boolean(&self) -> bool {
+        match self {
+            Expr::Lit(Lit::Bool(_)) => true,
+            Expr::Unary(UnOp::Not, _) => true,
+            Expr::Binary(op, _, _) => {
+                op.is_comparison() || matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+            }
+            Expr::Is(..) | Expr::Between { .. } | Expr::In { .. } | Expr::Like { .. } => true,
+            _ => false,
+        }
     }
 
     /// Columnas que usa, en orden de aparición y sin repetir (sin distinguir

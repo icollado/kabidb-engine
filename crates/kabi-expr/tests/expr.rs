@@ -1,6 +1,6 @@
 //! Expresiones: resultados de referencia de MySQL 8.4, errores y límites.
 
-use kabi_sql::expr::{
+use kabi_expr::{
     BindError, Ctx, EvalError, Expr, Func, ParseError, Warning, bind, decode, encode, parse,
 };
 use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value};
@@ -397,7 +397,7 @@ fn parse_errors() {
 /// Ejecuta `f` en un hilo con la pila que piden las expresiones.
 fn on_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(kabi_sql::expr::STACK_SIZE)
+        .stack_size(kabi_expr::STACK_SIZE)
         .spawn(f)
         .unwrap()
         .join()
@@ -430,7 +430,7 @@ fn deepest_trees_fit_the_stack() {
         ];
         for t in shapes {
             let e = parse(&t).unwrap_or_else(|err| panic!("{}: {err}", &t[..40]));
-            assert!(e.depth() <= kabi_sql::expr::MAX_DEPTH);
+            assert!(e.depth() <= kabi_expr::MAX_DEPTH);
             let typed = bind(&e, &schema()[..]).unwrap();
             let mut cx = Ctx::new(false);
             let _ = typed.eval(&row(), &mut cx);
@@ -450,7 +450,7 @@ fn limits_body() {
         matches!(
             parse(&t),
             Err(ParseError {
-                kind: kabi_sql::expr::ParseErrorKind::TooDeep,
+                kind: kabi_expr::ParseErrorKind::TooDeep,
                 ..
             })
         )
@@ -554,7 +554,7 @@ fn serialized_form_is_validated() {
 /// Casos que las pruebas de mutación encontraron sin cubrir.
 #[test]
 fn mutation_gaps() {
-    use kabi_sql::expr::Ty;
+    use kabi_expr::Ty;
     let ty = |text: &str| bind(&parse(text).unwrap(), &schema()[..]).unwrap().ty();
     // 65 dígitos caben en DECIMAL; 66 pasan a DOUBLE.
     let digits = |n: usize| "9".repeat(n);

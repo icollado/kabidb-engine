@@ -20,11 +20,11 @@
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una.
 
-use kabi_sim::Rng;
-use kabi_sql::expr::{
+use kabi_expr::{
     BinOp, CastType, Ctx, EvalError, Expr, Func, IsWhat, Lit, STACK_SIZE, TrimSide, UnOp, bind,
     decode, encode, parse,
 };
+use kabi_sim::Rng;
 use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value, uca};
 
 const STRINGS: [&str; 26] = [
@@ -954,7 +954,7 @@ impl Sim {
                 _ => Expr::Func(Func::Coalesce, vec![e, self.leaf()]),
             };
         }
-        assert!(e.depth() <= kabi_sql::expr::MAX_DEPTH);
+        assert!(e.depth() <= kabi_expr::MAX_DEPTH);
         self.check_formats(&e);
         self.check_eval(&e);
         self.t.deep += 1;

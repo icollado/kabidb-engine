@@ -97,6 +97,7 @@ name = "kabi-catalog"
 version = "0.0.1"
 dependencies = [
  "kabi-env",
+ "kabi-expr",
  "kabi-sim",
  "kabi-storage",
  "kabi-txn",
@@ -114,6 +115,14 @@ dependencies = [
 [[package]]
 name = "kabi-env"
 version = "0.0.1"
+
+[[package]]
+name = "kabi-expr"
+version = "0.0.1"
+dependencies = [
+ "kabi-sim",
+ "kabi-types",
+]
 
 [[package]]
 name = "kabi-proc"
@@ -165,7 +174,7 @@ name = "kabi-sql"
 version = "0.0.1"
 dependencies = [
  "kabi-catalog",
- "kabi-sim",
+ "kabi-expr",
  "kabi-txn",
  "kabi-types",
 ]

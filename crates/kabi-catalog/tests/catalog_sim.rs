@@ -18,6 +18,11 @@
 //! existía al escribirla) y la presenta con la definición actual, como el motor. Se
 //! comprueba que:
 //!
+//! - los `CHECK` (rangos, `<>`, `IS NOT NULL` y comparaciones entre columnas) se
+//!   imponen, se añaden validando o sin validar, se quitan, se dejan de imponer y se
+//!   validan en línea como predice un modelo con su propia semántica, también tras una
+//!   caída; y cada `CHECK` fiable se cumple en todas las filas (lo comprueba
+//!   [`Database::verify`]);
 //! - cada sentencia da el resultado o el error que predice el modelo, y un error no
 //!   deja nada a medias;
 //! - las lecturas de la instantánea, también por índice, ven el estado confirmado en su
@@ -40,8 +45,10 @@
 //! repite una sola.
 
 use kabi_catalog::{
-    CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, PurgeState, TableDef, TableSpec,
+    CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, IndexSpec, PurgeState, TableDef,
+    TableSpec, Validate,
 };
+use kabi_expr::{BinOp, Expr, IsWhat, Lit, UnOp};
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BTree, BufferConfig, PageId, Store};
 use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
@@ -168,12 +175,119 @@ struct MIndex {
     created: Option<Ts>,
 }
 
+/// Forma de un `CHECK` del modelo, con su propia semántica (no la del evaluador).
+#[derive(Debug, Clone, PartialEq)]
+enum Form {
+    /// `c BETWEEN lo AND hi`.
+    Range(String, i64, i64),
+    /// `c <> k`.
+    Ne(String, i64),
+    /// `c IS NOT NULL`.
+    NotNull(String),
+    /// `a <> b`.
+    Ne2(String, String),
+}
+
+impl Form {
+    fn text(&self) -> String {
+        match self {
+            Form::Range(c, lo, hi) => format!("`{c}` BETWEEN {lo} AND {hi}"),
+            Form::Ne(c, k) => format!("`{c}` <> {k}"),
+            Form::NotNull(c) => format!("`{c}` IS NOT NULL"),
+            Form::Ne2(a, b) => format!("`{a}` <> `{b}`"),
+        }
+    }
+
+    /// La forma de una expresión generada por [`Form::text`].
+    fn of(e: &Expr) -> Form {
+        fn int(e: &Expr) -> i64 {
+            match e {
+                Expr::Lit(Lit::Int(n)) => *n,
+                Expr::Unary(UnOp::Neg, x) => -int(x),
+                e => panic!("literal {e:?}"),
+            }
+        }
+        fn col(e: &Expr) -> String {
+            match e {
+                Expr::Col(c) => c.clone(),
+                e => panic!("columna {e:?}"),
+            }
+        }
+        match e {
+            Expr::Between {
+                e,
+                lo,
+                hi,
+                negated: false,
+            } => Form::Range(col(e), int(lo), int(hi)),
+            Expr::Binary(BinOp::Ne, a, b) => match &**b {
+                Expr::Col(_) => Form::Ne2(col(a), col(b)),
+                _ => Form::Ne(col(a), int(b)),
+            },
+            Expr::Is(c, IsWhat::Null, true) => Form::NotNull(col(c)),
+            e => panic!("forma {e:?}"),
+        }
+    }
+
+    fn cols(&self) -> Vec<&str> {
+        match self {
+            Form::Range(c, ..) | Form::Ne(c, _) | Form::NotNull(c) => vec![c],
+            Form::Ne2(a, b) => vec![a, b],
+        }
+    }
+
+    /// `false` si la fila (valores físicos completos) no la cumple: el resultado es
+    /// falso, no desconocido.
+    fn holds(&self, s: &MSchema, phys: &[Value]) -> bool {
+        let v = |c: &str| &phys[s.column(c).expect("columna del CHECK")];
+        let int = |v: &Value| match v {
+            Value::Null => None,
+            Value::Int(n) => Some(i128::from(*n)),
+            Value::UInt(n) => Some(i128::from(*n)),
+            v => panic!("valor entero {v:?}"),
+        };
+        match self {
+            Form::NotNull(c) => *v(c) != Value::Null,
+            Form::Range(c, lo, hi) => {
+                int(v(c)).is_none_or(|x| i128::from(*lo) <= x && x <= i128::from(*hi))
+            }
+            Form::Ne(c, k) => int(v(c)).is_none_or(|x| x != i128::from(*k)),
+            Form::Ne2(a, b) => match (int(v(a)), int(v(b))) {
+                (Some(x), Some(y)) => x != y,
+                _ => true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MCheck {
+    name: String,
+    form: Form,
+    enforced: bool,
+    trusted: bool,
+    /// Timestamp del commit que la impuso por última vez; `None` mientras es propio.
+    created: Option<Ts>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct MSchema {
     id: u64,
     cols: Vec<MCol>,
     pk: Vec<(usize, bool)>,
     indexes: Vec<MIndex>,
+    checks: Vec<MCheck>,
+}
+
+/// Tipos enteros sobre los que se generan `CHECK` con valores.
+fn int_like(ty: ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Int { .. }
+            | ColumnType::BigInt { .. }
+            | ColumnType::TinyInt { .. }
+            | ColumnType::Year
+    )
 }
 
 impl MSchema {
@@ -218,6 +332,20 @@ impl MSchema {
     fn row_id(&self, phys: &[Value]) -> Option<RowId> {
         (!self.pk.is_empty()).then(|| RowId::Pk(tuple(self, &self.pk, phys)))
     }
+
+    /// Primer `CHECK` impuesto que la fila no cumple, con el error del motor.
+    fn check_error(&self, phys: &[Value]) -> Option<String> {
+        self.checks
+            .iter()
+            .find(|c| c.enforced && !c.form.holds(self, phys))
+            .map(|c| format!("Check({})", c.name))
+    }
+
+    fn check_pos(&self, name: &str) -> Option<usize> {
+        self.checks
+            .iter()
+            .position(|c| kabi_types::uca::equal(&c.name, name))
+    }
 }
 
 type Rows = BTreeMap<RowId, Vec<Value>>;
@@ -252,8 +380,11 @@ impl Default for State {
     }
 }
 
-/// Por tabla, su id, columnas visibles, índices y filas presentadas.
-type Tables = BTreeMap<String, (u64, Vec<String>, Vec<String>, Vec<Vec<Value>>)>;
+/// `CHECK` de una tabla: nombre, impuesto y fiable.
+type Checks = Vec<(String, bool, bool)>;
+
+/// Por tabla, su id, columnas visibles, índices, `CHECK` y filas presentadas.
+type Tables = BTreeMap<String, (u64, Vec<String>, Vec<String>, Checks, Vec<Vec<Value>>)>;
 
 /// Lo que se compara tras una caída: las tablas, la papelera (nombre e id, la más vieja
 /// primero) y si existe el esquema.
@@ -272,6 +403,10 @@ impl State {
                         s.id,
                         s.visible().map(|(_, c)| c.name.clone()).collect(),
                         s.indexes.iter().map(|i| i.name.clone()).collect(),
+                        s.checks
+                            .iter()
+                            .map(|c| (c.name.clone(), c.enforced, c.trusted))
+                            .collect(),
                         rows.values().map(|r| s.render(r)).collect(),
                     ),
                 )
@@ -307,6 +442,11 @@ enum Op {
     DropCol(String, String),
     CreateIndex(String, IndexSpec),
     DropIndex(String, String),
+    AddCheck(String, CheckSpec, Validate),
+    DropCheck(String, String),
+    /// `ALTER CHECK nombre [NOT] ENFORCED`.
+    AlterCheck(String, String, bool, Validate),
+    ValidateCheck(String, String),
 }
 
 #[derive(Debug, Default)]
@@ -327,6 +467,9 @@ struct Session {
     /// Tablas de la papelera que eligió un `UNDROP` al quedarse esperando: quizá ya
     /// tenga su bloqueo (si esperaba una fila) o quizá no (si esperaba ese bloqueo).
     bin_maybe_locked: BTreeSet<u64>,
+    /// `CHECK` que validó (tabla y nombre): se aplican sobre la definición confirmada
+    /// al confirmar, porque dos validaciones de la misma tabla no se excluyen.
+    trusted: BTreeSet<(u64, String)>,
     wrote: bool,
     pending: Option<Op>,
     /// Puntos de guardado con nombre, del más viejo al más nuevo, con lo propio en ese
@@ -342,6 +485,7 @@ struct Own {
     db: Option<bool>,
     bin_added: Vec<MBin>,
     bin_removed: BTreeSet<u64>,
+    trusted: BTreeSet<(u64, String)>,
 }
 
 impl Session {
@@ -352,6 +496,7 @@ impl Session {
             db: self.own_db,
             bin_added: self.bin_added.clone(),
             bin_removed: self.bin_removed.clone(),
+            trusted: self.trusted.clone(),
         }
     }
 
@@ -361,6 +506,16 @@ impl Session {
         self.own_db = o.db;
         self.bin_added = o.bin_added;
         self.bin_removed = o.bin_removed;
+        self.trusted = o.trusted;
+    }
+}
+
+/// Marca fiables los `CHECK` validados de `s`.
+fn patch_trust(s: &mut MSchema, trusted: &BTreeSet<(u64, String)>) {
+    for c in &mut s.checks {
+        if c.enforced && trusted.contains(&(s.id, c.name.clone())) {
+            c.trusted = true;
+        }
     }
 }
 
@@ -402,6 +557,14 @@ struct Totals {
     savepoint_rollbacks: u64,
     savepoint_releases: u64,
     missing_savepoints: u64,
+    checks_created: u64,
+    checks_deferred: u64,
+    check_violations: u64,
+    checks_validated: u64,
+    validations_failed: u64,
+    checks_altered: u64,
+    checks_verified: u64,
+    rows_rejected_by_check: u64,
 }
 
 impl Totals {
@@ -436,6 +599,14 @@ impl Totals {
         self.savepoint_rollbacks += o.savepoint_rollbacks;
         self.savepoint_releases += o.savepoint_releases;
         self.missing_savepoints += o.missing_savepoints;
+        self.checks_created += o.checks_created;
+        self.checks_deferred += o.checks_deferred;
+        self.check_violations += o.check_violations;
+        self.checks_validated += o.checks_validated;
+        self.validations_failed += o.validations_failed;
+        self.checks_altered += o.checks_altered;
+        self.checks_verified += o.checks_verified;
+        self.rows_rejected_by_check += o.rows_rejected_by_check;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -466,6 +637,12 @@ fn kind(e: &DbError) -> String {
         DbError::NoSuchSchema(_) => "NoSuchSchema".into(),
         DbError::SchemaExists(_) => "SchemaExists".into(),
         DbError::NoSuchSavepoint(n) => format!("NoSuchSavepoint({n})"),
+        DbError::CheckViolated(n) => format!("Check({n})"),
+        DbError::DuplicateCheck(n) => format!("DupCheck({n})"),
+        DbError::NoSuchCheck(n) => format!("NoSuchCheck({n})"),
+        DbError::CheckNotEnforced(n) => format!("NotEnforced({n})"),
+        DbError::CheckUnknownColumn { column, .. } => format!("UnknownCol({column})"),
+        DbError::ColumnInCheck { check, .. } => format!("ColumnInCheck({check})"),
         other => panic!("error inesperado: {other}"),
     }
 }
@@ -555,6 +732,8 @@ struct Sim {
     /// Reloj simulado, en milisegundos.
     now: u64,
     t: Totals,
+    /// Nombres de `CHECK` que el modelo predijo para el `CREATE TABLE` en curso.
+    pending_check_names: Vec<String>,
 }
 
 /// Resultado de una operación que salió bien, para compararlo con el modelo.
@@ -567,6 +746,7 @@ enum Done {
     Deleted(bool),
     Created(u64),
     Count(usize),
+    Named(String),
     Ddl,
 }
 
@@ -608,6 +788,7 @@ impl Sim {
             next_col: 0,
             now: 0,
             t: Totals::default(),
+            pending_check_names: Vec::new(),
         }
     }
 
@@ -631,10 +812,68 @@ impl Sim {
 
     /// Definición que ve la sesión (la propia si hizo DDL, si no la última confirmada).
     fn schema(&self, i: usize, name: &str) -> Option<MSchema> {
-        match self.sessions[i].own_schema.get(name) {
+        let mut s = match self.sessions[i].own_schema.get(name) {
             Some(s) => s.clone(),
             None => self.latest().schemas.get(name).cloned(),
+        }?;
+        patch_trust(&mut s, &self.sessions[i].trusted);
+        Some(s)
+    }
+
+    /// Nombres de `CHECK` que usa el esquema para la sesión (los de la papelera no).
+    fn check_names_taken(&self, i: usize) -> Vec<String> {
+        self.visible_tables(i)
+            .into_iter()
+            .flat_map(|(_, s)| s.checks.into_iter().map(|c| c.name))
+            .collect()
+    }
+
+    /// Nombres que el motor da a los `CHECK` nuevos de `table` (ver `check_names`), o el
+    /// error que da.
+    fn model_check_names(
+        &self,
+        i: usize,
+        table: &str,
+        existing: &[MCheck],
+        specs: &[CheckSpec],
+    ) -> Result<Vec<String>, String> {
+        let ordinal = |n: &str| -> Option<u64> {
+            let rest = n.strip_prefix(table)?.strip_prefix("_chk_")?;
+            if rest.is_empty() || rest.starts_with('0') {
+                return None;
+            }
+            rest.parse().ok()
+        };
+        let mut next = existing
+            .iter()
+            .filter_map(|c| ordinal(&c.name))
+            .chain(
+                specs
+                    .iter()
+                    .filter_map(|s| s.name.as_deref().and_then(ordinal)),
+            )
+            .max()
+            .unwrap_or(0);
+        let taken = self.check_names_taken(i);
+        let eq = kabi_types::uca::equal;
+        let mut out: Vec<String> = Vec::new();
+        for s in specs {
+            let n = match &s.name {
+                Some(n) => n.clone(),
+                None => loop {
+                    next += 1;
+                    let n = format!("{table}_chk_{next}");
+                    if !out.iter().chain(&taken).any(|o| eq(o, &n)) {
+                        break n;
+                    }
+                },
+            };
+            if out.iter().any(|o| eq(o, &n)) || existing.iter().any(|c| eq(&c.name, &n)) {
+                return Err(format!("DupCheck({n})"));
+            }
+            out.push(n);
         }
+        Ok(out)
     }
 
     fn db_exists(&self, i: usize) -> bool {
@@ -784,6 +1023,53 @@ impl Sim {
         }
     }
 
+    /// Un `CHECK` sobre las columnas dadas (nombre y tipo), o `None` si no hay ninguna.
+    fn form(&mut self, cols: &[(String, ColumnType)]) -> Option<Form> {
+        let ints: Vec<&String> = cols
+            .iter()
+            .filter(|(_, t)| int_like(*t))
+            .map(|(n, _)| n)
+            .collect();
+        let pick = |rng: &mut Rng, v: &[&String]| v[rng.below(v.len() as u64) as usize].clone();
+        if ints.is_empty() || self.rng.chance(0.15) {
+            let c = cols.get(self.rng.below(cols.len().max(1) as u64) as usize)?;
+            return Some(Form::NotNull(c.0.clone()));
+        }
+        Some(match self.rng.below(3) {
+            0 => {
+                let lo = self.rng.range(0, 3) as i64 - 1;
+                Form::Range(
+                    pick(&mut self.rng, &ints),
+                    lo,
+                    lo + self.rng.range(0, 3) as i64,
+                )
+            }
+            1 if ints.len() > 1 => {
+                let a = pick(&mut self.rng, &ints);
+                let b = loop {
+                    let b = pick(&mut self.rng, &ints);
+                    if b != a {
+                        break b;
+                    }
+                };
+                Form::Ne2(a, b)
+            }
+            _ => Form::Ne(pick(&mut self.rng, &ints), self.rng.range(0, 4) as i64 - 1),
+        })
+    }
+
+    fn check_spec(&mut self, cols: &[(String, ColumnType)]) -> Option<CheckSpec> {
+        let form = self.form(cols)?;
+        Some(CheckSpec {
+            name: self
+                .rng
+                .chance(0.5)
+                .then(|| format!("k{}", self.rng.below(4))),
+            expr: kabi_expr::parse(&form.text()).expect("CHECK"),
+            enforced: self.rng.chance(0.85),
+        })
+    }
+
     fn table_spec(&mut self) -> TableSpec {
         let columns: Vec<ColumnSpec> = (0..self.rng.range(1, 5))
             .map(|_| self.column_spec())
@@ -812,10 +1098,14 @@ impl Sim {
                 })
             })
             .collect();
+        let checks = (0..self.rng.below(3))
+            .filter_map(|_| self.check_spec(&names))
+            .collect();
         TableSpec {
             columns,
             primary_key,
             indexes,
+            checks,
         }
     }
 
@@ -944,7 +1234,45 @@ impl Sim {
                     },
                 )
             }
-            _ => Op::DropIndex(name, format!("i{}", self.rng.below(4))),
+            83..88 => Op::DropIndex(name, format!("i{}", self.rng.below(4))),
+            88..93 => match self.check_spec(&visible) {
+                Some(c) => {
+                    let v = if self.rng.chance(0.6) {
+                        Validate::Now
+                    } else {
+                        Validate::Later
+                    };
+                    Op::AddCheck(name, c, v)
+                }
+                None => Op::Scan(name),
+            },
+            r => {
+                let check = match s.checks.len() {
+                    0 => "k9".to_string(),
+                    n if self.rng.chance(0.9) => {
+                        let c = s.checks[self.rng.below(n as u64) as usize].name.clone();
+                        // Sin distinguir mayúsculas.
+                        if self.rng.chance(0.2) {
+                            c.to_uppercase()
+                        } else {
+                            c
+                        }
+                    }
+                    _ => "k9".to_string(),
+                };
+                match r {
+                    93..95 => Op::DropCheck(name, check),
+                    95..97 => {
+                        let v = if self.rng.chance(0.6) {
+                            Validate::Now
+                        } else {
+                            Validate::Later
+                        };
+                        Op::AlterCheck(name, check, self.rng.chance(0.6), v)
+                    }
+                    _ => Op::ValidateCheck(name, check),
+                }
+            }
         }
     }
 
@@ -978,6 +1306,12 @@ impl Sim {
             Op::DropCol(n, c) => Some(self.db().drop_column(txn, SCHEMA, n, c)),
             Op::CreateIndex(n, s) => Some(self.db().create_index(txn, SCHEMA, n, s)),
             Op::DropIndex(n, x) => Some(self.db().drop_index(txn, SCHEMA, n, x)),
+            Op::DropCheck(n, c) => Some(self.db().drop_check(txn, SCHEMA, n, c)),
+            Op::AlterCheck(n, c, e, v) => Some(self.db().alter_check(txn, SCHEMA, n, c, *e, *v)),
+            Op::ValidateCheck(n, c) => Some(self.db().validate_check(txn, SCHEMA, n, c)),
+            Op::AddCheck(n, c, v) => {
+                return self.db().add_check(txn, SCHEMA, n, c, *v).map(Done::Named);
+            }
             _ => None,
         };
         if let Some(r) = ddl {
@@ -1071,6 +1405,11 @@ impl Sim {
             if r.as_ref().err().is_some_and(|e| e == "TableDefChanged") {
                 self.t.def_changed += 1;
             }
+            if matches!(op, Op::Insert(..) | Op::InsertMany(..) | Op::Update(..))
+                && r.as_ref().err().is_some_and(|e| e.starts_with("Check("))
+            {
+                self.t.rows_rejected_by_check += 1;
+            }
         }
         self.check(i, op, r);
         Ok(())
@@ -1132,6 +1471,17 @@ impl Sim {
                     assert_eq!(got.err().as_deref(), Some("TableExists"), "{op:?}");
                     return;
                 }
+                // Sus `CHECK` recuperan el nombre si nadie lo ha tomado.
+                let taken = self.check_names_taken(i);
+                if let Some(c) = e
+                    .def
+                    .checks
+                    .iter()
+                    .find(|c| taken.iter().any(|t| kabi_types::uca::equal(t, &c.name)))
+                {
+                    assert_eq!(got.err(), Some(format!("DupCheck({})", c.name)), "{op:?}");
+                    return;
+                }
                 assert!(got.is_ok(), "{op:?}: {:?}", got.err());
                 let sess = &mut self.sessions[i];
                 match sess.bin_added.iter().position(|b| b.def.id == id) {
@@ -1166,7 +1516,11 @@ impl Sim {
             | Op::AddCol(n, _)
             | Op::DropCol(n, _)
             | Op::CreateIndex(n, _)
-            | Op::DropIndex(n, _) => n.clone(),
+            | Op::DropIndex(n, _)
+            | Op::AddCheck(n, ..)
+            | Op::DropCheck(n, _)
+            | Op::AlterCheck(n, ..)
+            | Op::ValidateCheck(n, _) => n.clone(),
             Op::Undrop(..) | Op::CreateSchema | Op::DropSchema => unreachable!(),
         };
         let schema = self.schema(i, &name);
@@ -1175,6 +1529,30 @@ impl Sim {
             if !self.db_exists(i) {
                 assert_eq!(got.err().as_deref(), Some("NoSuchSchema"), "{op:?}");
                 return;
+            }
+            if schema.is_none() {
+                let names = self.model_check_names(i, &name, &[], &spec.checks);
+                let taken = self.check_names_taken(i);
+                let clash = names.and_then(|names| {
+                    match names
+                        .iter()
+                        .find(|n| taken.iter().any(|t| kabi_types::uca::equal(t, n)))
+                    {
+                        Some(n) => Err(format!("DupCheck({n})")),
+                        None => Ok(names),
+                    }
+                });
+                match clash {
+                    Err(e) => {
+                        assert_eq!(got.err(), Some(e), "{op:?}");
+                        return;
+                    }
+                    Ok(names) => {
+                        if let Ok(Done::Created(_)) = &got {
+                            self.pending_check_names = names;
+                        }
+                    }
+                }
             }
             match (schema, got) {
                 (Some(_), Err(e)) => assert_eq!(e, "TableExists"),
@@ -1206,6 +1584,19 @@ impl Sim {
                     for &(p, _) in &pk {
                         cols[p].nullable = false;
                     }
+                    let checks: Vec<MCheck> = std::mem::take(&mut self.pending_check_names)
+                        .into_iter()
+                        .zip(&spec.checks)
+                        .map(|(n, c)| MCheck {
+                            name: n,
+                            form: Form::of(&c.expr),
+                            enforced: c.enforced,
+                            // Sin filas, uno impuesto ya es fiable.
+                            trusted: c.enforced,
+                            created: None,
+                        })
+                        .collect();
+                    self.t.checks_created += checks.len() as u64;
                     let s = &mut self.sessions[i];
                     s.own_schema.insert(
                         name,
@@ -1214,6 +1605,7 @@ impl Sim {
                             cols,
                             pk,
                             indexes,
+                            checks,
                         }),
                     );
                     s.wrote = true;
@@ -1359,6 +1751,9 @@ impl Sim {
                 let rid = &canon(&s, rid);
                 let rows = self.latest_rows(i, s.id);
                 let r = s.physical(vals).and_then(|phys| {
+                    if let Some(e) = s.check_error(&phys) {
+                        return Err(e);
+                    }
                     let Some(old) = rows.get(rid) else {
                         return Ok(None);
                     };
@@ -1456,6 +1851,14 @@ impl Sim {
                 {
                     Err(format!("ColumnInIndex({c})"))
                 }
+                Some(_) if s.checks.iter().any(|k| k.form.cols().contains(&c.as_str())) => {
+                    let k = s
+                        .checks
+                        .iter()
+                        .find(|k| k.form.cols().contains(&c.as_str()))
+                        .expect("CHECK");
+                    Err(format!("ColumnInCheck({})", k.name))
+                }
                 Some(p) => {
                     s.cols[p].dropped = true;
                     Ok(())
@@ -1510,6 +1913,140 @@ impl Sim {
                     Ok(())
                 }
             },
+            Op::AddCheck(_, spec, v) => {
+                let form = Form::of(&spec.expr);
+                let taken = self.check_names_taken(i);
+                let rows = self.latest_rows(i, s.id);
+                let r = self
+                    .model_check_names(i, &name, &s.checks, std::slice::from_ref(spec))
+                    .map(|mut n| n.pop().expect("nombre"))
+                    .and_then(|n| {
+                        if let Some(c) = form.cols().into_iter().find(|c| s.column(c).is_none()) {
+                            return Err(format!("UnknownCol({c})"));
+                        }
+                        let now = spec.enforced && *v == Validate::Now;
+                        if now && rows.values().any(|r| !form.holds(&s, &s.render_phys(r))) {
+                            return Err(format!("Check({n})"));
+                        }
+                        if taken.iter().any(|t| kabi_types::uca::equal(t, &n)) {
+                            return Err(format!("DupCheck({n})"));
+                        }
+                        Ok((n, now))
+                    });
+                match (r, got) {
+                    (Ok((n, now)), Ok(Done::Named(g))) => {
+                        assert_eq!(g, n, "nombre del CHECK");
+                        let sess = &mut self.sessions[i];
+                        sess.trusted.remove(&(s.id, n.clone()));
+                        s.checks.push(MCheck {
+                            name: n,
+                            form,
+                            enforced: spec.enforced,
+                            trusted: now,
+                            created: None,
+                        });
+                        sess.own_schema.insert(name, Some(s));
+                        sess.wrote = true;
+                        self.t.ddl += 1;
+                        self.t.checks_created += 1;
+                        if spec.enforced && !now {
+                            self.t.checks_deferred += 1;
+                        }
+                    }
+                    (Err(e), got) => {
+                        if e.starts_with("Check(") {
+                            self.t.check_violations += 1;
+                        }
+                        assert_eq!(got.err(), Some(e), "{op:?}");
+                    }
+                    (Ok(_), got) => panic!("{op:?} falla: {:?}", got.err()),
+                }
+                return;
+            }
+            Op::DropCheck(_, c) => match s.check_pos(c) {
+                None => Err(format!("NoSuchCheck({c})")),
+                Some(p) => {
+                    let gone = s.checks.remove(p);
+                    self.sessions[i].trusted.remove(&(s.id, gone.name));
+                    Ok(())
+                }
+            },
+            Op::AlterCheck(_, c, enforced, v) => match s.check_pos(c) {
+                None => Err(format!("NoSuchCheck({c})")),
+                Some(p) if s.checks[p].enforced == *enforced => {
+                    // Ya está así: no escribe nada.
+                    assert!(got.is_ok(), "{op:?}: {:?}", got.err());
+                    return;
+                }
+                Some(p) => {
+                    let k = s.checks[p].clone();
+                    let rows = self.latest_rows(i, s.id);
+                    let now = *v == Validate::Now;
+                    if *enforced
+                        && now
+                        && rows.values().any(|r| !k.form.holds(&s, &s.render_phys(r)))
+                    {
+                        self.t.check_violations += 1;
+                        Err(format!("Check({})", k.name))
+                    } else {
+                        self.sessions[i].trusted.remove(&(s.id, k.name.clone()));
+                        let k = &mut s.checks[p];
+                        k.enforced = *enforced;
+                        k.trusted = *enforced && now;
+                        if *enforced {
+                            k.created = None;
+                        }
+                        self.t.checks_altered += 1;
+                        Ok(())
+                    }
+                }
+            },
+            Op::ValidateCheck(_, c) => {
+                let read_ts = self.sessions[i].read_ts;
+                let r = match s.check_pos(c) {
+                    None => Err(format!("NoSuchCheck({c})")),
+                    Some(p) => {
+                        let k = &s.checks[p];
+                        if !k.enforced {
+                            Err(format!("NotEnforced({})", k.name))
+                        } else if k.trusted {
+                            Ok(None)
+                        } else if k.created.is_some_and(|ts| ts > read_ts) {
+                            Err("TableDefChanged".into())
+                        } else if (if k.created.is_none() {
+                            // Impuesta en esta transacción: lo último confirmado.
+                            self.latest_rows(i, s.id)
+                        } else {
+                            self.snapshot_rows(i, s.id)
+                        })
+                        .values()
+                        .any(|r| !k.form.holds(&s, &s.render_phys(r)))
+                        {
+                            Err(format!("Check({})", k.name))
+                        } else {
+                            Ok(Some(k.name.clone()))
+                        }
+                    }
+                };
+                match (r, got) {
+                    (Ok(n), Ok(_)) => {
+                        if let Some(n) = n {
+                            let sess = &mut self.sessions[i];
+                            sess.trusted.insert((s.id, n));
+                            sess.wrote = true;
+                            self.t.checks_validated += 1;
+                        }
+                    }
+                    (Err(e), got) => {
+                        if e.starts_with("Check(") {
+                            self.t.validations_failed += 1;
+                        }
+                        assert_eq!(got.err(), Some(e), "{op:?}");
+                    }
+                    (Ok(_), got) => panic!("{op:?} falla: {:?}", got.err()),
+                }
+                return;
+            }
             Op::Create(..) | Op::Undrop(..) | Op::CreateSchema | Op::DropSchema => unreachable!(),
         };
         // DDL sobre una tabla existente.
@@ -1630,6 +2167,9 @@ impl Sim {
                     for x in &mut sch.indexes {
                         x.created.get_or_insert(ts);
                     }
+                    for c in &mut sch.checks {
+                        c.created.get_or_insert(ts);
+                    }
                     next.schemas.insert(name.clone(), sch);
                 }
                 None => {
@@ -1650,8 +2190,17 @@ impl Sim {
             for x in &mut b.def.indexes {
                 x.created.get_or_insert(ts);
             }
+            for c in &mut b.def.checks {
+                c.created.get_or_insert(ts);
+            }
             b
         }));
+        for sch in next.schemas.values_mut() {
+            patch_trust(sch, &s.trusted);
+        }
+        for b in &mut next.bin {
+            patch_trust(&mut b.def, &s.trusted);
+        }
         for ((id, rid), v) in &s.own_rows {
             let rows = next.rows.entry(*id).or_default();
             match v {
@@ -1702,6 +2251,27 @@ impl Sim {
         };
         db.rollback(txn).map_err(unwrap_txn)?;
         self.t.verified_entries += report.entries as u64;
+        self.t.checks_verified += report.checks as u64;
+        // La verificación lee lo confirmado, también las tablas de la papelera.
+        let st = self.latest();
+        let all = st
+            .schemas
+            .values()
+            .chain(st.bin.iter().map(|b| &b.def))
+            .flat_map(|s| &s.checks);
+        let (mut trusted, mut untrusted) = (0, 0);
+        for c in all {
+            if c.trusted {
+                trusted += 1;
+            } else {
+                untrusted += 1;
+            }
+        }
+        assert_eq!(
+            (report.checks, report.untrusted_checks),
+            (trusted, untrusted),
+            "CHECK fiables y no fiables"
+        );
         Ok(())
     }
 
@@ -1719,6 +2289,10 @@ impl Sim {
                     d.id,
                     d.visible().map(|(_, c)| c.name.clone()).collect(),
                     d.secondary.iter().map(|x| x.name.clone()).collect(),
+                    d.checks
+                        .iter()
+                        .map(|c| (c.name.clone(), c.enforced, c.trusted))
+                        .collect(),
                     rows.into_iter().map(|(_, v)| v).collect(),
                 ),
             );
@@ -2203,6 +2777,9 @@ fn model_insert(
     vals: &[Value],
 ) -> Result<(Option<RowId>, Vec<Value>), String> {
     let phys = s.physical(vals)?;
+    if let Some(e) = s.check_error(&phys) {
+        return Err(e);
+    }
     let rid = s.row_id(&phys);
     if rid.as_ref().is_some_and(|r| rows.contains_key(r)) {
         return Err("Dup(PRIMARY)".into());
@@ -2359,6 +2936,17 @@ fn catalog_and_rows_are_consistent_and_durable() {
         assert!(
             total.ai_ci_duplicates > 0,
             "sin duplicados por intercalación"
+        );
+        assert!(
+            total.checks_created > 0 && total.checks_deferred > 0,
+            "sin CHECK"
+        );
+        assert!(total.check_violations > 0, "ningún CHECK incumplido");
+        assert!(total.checks_validated > 0 && total.validations_failed > 0);
+        assert!(total.checks_altered > 0 && total.checks_verified > 0);
+        assert!(
+            total.rows_rejected_by_check > 0,
+            "ninguna fila rechazada por un CHECK"
         );
     }
 }

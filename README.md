@@ -31,7 +31,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - Puntos de guardado (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, con las reglas de MySQL)
 >   que deshacen también el DDL, y sentencias atómicas: una que falla deshace solo lo
 >   suyo y la transacción sigue.
-> - Expresiones de MySQL 8.4 (`kabi-sql`): parser con su precedencia de operadores,
+> - Expresiones de MySQL 8.4 (`kabi-expr`): parser con su precedencia de operadores,
 >   enlace con tipos y colaciones (choques de colación detectados antes de evaluar),
 >   evaluación con lógica de tres valores, aritmética exacta que detecta los
 >   desbordamientos y modo estricto. Se guardan como texto normalizado y como árbol
@@ -43,8 +43,11 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   - papelera con `UNDROP` y purga por retención;
 >   - tipos `DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` y `YEAR`, y collation
 >     `utf8mb4_0900_ai_ci`;
+>   - restricciones `CHECK` con los errores de MySQL 8.4, `NOT ENFORCED`, validación
+>     diferida y en línea sin parar las escrituras (como el `VALIDATE` de Oracle), y
+>     nombres únicos por esquema;
 >   - exportación del DDL a MySQL, MariaDB, Oracle, SQL Server, Db2 y PostgreSQL según
->     versión y edición.
+>     versión y edición, con los `CHECK` traducidos al dialecto de cada uno.
 >
 > La fase 0 (simulador, Raft y buffer manager, cada uno con 100.000 semillas) está
 > completa.
@@ -60,7 +63,8 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-storage` | Buffer manager, B+tree, MVCC, checkpoints |
 | `kabi-raft` | Multi-Raft, colocación de réplicas, cambios de membresía |
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
-| `kabi-catalog` | Catálogo transaccional, tablas, índices y exportación de DDL |
+| `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
+| `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK` y exportación de DDL |
 | `kabi-sql` | Parser, optimizador y ejecución vectorizada |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
@@ -176,7 +180,10 @@ filas confirmados. Además:
   un checkpoint la vista del estado de los borrados los da todos por completos;
 - hay puntos de guardado con nombre (repetidos, en mayúsculas o inexistentes) que
   deshacen DML y DDL, e `INSERT` de varias filas como sentencia atómica: todas o
-  ninguna.
+  ninguna;
+- hay restricciones `CHECK` (impuestas o no, validadas al crearlas o después, en línea
+  y en la misma transacción que las impuso): cada fila que no cumple se rechaza como
+  predice el modelo, y `verify` comprueba que las fiables se cumplen en todas las filas.
 
 ```bash
 cargo test -p kabi-catalog --test catalog_sim
@@ -187,9 +194,11 @@ La exportación del DDL se configura con un destino como `mysql:8.4`, `mariadb:1
 `oracle:19c:enterprise+advanced-security`, `sqlserver:2019:standard`, `db2:11.5` o
 `postgresql:16`, y devuelve las sentencias más los avisos de lo que el destino no puede
 expresar igual (rango de enteros sin signo, orden del texto, `NULL` en índices únicos,
-cifrado según la edición).
+cifrado según la edición). Los `CHECK` se traducen desde el árbol, no desde el texto:
+`<=>`, `XOR`, `LIKE` y los `NULL` conservan la semántica de MySQL, y lo que no tiene
+traducción exacta se deja fuera con el motivo.
 
-Las expresiones (`kabi-sql`) se prueban con esquemas, filas y expresiones al azar que
+Las expresiones (`kabi-expr`) se prueban con esquemas, filas y expresiones al azar que
 usan todos los operadores, funciones, literales y colaciones. De cada expresión:
 
 - el texto normalizado y la forma serializada vuelven al mismo árbol; un texto o unos
@@ -204,8 +213,8 @@ usan todos los operadores, funciones, literales y colaciones. De cada expresión
 - las expresiones anidadas hasta el límite caben en la pila prevista (`STACK_SIZE`).
 
 ```bash
-cargo test -p kabi-sql --test expr_sim
-KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test expr_sim
+cargo test -p kabi-expr --test expr_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-expr --test expr_sim
 ```
 
 ## Licencia

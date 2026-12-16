@@ -18,6 +18,10 @@
 //!   MariaDB; en SQL Server TDE pide Enterprise antes de 2019; en Oracle, Enterprise con
 //!   Advanced Security; en Db2 es de la base de datos; PostgreSQL no lo tiene.
 //! - **Índices descendentes**: MySQL 5.7 y MariaDB anterior a 10.8 los ignoran (aviso).
+//! - **`CHECK`**: la expresión se traduce al dialecto (ver `dialect`); lo que no tiene
+//!   traducción exacta se deja fuera con aviso. `NOT ENFORCED` sale como `NOT ENFORCED`
+//!   (MySQL 8.0.16+, Db2, PostgreSQL 18+), `DISABLE` (Oracle) o `NOCHECK CONSTRAINT`
+//!   (SQL Server); donde no existe, la restricción se deja fuera con aviso.
 
 use crate::def::{Index, TableDef};
 use kabi_types::{Collation, ColumnType, Value};
@@ -215,7 +219,7 @@ impl Target {
         Ok(t)
     }
 
-    fn at_least(&self, major: u16, minor: u16) -> bool {
+    pub(crate) fn at_least(&self, major: u16, minor: u16) -> bool {
         self.version >= (major, minor)
     }
 
@@ -233,7 +237,7 @@ impl Target {
         }
     }
 
-    fn quote(&self, id: &str) -> String {
+    pub(crate) fn quote(&self, id: &str) -> String {
         match self.engine {
             Engine::MySql | Engine::MariaDb => format!("`{}`", id.replace('`', "``")),
             Engine::SqlServer => format!("[{}]", id.replace(']', "]]")),
@@ -1208,6 +1212,66 @@ pub fn export_table(def: &TableDef, target: &Target, opts: &ExportOptions) -> Ex
         }
         after.push(stmt);
     }
+    for c in &def.checks {
+        if c.name.len() > max_id {
+            cx.warn(format!(
+                "el nombre '{}' pasa de {max_id} bytes, el máximo del destino",
+                c.name
+            ));
+        }
+        let mut notes = Vec::new();
+        let sql = match crate::dialect::check_sql(&c.expr, t, &mut notes) {
+            Ok(sql) => sql,
+            Err(why) => {
+                cx.warn(format!("CHECK '{}' se deja fuera: {why}", c.name));
+                continue;
+            }
+        };
+        for n in notes {
+            cx.warn(format!("CHECK '{}': {n}", c.name));
+        }
+        let mysql_checks = match t.engine {
+            Engine::MySql => (8, 0),
+            Engine::MariaDb => (10, 2),
+            _ => (0, 0),
+        };
+        if !t.at_least(mysql_checks.0, mysql_checks.1) {
+            cx.warn(format!(
+                "{:?} {}.{} acepta CHECK pero no lo comprueba: '{}' no se impone",
+                t.engine, t.version.0, t.version.1, c.name
+            ));
+        } else if t.engine == Engine::MySql && t.version == (8, 0) {
+            cx.warn(format!(
+                "MySQL 8.0: CHECK '{}' solo se comprueba desde la 8.0.16",
+                c.name
+            ));
+        }
+        let name = t.quote(&c.name);
+        let mut line = format!("  CONSTRAINT {name} CHECK ({sql})");
+        if !c.enforced {
+            match t.engine {
+                Engine::MySql | Engine::Db2 => line.push_str(" NOT ENFORCED"),
+                Engine::PostgreSql if t.at_least(18, 0) => line.push_str(" NOT ENFORCED"),
+                Engine::Oracle => line.push_str(" DISABLE"),
+                Engine::SqlServer => {
+                    after.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {name}"));
+                }
+                Engine::MariaDb | Engine::PostgreSql => {
+                    cx.warn(format!(
+                        "{:?} {} no tiene CHECK sin imponer: '{}' se deja fuera",
+                        t.engine, t.version.0, c.name
+                    ));
+                    continue;
+                }
+            }
+        } else if !c.trusted {
+            cx.warn(format!(
+                "CHECK '{}' no está validado en el origen: cargar los datos puede fallar",
+                c.name
+            ));
+        }
+        lines.push(line);
+    }
     let if_not_exists = opts.if_not_exists
         && match t.engine {
             Engine::MySql | Engine::MariaDb => true,
@@ -1399,6 +1463,7 @@ mod tests {
                 idx(3, "k_1", false, vec![(1, false)]),
                 idx(4, "u_tag", true, vec![(5, false), (4, true)]),
             ],
+            checks: vec![],
         }
     }
 
@@ -1607,6 +1672,7 @@ mod tests {
                 columns: vec![(0, false)],
             },
             secondary: vec![],
+            checks: vec![],
         };
         let run = |target: &str| {
             export_table(
@@ -1684,5 +1750,193 @@ mod tests {
         let e = export_table(&def, &Target::parse("oracle:19c").unwrap(), &opts);
         assert!(!e.statements[0].contains("IF NOT EXISTS"));
         assert!(e.warnings.iter().any(|w| w.contains("IF NOT EXISTS")));
+    }
+
+    fn with_checks(checks: &[(&str, &str, bool, bool)]) -> TableDef {
+        let mut def = sbtest();
+        def.checks = checks
+            .iter()
+            .map(|&(name, text, enforced, trusted)| crate::def::Check {
+                name: name.into(),
+                expr: kabi_expr::parse(text).unwrap(),
+                enforced,
+                trusted,
+                created_by: 1,
+                compiled: Default::default(),
+            })
+            .collect();
+        def
+    }
+
+    fn export_def(def: &TableDef, target: &str) -> Export {
+        export_table(
+            def,
+            &Target::parse(target).unwrap(),
+            &ExportOptions::default(),
+        )
+    }
+
+    fn sql(e: &Export) -> String {
+        e.statements.join(";\n")
+    }
+
+    #[test]
+    fn checks_by_engine() {
+        let def = with_checks(&[
+            ("k_pos", "k > 0 AND k <=> k", true, true),
+            ("c_like", "c LIKE 'a[b]%'", true, true),
+        ]);
+        let my = export_def(&def, "mysql:8.4");
+        assert!(
+            sql(&my).contains("CONSTRAINT `k_pos` CHECK (((`k` > 0) AND (`k` <=> `k`)))"),
+            "{}",
+            sql(&my)
+        );
+        let pg = export_def(&def, "postgresql:16");
+        assert!(
+            sql(&pg).contains(
+                "CONSTRAINT \"k_pos\" CHECK (((\"k\" > 0) AND (\"k\" IS NOT DISTINCT FROM \"k\")))"
+            ),
+            "{}",
+            sql(&pg)
+        );
+        assert!(
+            sql(&pg).contains("(\"c\" LIKE 'a[b]%' ESCAPE '\\')"),
+            "{}",
+            sql(&pg)
+        );
+        let ora = export_def(&def, "oracle:19c");
+        assert!(
+            sql(&ora).contains("(DECODE(\"k\", \"k\", 1, 0) = 1)"),
+            "{}",
+            sql(&ora)
+        );
+        let ms = export_def(&def, "sqlserver:2019");
+        assert!(
+            sql(&ms).contains("([c] LIKE 'a\\[b]%' ESCAPE '\\')"),
+            "{}",
+            sql(&ms)
+        );
+        assert!(
+            sql(&ms).contains("CASE WHEN [k] = [k] OR ([k] IS NULL AND [k] IS NULL)"),
+            "{}",
+            sql(&ms)
+        );
+        let ms22 = export_def(&def, "sqlserver:2022");
+        assert!(
+            sql(&ms22).contains("([k] IS NOT DISTINCT FROM [k])"),
+            "{}",
+            sql(&ms22)
+        );
+        let db2 = export_def(&def, "db2:11.5");
+        assert!(
+            sql(&db2).contains("CONSTRAINT \"c_like\" CHECK"),
+            "{}",
+            sql(&db2)
+        );
+    }
+
+    #[test]
+    fn not_enforced_by_engine() {
+        let def = with_checks(&[("k_pos", "k > 0", false, false)]);
+        assert!(sql(&export_def(&def, "mysql:8.4")).contains("CHECK ((`k` > 0)) NOT ENFORCED"));
+        assert!(sql(&export_def(&def, "db2:11.5")).contains("CHECK ((\"k\" > 0)) NOT ENFORCED"));
+        assert!(sql(&export_def(&def, "postgresql:18")).contains("NOT ENFORCED"));
+        assert!(sql(&export_def(&def, "oracle:19c")).contains("CHECK ((\"k\" > 0)) DISABLE"));
+        let ms = export_def(&def, "sqlserver:2019");
+        assert_eq!(
+            ms.statements.last().unwrap(),
+            "ALTER TABLE [sbtest].[sbtest1] NOCHECK CONSTRAINT [k_pos]"
+        );
+        for t in ["postgresql:16", "mariadb:10.6"] {
+            let e = export_def(&def, t);
+            assert!(!sql(&e).contains("k_pos"), "{t}");
+            assert!(e.warnings.iter().any(|w| w.contains("sin imponer")), "{t}");
+        }
+    }
+
+    #[test]
+    fn checks_warn_what_they_lose() {
+        // Sin traducción exacta: fuera, con el motivo.
+        let def = with_checks(&[("bits", "(k & 1) = 0", true, true)]);
+        let e = export_def(&def, "postgresql:16");
+        assert!(!sql(&e).contains("bits"));
+        assert!(
+            e.warnings
+                .iter()
+                .any(|w| w.contains("'bits' se deja fuera")),
+            "{:?}",
+            e.warnings
+        );
+        assert!(sql(&export_def(&def, "mysql:8.4")).contains("`bits`"));
+        // Versiones que aceptan CHECK sin comprobarlo.
+        let def = with_checks(&[("k_pos", "k > 0", true, true)]);
+        for t in ["mysql:5.7", "mariadb:10.1"] {
+            let e = export_def(&def, t);
+            assert!(
+                e.warnings.iter().any(|w| w.contains("no lo comprueba")),
+                "{t}"
+            );
+        }
+        assert!(
+            export_def(&def, "mysql:8.0")
+                .warnings
+                .iter()
+                .any(|w| w.contains("8.0.16"))
+        );
+        // Sin validar en origen.
+        let def = with_checks(&[("k_pos", "k > 0", true, false)]);
+        let e = export_def(&def, "oracle:19c");
+        assert!(e.warnings.iter().any(|w| w.contains("no está validado")));
+        // Nombres largos para Oracle 12.1.
+        let long = "c".repeat(40);
+        let def = with_checks(&[(long.as_str(), "k > 0", true, true)]);
+        let e = export_def(&def, "oracle:12.1");
+        assert!(e.warnings.iter().any(|w| w.contains("pasa de 30 bytes")));
+        // Un texto vacío en Oracle es NULL.
+        let def = with_checks(&[("c_ne", "c <> ''", true, true)]);
+        let e = export_def(&def, "oracle:19c");
+        assert!(
+            e.warnings.iter().any(|w| w.contains("texto vacío")),
+            "{:?}",
+            e.warnings
+        );
+    }
+
+    #[test]
+    fn check_expressions_translate() {
+        let def = with_checks(&[
+            ("x", "k XOR k", true, true),
+            (
+                "d",
+                "k DIV 2 >= 0 AND k MOD 3 <> 1 AND k / 2 < 9",
+                true,
+                true,
+            ),
+            (
+                "f",
+                "CONCAT(c, pad) IS NOT NULL AND (k IS TRUE)",
+                true,
+                true,
+            ),
+            ("i", "k IN (1, 2) AND k NOT BETWEEN 3 AND 4", true, true),
+        ]);
+        let pg = sql(&export_def(&def, "postgresql:16"));
+        // XOR con la lógica de tres valores, y un número como condición con `<> 0`.
+        assert!(pg.contains(
+            "CONSTRAINT \"x\" CHECK ((((\"k\" <> 0) AND (NOT (\"k\" <> 0))) OR ((NOT (\"k\" <> 0)) AND (\"k\" <> 0))))"
+        ), "{pg}");
+        for t in ["postgresql:16", "oracle:19c", "sqlserver:2019", "db2:11.5"] {
+            let e = export_def(&def, t);
+            for name in ["x", "d", "f", "i"] {
+                let quoted = Target::parse(t).unwrap().quote(name);
+                assert!(
+                    sql(&e).contains(&format!("CONSTRAINT {quoted} CHECK")),
+                    "{t} {name}: {}\n{:?}",
+                    sql(&e),
+                    e.warnings
+                );
+            }
+        }
     }
 }

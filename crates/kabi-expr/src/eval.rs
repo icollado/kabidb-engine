@@ -411,6 +411,13 @@ impl Typed {
         Ok(v)
     }
 
+    /// Valor de verdad para una fila: `None` si es desconocido (`NULL`). Es lo que
+    /// comprueba un `CHECK` o un `WHERE`.
+    pub fn truth(&self, row: &[Value], cx: &mut Ctx) -> Result<Option<bool>, EvalError> {
+        let v = self.eval(row, cx)?;
+        crate::convert::to_bool(&v, self.ty, cx)
+    }
+
     fn eval_inner(&self, row: &[Value], cx: &mut Ctx) -> R {
         match &self.node {
             Node::Const(v) => Ok(v.clone()),

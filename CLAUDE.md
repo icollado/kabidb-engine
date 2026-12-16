@@ -10,6 +10,9 @@ Workspace de Cargo; un crate por capa en `crates/`. Las dependencias bajan de ca
 
 `kabi-server` → `kabi-agent` → `kabi-proc` → `kabi-sql` → `kabi-catalog` → `kabi-txn` → `kabi-raft` → `kabi-storage` → `kabi-types`
 
+`kabi-expr` (expresiones) solo depende de `kabi-types`; lo usan `kabi-catalog` (para
+`CHECK`) y `kabi-sql`, que lo reexporta como `kabi_sql::expr`.
+
 `kabi-wire` y `kabi-client` solo dependen de `kabi-types`. `kabi-env` define las interfaces
 de disco, reloj y aleatoriedad; `kabi-sim` y `kabi-runtime` las implementan y solo dependen
 de `kabi-env`.
@@ -53,11 +56,19 @@ de `kabi-env`.
   `Database::statement`: si falla, se deshace solo ella. Toda escritura nueva en el
   almacén de versiones debe poder deshacerse con `TxnManager::rollback_to` (filas, árboles,
   claves), de lo más nuevo a lo más viejo.
-- Una expresión viene del usuario: se analiza con `kabi_sql::expr::parse` (límites de
+- Una expresión viene del usuario: se analiza con `kabi_expr::parse` (límites de
   texto y anidamiento) y se enlaza antes de evaluarla. Los hilos que analizan, enlazan o
   evalúan expresiones se crean con `expr::STACK_SIZE` de pila. Una función nueva entra en
   `Func` (nombre, aridad, determinismo), en `codec::FUNCS` al final (nunca reordenar) y en
-  la `expr_sim`; un cambio en el formato serializado sube `FORMAT_VERSION`.
+  la `expr_sim`, y su traducción en `kabi-catalog/src/dialect.rs` (o un motivo para no
+  traducirla); un cambio en el formato serializado sube `FORMAT_VERSION`. Un cambio en
+  expresiones: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-expr --test expr_sim`.
+- Un `CHECK` fiable (`trusted`) se cumple en todas las filas: `verify` trata lo
+  contrario como corrupción. Solo lo marca fiable una validación que vea todas las filas
+  (`Validate::Now` con el bloqueo exclusivo, o `validate_check` con una instantánea que
+  vea a quien lo impuso, o lo último confirmado si lo impuso la misma transacción).
+- En el catálogo, una operación bloquea todo lo que va a escribir antes de escribir
+  nada: un `Wait` no puede dejar una sentencia a medias.
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.
