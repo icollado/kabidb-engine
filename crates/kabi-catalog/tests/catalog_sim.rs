@@ -30,12 +30,18 @@
 //! - a veces, y al final, se abortan las sesiones y se purga todo: no queda ninguna
 //!   versión, y cada página está en un árbol vivo o en la lista libre;
 //! - tras una caída, el catálogo y las filas son los confirmados (más, si un `fsync` de
-//!   commit falló, quizá esa transacción entera).
+//!   commit falló, quizá esa transacción entera);
+//! - tras purgarlo todo, el directorio de claves tiene exactamente las de los árboles
+//!   vivos y la del esquema si existe, ninguna retirada, y la vista del estado de los
+//!   borrados no tiene nada esperando a la purga; tras un checkpoint, todo borrado está
+//!   completo (o es de un almacén sin cifrar).
 //!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
-use kabi_catalog::{CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, TableDef, TableSpec};
+use kabi_catalog::{
+    CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, PurgeState, TableDef, TableSpec,
+};
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BTree, BufferConfig, PageId, Store};
 use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
@@ -316,6 +322,9 @@ struct Session {
     /// Tablas de la papelera cuyo bloqueo exclusivo de metadatos tiene (la purga las
     /// salta).
     bin_locked: BTreeSet<u64>,
+    /// Tablas de la papelera que eligió un `UNDROP` al quedarse esperando: quizá ya
+    /// tenga su bloqueo (si esperaba una fila) o quizá no (si esperaba ese bloqueo).
+    bin_maybe_locked: BTreeSet<u64>,
     wrote: bool,
     pending: Option<Op>,
 }
@@ -351,6 +360,7 @@ struct Totals {
     purged_tables: u64,
     full_checks: u64,
     ai_ci_duplicates: u64,
+    shredded_purges: u64,
 }
 
 impl Totals {
@@ -378,6 +388,7 @@ impl Totals {
         self.purged_tables += o.purged_tables;
         self.full_checks += o.full_checks;
         self.ai_ci_duplicates += o.ai_ci_duplicates;
+        self.shredded_purges += o.shredded_purges;
     }
 
     fn absorb(&mut self, s: &kabi_txn::TxnStats) {
@@ -963,6 +974,14 @@ impl Sim {
         }
         let r = match r {
             Err(DbError::Txn(TxnError::Wait(_))) => {
+                // Un `UNDROP` que espera eligió la tabla más reciente con ese nombre ahora y
+                // quizá ya tenga su bloqueo; al reintentar puede elegir otra, y esta seguiría
+                // bloqueada hasta el final de la transacción.
+                if let Op::Undrop(name, _) = &op
+                    && let Some(e) = self.bin_view(i).into_iter().rev().find(|b| b.name == *name)
+                {
+                    self.sessions[i].bin_maybe_locked.insert(e.def.id);
+                }
                 self.sessions[i].pending = Some(op);
                 return Ok(());
             }
@@ -1763,6 +1782,11 @@ impl Sim {
             .iter()
             .filter(|b| pending.contains(&b.name))
             .map(|b| b.def.id)
+            .chain(
+                self.sessions
+                    .iter()
+                    .flat_map(|s| s.bin_maybe_locked.iter().copied()),
+            )
             .collect();
         let db = self.db();
         let txn = db.begin().map_err(unwrap_txn)?;
@@ -1837,7 +1861,78 @@ impl Sim {
                     .map(|i| i.root),
             );
         }
+        let purged = db.purge_status(txn).map_err(unwrap_txn)?;
         db.rollback(txn).map_err(unwrap_txn)?;
+        let schema_alive = self.latest().db_exists;
+        let db = self.db();
+        let tm = db.txn_manager();
+        // Claves: una por árbol vivo, la del esquema si existe y, retiradas, las de
+        // esquemas borrados de los que cuelga alguna tabla recuperada con UNDROP.
+        if tm.store_mut().encrypted() {
+            use kabi_storage::KeyState;
+            let mut tree_keys = BTreeSet::new();
+            for &root in &roots[3..] {
+                assert!(tree_keys.insert(tm.tree_key(root)?), "clave compartida");
+            }
+            let live = tm.store_mut().live_keys();
+            assert!(tree_keys.is_subset(&live), "árbol sin clave viva");
+            for &k in &tree_keys {
+                assert_eq!(tm.store_mut().key_state(k), KeyState::Live);
+            }
+            let extra: Vec<_> = live.difference(&tree_keys).copied().collect();
+            let in_use = extra
+                .iter()
+                .filter(|&&k| tm.store_mut().key_state(k) == KeyState::Live)
+                .count();
+            assert_eq!(
+                in_use,
+                usize::from(schema_alive),
+                "claves sobrantes {extra:?}"
+            );
+            assert!(
+                extra.len() - in_use <= tree_keys.len(),
+                "claves retiradas sin tablas {extra:?}"
+            );
+        }
+        // Un esquema borrado espera mientras cuelgue de su clave alguna tabla recuperada
+        // con UNDROP; todo lo demás ya no espera a la purga.
+        let waiting = |p: &kabi_catalog::PurgeStatus, tm: &mut kabi_txn::TxnManager<SimDisk>| {
+            p.kind == kabi_catalog::PurgeKind::Schema
+                && p.state == PurgeState::PendingPurge
+                && p.keys
+                    .iter()
+                    .all(|&k| tm.store_mut().key_state(k) == kabi_storage::KeyState::Retired)
+        };
+        for p in &purged {
+            assert!(
+                waiting(p, tm)
+                    || matches!(
+                        p.state,
+                        PurgeState::NotEncrypted
+                            | PurgeState::PendingCheckpoint
+                            | PurgeState::Complete
+                    ),
+                "borrado sin terminar tras purgarlo todo: {p:?}"
+            );
+        }
+        tm.store_mut().checkpoint()?;
+        let db = self.db();
+        let txn = db.begin().map_err(unwrap_txn)?;
+        let purged = db.purge_status(txn).map_err(unwrap_txn)?;
+        db.rollback(txn).map_err(unwrap_txn)?;
+        let tm = db.txn_manager();
+        for p in &purged {
+            assert!(
+                waiting(p, tm)
+                    || matches!(p.state, PurgeState::NotEncrypted | PurgeState::Complete),
+                "borrado sin completar tras el checkpoint: {p:?}"
+            );
+        }
+        self.t.shredded_purges += purged
+            .iter()
+            .filter(|p| p.state == PurgeState::Complete)
+            .count() as u64;
+        let db = self.db();
         let tm = db.txn_manager();
         assert_eq!(tm.residue()?, (0, 0), "versiones sin purgar");
         for &root in &roots[3..] {
@@ -2035,6 +2130,7 @@ fn catalog_and_rows_are_consistent_and_durable() {
     if seeds().len() >= 64 {
         assert!(total.undrops > 0 && total.renamed_undrops > 0, "sin UNDROP");
         assert!(total.schema_drops > 0, "sin DROP DATABASE");
+        assert!(total.shredded_purges > 0, "ningún borrado completo");
         assert!(
             total.purged_tables > 0 && total.full_checks > 0,
             "sin purga"

@@ -60,6 +60,7 @@
 
 use crate::buffer::{self, BufferManager, FrameId};
 use crate::crc::crc32c;
+use crate::crypt::KeyId;
 use crate::page::{self, HEADER, PageId, SWIP};
 use crate::store::Store;
 use crate::wal::Redo;
@@ -237,7 +238,10 @@ fn entries(p: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+/// Reescribe el nodo con `items`. Todo lo demás queda a cero: un valor borrado o
+/// sustituido no sobrevive en el hueco libre de la página (borrado seguro).
 fn rebuild(p: &mut [u8], k: u8, items: &[(Vec<u8>, Vec<u8>)]) {
+    p.fill(0);
     init(p, k);
     for (i, (key, val)) in items.iter().enumerate() {
         insert_at(p, i, key, val);
@@ -268,9 +272,12 @@ fn insert_at(p: &mut [u8], i: usize, k: &[u8], v: &[u8]) {
 
 fn remove_at(p: &mut [u8], i: usize) {
     let n = count(p);
-    let (_, kl, vl) = slot(p, i);
+    let (off, kl, vl) = slot(p, i);
+    // Borrado seguro: la entrada no queda en el hueco libre.
+    p[off..off + kl + vl].fill(0);
     let at = NODE_HDR + i * SLOT;
     p.copy_within(at + SLOT..NODE_HDR + n * SLOT, at);
+    p[NODE_HDR + (n - 1) * SLOT..NODE_HDR + n * SLOT].fill(0);
     put_u16(p, 2, n - 1);
     let used = heap_used(p) - kl - vl;
     put_u32(p, 8, used);
@@ -307,7 +314,7 @@ pub(crate) fn redo_apply(buf: &mut [u8], change: &Redo) {
         Redo::Del { key, .. } => {
             leaf_del(p, key);
         }
-        Redo::Image { .. } | Redo::Free { .. } => unreachable!("no es un cambio de hoja"),
+        _ => unreachable!("no es un cambio de hoja"),
     }
 }
 
@@ -359,13 +366,33 @@ impl BTree {
         }
     }
 
-    /// Crea un árbol vacío con páginas de la clase `class`.
+    /// Crea un árbol vacío con páginas de la clase `class`, cifrado con la clave del
+    /// sistema. Es lo que usan los árboles del sistema y del catálogo.
     pub fn create<D: Disk>(store: &mut Store<D>, class: u8) -> Result<Self> {
+        let key = store.system_key();
+        Self::create_with(store, class, key)
+    }
+
+    /// Crea un árbol vacío con su propia clave, envuelta con `parent` (la clave de su
+    /// esquema, o la del sistema). La clave se crea en la misma mini-transacción que la
+    /// raíz y se destruye al liberar el árbol ([`Self::free`]). Sin cifrado es lo mismo
+    /// que [`Self::create`].
+    pub fn create_keyed<D: Disk>(store: &mut Store<D>, class: u8, parent: KeyId) -> Result<Self> {
+        if !store.encrypted() {
+            return Self::create(store, class);
+        }
+        store.atomic(|s| {
+            let key = s.create_key(Some(parent))?;
+            Self::create_with(s, class, key)
+        })
+    }
+
+    fn create_with<D: Disk>(store: &mut Store<D>, class: u8, key: KeyId) -> Result<Self> {
         retry(store, |store| {
             let lsn = store.next_lsn();
             let root = store.allocate(class);
             let tree = Self::sizes(store.bm.page_size(class), root);
-            let f = match store.bm.create(root, 0, lsn) {
+            let f = match store.bm.create(root, 0, lsn, key) {
                 Ok(f) => f,
                 Err(e) => {
                     store.unallocate(root);
@@ -389,6 +416,16 @@ impl BTree {
     /// Página raíz.
     pub fn root(&self) -> PageId {
         self.root
+    }
+
+    /// Clave con la que se cifra el árbol (la de su raíz).
+    pub fn key<D: Disk>(&self, store: &mut Store<D>) -> Result<KeyId> {
+        retry(store, |store| {
+            let f = store.bm.fix_root(self.root)?;
+            let key = store.bm.page_key(f);
+            store.bm.unfix(f);
+            Ok(key)
+        })
     }
 
     /// Longitud máxima de una clave.
@@ -478,6 +515,7 @@ impl BTree {
     /// imágenes van al log con el LSN actual; debe llamarse dentro de un grupo atómico
     /// junto con la entrada que apunta a la cadena.
     fn write_chain<D: Disk>(&self, store: &mut Store<D>, v: &[u8]) -> Result<Vec<u8>> {
+        let key = self.key(store)?;
         let class = self.root.class();
         let cap = store.bm.page_size(class) - HEADER - OVF_HDR;
         let chunks: Vec<&[u8]> = v.chunks(cap).collect();
@@ -485,13 +523,13 @@ impl BTree {
         let pids: Vec<PageId> = chunks.iter().map(|_| store.allocate(class)).collect();
         let mut changes = Vec::with_capacity(pids.len());
         for (j, chunk) in chunks.iter().enumerate() {
-            let mut created = store.bm.create_detached(pids[j], lsn);
+            let mut created = store.bm.create_detached(pids[j], lsn, key);
             if matches!(created, Err(buffer::Error::PoolFull)) {
                 // Hacer duradero el log permite desalojar las páginas sucias ajenas al
                 // grupo; las del grupo siguen en memoria hasta que termine.
                 created = store
                     .sync()
-                    .and_then(|_| store.bm.create_detached(pids[j], lsn));
+                    .and_then(|_| store.bm.create_detached(pids[j], lsn, key));
             }
             let f = match created {
                 Ok(f) => f,
@@ -907,11 +945,16 @@ impl BTree {
         })
     }
 
-    /// Libera todas las páginas del árbol en una mini-transacción (o dentro del grupo
-    /// atómico abierto). El árbol deja de existir.
+    /// Libera todas las páginas del árbol y destruye su clave, si es propia, en una
+    /// mini-transacción (o dentro del grupo atómico abierto). El árbol deja de existir.
     pub fn free<D: Disk>(self, store: &mut Store<D>) -> Result<()> {
+        let key = self.key(store)?;
         let pids = self.pages(store)?;
-        free_pages(store, pids)
+        store.atomic(|s| {
+            free_pages(s, pids)?;
+            s.destroy_key(key)?;
+            Ok(())
+        })
     }
 
     /// Hasta `limit` entradas con `lo <= clave < hi` (`hi = None`: sin cota), en orden.
@@ -973,7 +1016,8 @@ impl BTree {
         let lsn = store.next_lsn();
         let swips = store.bm.swip_count(c) as u16;
         let pid = store.allocate(self.root.class());
-        let n = match store.bm.create(pid, swips, lsn) {
+        let key = store.bm.page_key(parent);
+        let n = match store.bm.create(pid, swips, lsn, key) {
             Ok(n) => n,
             Err(e) => {
                 store.unallocate(pid);
@@ -1028,7 +1072,8 @@ impl BTree {
         let lsn = store.next_lsn();
         let swips = store.bm.swip_count(root);
         let pid = store.allocate(self.root.class());
-        let a = match store.bm.create(pid, swips as u16, lsn) {
+        let key = store.bm.page_key(root);
+        let a = match store.bm.create(pid, swips as u16, lsn, key) {
             Ok(a) => a,
             Err(e) => {
                 store.unallocate(pid);
@@ -1279,6 +1324,73 @@ mod tests {
         assert_eq!(key(&p, 0), &[5]);
         assert_eq!(val(&p, 0), &[5; 10]);
         assert_eq!(search(&p, &[9]), Ok(4));
+    }
+
+    fn occurrences(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    #[test]
+    fn removed_and_replaced_entries_leave_no_trace_in_the_node() {
+        let mut p = vec![0u8; 512];
+        init(&mut p, LEAF);
+        for i in 0..6u8 {
+            leaf_put(&mut p, &[i], format!("SECRETO-{i}").as_bytes());
+        }
+        assert!(leaf_del(&mut p, &[2]));
+        leaf_put(&mut p, &[3], b"nuevo");
+        assert_eq!(
+            occurrences(&p, b"SECRETO-2"),
+            0,
+            "borrado en el hueco libre"
+        );
+        assert_eq!(
+            occurrences(&p, b"SECRETO-3"),
+            0,
+            "sustituido en el hueco libre"
+        );
+        assert_eq!(occurrences(&p, b"SECRETO-4"), 1);
+        // Tras los slots vivos no queda ninguno viejo.
+        let live = NODE_HDR + count(&p) * SLOT;
+        assert!(p[live..live + 2 * SLOT].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn splits_do_not_leave_copies_behind() {
+        let cfg = BufferConfig {
+            base_page_size: 512,
+            classes: 1,
+            memory_budget: 64 * 512,
+            cooling_percent: 20,
+        };
+        let d = MemDisk::default;
+        let mut store = Store::open(
+            cfg,
+            vec![d()],
+            d(),
+            d(),
+            d(),
+            Rng::new(1),
+            crate::Encryption::Off,
+        )
+        .unwrap();
+        let tree = BTree::create(&mut store, 0).unwrap();
+        for i in 0..200u32 {
+            let v = format!("TESTIGO-{i:05}-");
+            tree.insert(&mut store, &i.to_be_bytes(), v.as_bytes())
+                .unwrap();
+        }
+        for i in (0..200u32).step_by(3) {
+            tree.delete(&mut store, &i.to_be_bytes()).unwrap();
+        }
+        store.sync().unwrap();
+        store.checkpoint().unwrap();
+        let (data, ..) = store.into_disks();
+        for i in 0..200u32 {
+            let want = usize::from(i % 3 != 0);
+            let v = format!("TESTIGO-{i:05}-");
+            assert_eq!(occurrences(&data[0].0, v.as_bytes()), want, "valor {i}");
+        }
     }
 
     #[test]

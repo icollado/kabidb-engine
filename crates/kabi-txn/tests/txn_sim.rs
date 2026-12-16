@@ -29,6 +29,9 @@
 //! estado, que todas las filas están selladas y sin borrados, y que toda página está en
 //! un árbol vivo o en la lista de libres.
 //!
+//! Cada árbol creado en una transacción tiene su propia clave; tras purgarlo todo, el
+//! directorio de claves contiene exactamente las de los árboles vivos.
+//!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
@@ -351,7 +354,8 @@ impl Sim {
             }
             92..94 => {
                 // Árbol nuevo dentro de la transacción, con su fila marcadora.
-                let root = self.m().create_tree(txn)?;
+                let parent = self.m().store_mut().system_key();
+                let root = self.m().create_tree(txn, parent)?;
                 let t0 = self.tables[0];
                 self.m().put(txn, t0, &marker(root), b"")?;
                 self.t.trees_created += 1;
@@ -476,6 +480,20 @@ impl Sim {
                         .expect("raíz")
                 }),
         );
+        // Cada árbol creado en una transacción tiene su clave, y no queda ninguna más:
+        // las de los árboles liberados (purgados o abortados) se destruyeron.
+        let system = self.m().store_mut().system_key();
+        let mut tree_keys = BTreeSet::new();
+        for &root in &roots {
+            let k = self.m().tree_key(root)?;
+            if !(root == STATUS_ROOT || root == VERSIONS_ROOT || tables.contains(&root)) {
+                assert!(k == system || tree_keys.insert(k), "clave {k} repetida");
+            }
+        }
+        if self.m().store_mut().encrypted() {
+            assert!(!tree_keys.contains(&system));
+            assert_eq!(self.m().store_mut().live_keys(), tree_keys, "claves vivas");
+        }
         let store = self.m().store_mut();
         let mut owner: BTreeMap<PageId, PageId> = BTreeMap::new();
         for root in roots {

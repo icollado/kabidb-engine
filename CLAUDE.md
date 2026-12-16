@@ -44,7 +44,11 @@ de `kabi-env`.
   las claves salen de `crypt::Entropy` (`System` en producción); nunca del `Rng` xoshiro, que
   no es criptográfico. Un dato autenticado que no cuadra es `Error::Tampered` y no se repara
   solo. Un cambio en un formato de disco exige los tests de `tests/encryption.rs` y la
-  `btree_sim` con 10.000 semillas (que incluye el atacante).
+  `btree_sim` con 10.000 semillas (que incluye el atacante y el forense).
+- Cada árbol de usuario se crea con `BTree::create_keyed` / `TxnManager::create_tree` bajo la
+  clave de su esquema; `BTree::create` (clave del sistema) solo para árboles del sistema y del
+  catálogo. Nada que dependa de una tabla se guarda fuera de su árbol sin sellarlo con su clave
+  (`Store::seal_value`), o sobreviviría a su borrado.
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

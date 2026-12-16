@@ -14,6 +14,6 @@ mod wal;
 
 pub use btree::{BTree, PageAlloc, TreeError};
 pub use buffer::{BufferConfig, BufferManager, Error, FrameId, Stats};
-pub use crypt::{Encryption, Entropy, KeyError, LocalMasterKey, MasterKey, Tamper};
+pub use crypt::{Encryption, Entropy, KeyError, KeyId, LocalMasterKey, MasterKey, NO_KEY, Tamper};
 pub use page::{Lsn, PageId};
-pub use store::{RecoveryStats, Store};
+pub use store::{KeyState, RecoveryStats, Store};

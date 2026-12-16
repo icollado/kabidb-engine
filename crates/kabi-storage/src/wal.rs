@@ -11,7 +11,9 @@
 //!
 //! El contenido es `lsn u64 | número de cambios u32 | cambios`, cifrado con AES-256-GCM
 //! y una clave propia derivada de la clave del log ([`crate::crypt`]); sin cifrado, la
-//! clave es 0 y la etiqueta, ceros. La autenticación cubre la clave, los bytes
+//! clave es 0 y la etiqueta, ceros. Cada checkpoint estrena clave del log y destruye la
+//! anterior: lo escrito antes del checkpoint, que la recuperación ya no lee, queda
+//! ilegible aunque el fichero no se recorte. La autenticación cubre la clave, los bytes
 //! aleatorios y el offset del registro, así que tampoco se puede mover un registro
 //! válido a otra posición. El CRC cubre todo lo que le sigue: si no cuadra, el registro
 //! quedó a medias en una caída y marca el final del log; si cuadra y la autenticación
@@ -23,7 +25,7 @@
 
 use crate::buffer::Error;
 use crate::crc::crc32c;
-use crate::crypt::{self, Crypto, Keyring, NONCE_LEN, NonceBytes, TAG_LEN, Tamper};
+use crate::crypt::{self, Crypto, KeyId, Keyring, NONCE_LEN, NonceBytes, TAG_LEN, Tamper};
 use crate::page::{Lsn, PageId};
 use kabi_env::Disk;
 
@@ -33,6 +35,9 @@ const TAG_IMAGE: u8 = 1;
 const TAG_PUT: u8 = 2;
 const TAG_DEL: u8 = 3;
 const TAG_FREE: u8 = 4;
+const TAG_KEY_NEW: u8 = 5;
+const TAG_KEY_RETIRE: u8 = 6;
+const TAG_KEY_DROP: u8 = 7;
 
 /// Cambio de una página dentro de una mini-transacción.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,15 +54,27 @@ pub(crate) enum Redo {
     Del { pid: PageId, key: Vec<u8> },
     /// La página pasa a la lista de páginas libres. No cambia la página.
     Free { pid: PageId },
+    /// Clave nueva `id`, envuelta con su madre (0: la clave maestra).
+    KeyNew {
+        id: KeyId,
+        parent: KeyId,
+        wrapped: Vec<u8>,
+    },
+    /// La clave `id` se retira: se destruirá con su última hija.
+    KeyRetire { id: KeyId },
+    /// La clave `id` se destruye.
+    KeyDrop { id: KeyId },
 }
 
 impl Redo {
-    pub(crate) fn pid(&self) -> PageId {
+    /// Página que cambia; `None` en los cambios de claves.
+    pub(crate) fn pid(&self) -> Option<PageId> {
         match self {
             Redo::Image { pid, .. }
             | Redo::Put { pid, .. }
             | Redo::Del { pid, .. }
-            | Redo::Free { pid } => *pid,
+            | Redo::Free { pid } => Some(*pid),
+            Redo::KeyNew { .. } | Redo::KeyRetire { .. } | Redo::KeyDrop { .. } => None,
         }
     }
 }
@@ -83,7 +100,7 @@ fn aad(key: u32, nonce: &NonceBytes, offset: u64) -> [u8; 4 + NONCE_LEN + 8] {
 }
 
 /// Registro listo para escribir en `offset`.
-fn encode(rec: &Record, crypto: Option<&mut Crypto>, offset: u64) -> Vec<u8> {
+fn encode(rec: &Record, crypto: Option<(&mut Crypto, KeyId)>, offset: u64) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&rec.lsn.to_le_bytes());
     p.extend_from_slice(&(rec.changes.len() as u32).to_le_bytes());
@@ -109,17 +126,34 @@ fn encode(rec: &Record, crypto: Option<&mut Crypto>, offset: u64) -> Vec<u8> {
                 p.push(TAG_FREE);
                 p.extend_from_slice(&pid.raw().to_le_bytes());
             }
+            Redo::KeyNew {
+                id,
+                parent,
+                wrapped,
+            } => {
+                p.push(TAG_KEY_NEW);
+                p.extend_from_slice(&id.to_le_bytes());
+                p.extend_from_slice(&parent.to_le_bytes());
+                put_bytes(&mut p, wrapped);
+            }
+            Redo::KeyRetire { id } => {
+                p.push(TAG_KEY_RETIRE);
+                p.extend_from_slice(&id.to_le_bytes());
+            }
+            Redo::KeyDrop { id } => {
+                p.push(TAG_KEY_DROP);
+                p.extend_from_slice(&id.to_le_bytes());
+            }
         }
     }
     let (key, nonce, tag) = match crypto {
         None => (crypt::NO_KEY, [0u8; NONCE_LEN], [0u8; TAG_LEN]),
-        Some(c) => {
+        Some((c, key)) => {
+            assert_ne!(key, crypt::NO_KEY, "log cifrado sin clave");
             let nonce = c.entropy.nonce();
-            let a = aad(crypt::LOG_KEY, &nonce, offset);
-            let tag = c
-                .ring
-                .seal(crypt::LOG_KEY, crypt::LOG_LABEL, &nonce, &a, &mut p);
-            (crypt::LOG_KEY, nonce, tag)
+            let a = aad(key, &nonce, offset);
+            let tag = c.ring.seal(key, crypt::LOG_LABEL, &nonce, &a, &mut p);
+            (key, nonce, tag)
         }
     };
     let mut out = Vec::with_capacity(FRAME + p.len() + TAG_LEN);
@@ -148,6 +182,9 @@ impl Reader<'_> {
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
     fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize;
         Some(self.take(n)?.to_vec())
@@ -161,6 +198,25 @@ fn decode(p: &[u8]) -> Option<Record> {
     let mut changes = Vec::with_capacity((n as usize).min(p.len() / 9));
     for _ in 0..n {
         let tag = r.take(1)?[0];
+        match tag {
+            TAG_KEY_NEW => {
+                changes.push(Redo::KeyNew {
+                    id: r.u32()?,
+                    parent: r.u32()?,
+                    wrapped: r.bytes()?,
+                });
+                continue;
+            }
+            TAG_KEY_RETIRE => {
+                changes.push(Redo::KeyRetire { id: r.u32()? });
+                continue;
+            }
+            TAG_KEY_DROP => {
+                changes.push(Redo::KeyDrop { id: r.u32()? });
+                continue;
+            }
+            _ => {}
+        }
         let pid = PageId::from_raw(r.u64()?)?;
         changes.push(match tag {
             TAG_IMAGE => Redo::Image {
@@ -188,6 +244,8 @@ fn decode(p: &[u8]) -> Option<Record> {
 pub(crate) struct Wal<D> {
     disk: D,
     crypto: Option<Crypto>,
+    /// Clave con la que se cifran los registros nuevos.
+    key: KeyId,
     end: u64,
     next_lsn: Lsn,
     durable_lsn: Lsn,
@@ -261,6 +319,7 @@ impl<D: Disk> Wal<D> {
             Self {
                 disk,
                 crypto,
+                key: crypt::NO_KEY,
                 end,
                 next_lsn,
                 durable_lsn: next_lsn - 1,
@@ -280,6 +339,11 @@ impl<D: Disk> Wal<D> {
         self.durable_lsn
     }
 
+    /// Cifra los registros nuevos con `key`.
+    pub fn set_key(&mut self, key: KeyId) {
+        self.key = key;
+    }
+
     /// Offset donde empezará el próximo registro.
     pub fn end(&self) -> u64 {
         self.end
@@ -294,7 +358,8 @@ impl<D: Disk> Wal<D> {
             lsn: self.next_lsn,
             changes,
         };
-        let bytes = encode(&rec, self.crypto.as_mut(), self.end);
+        let key = self.key;
+        let bytes = encode(&rec, self.crypto.as_mut().map(|c| (c, key)), self.end);
         if let Err(e) = self.disk.write_at(self.end, &bytes) {
             self.poisoned = true;
             return Err(Error::Io(e));
@@ -353,6 +418,13 @@ mod tests {
                 Redo::Free {
                     pid: PageId::new(2, 7),
                 },
+                Redo::KeyNew {
+                    id: 9,
+                    parent: 1,
+                    wrapped: vec![4; 40],
+                },
+                Redo::KeyRetire { id: 3 },
+                Redo::KeyDrop { id: 9 },
             ],
         };
         let bytes = encode(&rec, None, 0);

@@ -31,14 +31,23 @@
 //! la entrada del árbol principal que guarda su raíz, y se liberan junto con su borrado,
 //! en un grupo atómico.
 //!
+//! Cada árbol secundario tiene su propia clave, hija de una clave de esquema o de la
+//! del sistema; liberarlo la destruye. Se comprueba que el directorio de claves del
+//! almacén contiene exactamente las claves de los árboles vivos, que una clave
+//! destruida queda `Shredded` tras el siguiente checkpoint, y que un forense que tiene
+//! la clave maestra y los discos tras una caída (ver `forensics`) no puede leer ninguna
+//! página cifrada con una clave ya destruida, aunque siga en disco.
+//!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
 use kabi_env::Disk;
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::crc::{crc32c, crc32c_parts};
-use kabi_storage::{BTree, BufferConfig, Error, PageId, Store, TreeError};
+use kabi_storage::{BTree, BufferConfig, Error, KeyId, KeyState, NO_KEY, PageId, Store, TreeError};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod forensics;
 
 const STEPS: usize = 3000;
 const SECTOR: usize = 64;
@@ -79,6 +88,10 @@ struct Totals {
     freed_trees: u64,
     max_free: u64,
     attacks: u64,
+    keys_shredded: u64,
+    forensics: u64,
+    forensic_reads: u64,
+    forensic_blocked: u64,
 }
 
 impl Totals {
@@ -96,6 +109,10 @@ impl Totals {
         self.freed_trees += o.freed_trees;
         self.max_free = self.max_free.max(o.max_free);
         self.attacks += o.attacks;
+        self.keys_shredded += o.keys_shredded;
+        self.forensics += o.forensics;
+        self.forensic_reads += o.forensic_reads;
+        self.forensic_blocked += o.forensic_blocked;
     }
 }
 
@@ -143,6 +160,13 @@ struct Sim {
     pending: Vec<Op>,
     current: Map,
     key_space: u64,
+    /// Clave de esquema de la que cuelgan parte de los árboles secundarios.
+    schema_key: KeyId,
+    /// Claves de árboles secundarios liberados.
+    freed_keys: BTreeSet<KeyId>,
+    /// Copia antigua de las páginas del disco de datos: lo que quedaría en un SSD o en
+    /// una copia del disco aunque el almacén ponga a cero las páginas liberadas.
+    remnants: Vec<Vec<u8>>,
     t: Totals,
 }
 
@@ -172,6 +196,7 @@ impl Sim {
         .expect("abrir");
         let tree = BTree::create(&mut store, 0).expect("crear árbol");
         assert_eq!(tree.root(), PageId::new(0, 1));
+        let schema_key = store.create_key(None).expect("clave de esquema");
         store.sync().expect("sync inicial");
         let key_space = [50, 1_000, 100_000][rng.below(3) as usize];
         Self {
@@ -184,6 +209,9 @@ impl Sim {
             pending: Vec::new(),
             current: Map::new(),
             key_space,
+            schema_key,
+            freed_keys: BTreeSet::new(),
+            remnants: Vec::new(),
             t: Totals::default(),
         }
     }
@@ -299,8 +327,13 @@ impl Sim {
                 if self.current.contains_key(&key) {
                     return Ok(());
                 }
+                let parent = if self.rng.chance(0.7) {
+                    self.schema_key
+                } else {
+                    self.store().system_key()
+                };
                 let root = self.store().atomic(|s| {
-                    let side = BTree::create(s, 0)?;
+                    let side = BTree::create_keyed(s, 0, parent)?;
                     let root = side.root().raw().to_be_bytes().to_vec();
                     tree.insert(s, &key, &root)?;
                     Ok::<_, TreeError>(root)
@@ -332,6 +365,7 @@ impl Sim {
                     return Ok(());
                 }
                 let (key, side) = sides[self.rng.below(sides.len() as u64) as usize].clone();
+                let side_key = side.key(self.store())?;
                 self.store().atomic(|s| {
                     side.check(s)?;
                     side.free(s)?;
@@ -339,6 +373,9 @@ impl Sim {
                     Ok::<_, TreeError>(())
                 })?;
                 self.t.freed_trees += 1;
+                if side_key != NO_KEY {
+                    self.freed_keys.insert(side_key);
+                }
                 let op = Op::Del(key);
                 apply(&mut self.current, &op);
                 self.pending.push(op);
@@ -350,6 +387,25 @@ impl Sim {
             900..940 => {
                 self.store().checkpoint()?;
                 self.commit();
+                if self.crypt_keys.master.is_some() && self.rng.chance(0.2) {
+                    let size = self.cfg.base_page_size;
+                    let disk = self.store().data_disk_mut(0);
+                    let mut b = vec![0; disk.len() as usize];
+                    disk.read_at(0, &mut b).expect("leer");
+                    self.remnants = b.chunks_exact(size).map(<[u8]>::to_vec).collect();
+                }
+                // Tras un checkpoint no queda nada pendiente: toda clave destruida lo
+                // está del todo.
+                let live = self.check_keys()?;
+                for &k in self.freed_keys.clone().difference(&live) {
+                    match self.store().key_state(k) {
+                        KeyState::Shredded => self.t.keys_shredded += 1,
+                        // Una creación perdida en una caída: el número se reutilizó o
+                        // aún no existe.
+                        KeyState::None => {}
+                        s => panic!("clave {k} liberada y {s:?} tras el checkpoint"),
+                    }
+                }
             }
             940..960 => {
                 let n = tree.check(self.store())?;
@@ -389,8 +445,82 @@ impl Sim {
             .collect()
     }
 
+    /// El directorio de claves tiene exactamente la clave de esquema y las de los árboles
+    /// secundarios vivos, una por árbol. Devuelve esas claves.
+    fn check_keys(&mut self) -> Result<BTreeSet<KeyId>, TreeError> {
+        let mut live = BTreeSet::new();
+        if !self.store().encrypted() {
+            return Ok(live);
+        }
+        live.insert(self.schema_key);
+        let system = self.store().system_key();
+        for (k, side) in self.sides() {
+            let key = side.key(self.store())?;
+            assert_ne!(key, system, "el árbol {k:?} no tiene clave propia");
+            assert!(live.insert(key), "clave {key} compartida");
+        }
+        assert_eq!(self.store().live_keys(), live, "directorio de claves");
+        for &k in self.freed_keys.clone().difference(&live) {
+            let s = self.store().key_state(k);
+            assert!(
+                matches!(s, KeyState::Pending | KeyState::Shredded | KeyState::None),
+                "clave {k} de un árbol liberado en estado {s:?}"
+            );
+        }
+        Ok(live)
+    }
+
+    /// Forense con la clave maestra sobre los discos tras una caída: ninguna página
+    /// cifrada con una clave ya destruida se puede leer.
+    fn forensic(
+        &mut self,
+        shredded: &BTreeSet<KeyId>,
+        data: &SimDisk,
+        dw: &SimDisk,
+        wal: &SimDisk,
+        control: &SimDisk,
+    ) {
+        let read = |d: &SimDisk| {
+            let mut b = vec![0; d.len() as usize];
+            d.read_at(0, &mut b).expect("leer");
+            b
+        };
+        let master = self.crypt_keys.master.clone().expect("cifrado");
+        let f = forensics::Forensics::run(&master, &read(control), &read(wal));
+        self.t.forensics += 1;
+        let size = self.cfg.base_page_size;
+        let mut pages: Vec<Vec<u8>> = read(data).chunks_exact(size).map(<[u8]>::to_vec).collect();
+        let dwb = read(dw);
+        let mut at = 0;
+        while let Some(len) = dwb.get(at..at + 4) {
+            let n = u32::from_le_bytes(len.try_into().expect("4")) as usize;
+            let Some(img) = dwb.get(at + 4..at + 4 + n) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            pages.push(img.to_vec());
+            at += 4 + n;
+        }
+        pages.extend(self.remnants.iter().cloned());
+        for p in pages {
+            let key = u32::from_le_bytes(p[32..36].try_into().expect("4"));
+            if shredded.contains(&key) {
+                assert!(
+                    !f.reads_page(&p),
+                    "el forense lee una página de la clave destruida {key}"
+                );
+                self.t.forensic_blocked += 1;
+            } else if key == 1 && f.reads_page(&p) {
+                self.t.forensic_reads += 1;
+            }
+        }
+    }
+
     /// Cada página hasta la más alta está en un solo sitio: un árbol o la lista de libres.
     fn check_pages(&mut self) -> Result<(), TreeError> {
+        self.check_keys()?;
         let tree = self.tree.clone();
         let mut owner: BTreeMap<PageId, String> = BTreeMap::new();
         let mut trees = vec![("principal".to_string(), tree)];
@@ -522,6 +652,12 @@ impl Sim {
         self.t.crashes += 1;
         let store = self.store.take().expect("abierto");
         self.t.evicted += store.buffer().stats().evicted;
+        let shredded: BTreeSet<KeyId> = self
+            .freed_keys
+            .iter()
+            .copied()
+            .filter(|&k| store.key_state(k) == KeyState::Shredded)
+            .collect();
         let (mut data, mut dw, mut wal, mut control) = store.into_disks();
         for disk in data.iter_mut().chain([&mut dw, &mut wal, &mut control]) {
             if self.rng.chance(0.5) {
@@ -532,6 +668,9 @@ impl Sim {
         }
         if self.crypt_keys.master.is_some() && self.rng.chance(0.1) {
             self.attack(&data, &dw, &wal, &control);
+        }
+        if self.crypt_keys.master.is_some() && self.rng.chance(0.05) {
+            self.forensic(&shredded, &data[0], &dw, &wal, &control);
         }
         let store = Store::open(
             self.cfg.clone(),
@@ -549,6 +688,17 @@ impl Sim {
         self.t.deltas += r.deltas;
         self.t.repaired += r.repaired;
         self.store = Some(store);
+        // Una clave cuya creación se perdió en la caída deja libre su número, que se
+        // puede reutilizar: solo se siguen las destruidas de verdad.
+        let freed = std::mem::take(&mut self.freed_keys);
+        self.freed_keys = freed
+            .into_iter()
+            .filter(|&k| self.store().key_state(k) == KeyState::Shredded)
+            .collect();
+        assert!(
+            shredded.is_subset(&self.freed_keys),
+            "una clave destruida revive"
+        );
         self.tree = BTree::open(self.store.as_ref().expect("abierto"), PageId::new(0, 1));
         let tree = self.tree.clone();
         let n = tree.check(self.store()).expect("check tras recuperar");
@@ -696,5 +846,10 @@ fn btree_survives_crashes() {
             "ninguna página se restauró desde el doublewrite"
         );
         assert!(total.overflow_values > 0 && total.freed_trees > 0 && total.max_free > 0);
+        assert!(total.keys_shredded > 0, "ninguna clave destruida del todo");
+        assert!(
+            total.forensics > 0 && total.forensic_reads > 0 && total.forensic_blocked > 0,
+            "el forense no llegó a probar nada"
+        );
     }
 }

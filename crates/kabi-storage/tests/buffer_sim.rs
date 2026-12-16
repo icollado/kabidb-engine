@@ -182,7 +182,7 @@ impl Sim {
         let root = self.root;
         let f = self
             .bm()
-            .create(root, MAX_SWIPS as u16, lsn)
+            .create(root, MAX_SWIPS as u16, lsn, 0)
             .expect("crear raíz");
         self.bm().make_root(f);
         self.random_payload(f, lsn);
@@ -283,7 +283,7 @@ impl Sim {
         let swips = self.rng.below(MAX_SWIPS + 1) as u16;
         let pid = PageId::new(class, self.next_number[class as usize]);
         let lsn = self.lsn + 1;
-        let child = self.bm().create(pid, swips, lsn)?;
+        let child = self.bm().create(pid, swips, lsn, 0)?;
         self.next_number[class as usize] += 1;
         self.lsn = lsn;
         self.random_payload(child, lsn);

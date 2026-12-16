@@ -23,8 +23,10 @@
 //! manipuló o la clave es incorrecta: es un incidente de seguridad y no se repara solo
 //! ([`Invalid::Tampered`]). El `PageId` detecta escrituras en la posición equivocada.
 //!
-//! En memoria la página está en claro; los campos de cifrado y el CRC solo tienen
-//! sentido en disco y se dejan a cero al leer.
+//! En memoria la página está en claro y conserva la clave con la que se cifra: la de su
+//! árbol ([`crate::crypt`]). La etiqueta, los bytes aleatorios y el CRC solo tienen
+//! sentido en disco y se dejan a cero al leer. Una página cifrada con una clave ya
+//! destruida es [`Invalid::Shredded`]: ilegible para siempre.
 
 use crate::crc::crc32c_parts;
 use crate::crypt::{self, Crypto, Keyring, NONCE_LEN, NonceBytes, TAG_LEN};
@@ -130,8 +132,17 @@ pub(crate) fn swip_at(slot: usize) -> usize {
     HEADER + slot * SWIP
 }
 
+/// Clave con la que se cifra la página.
+pub(crate) fn key(buf: &[u8]) -> crypt::KeyId {
+    u32::from_le_bytes(buf[KEY_AT..NONCE_AT].try_into().expect("4 bytes"))
+}
+
+pub(crate) fn set_key(buf: &mut [u8], key: crypt::KeyId) {
+    buf[KEY_AT..NONCE_AT].copy_from_slice(&key.to_le_bytes());
+}
+
 /// Prepara la cabecera de una página nueva (el resto debe estar a cero).
-pub(crate) fn format(buf: &mut [u8], pid: PageId, swips: u16, lsn: Lsn) {
+pub(crate) fn format(buf: &mut [u8], pid: PageId, swips: u16, lsn: Lsn, key: crypt::KeyId) {
     assert!(
         HEADER + usize::from(swips) * SWIP <= buf.len(),
         "{swips} swips no caben en una página de {} bytes",
@@ -139,6 +150,7 @@ pub(crate) fn format(buf: &mut [u8], pid: PageId, swips: u16, lsn: Lsn) {
     );
     set_id(buf, pid);
     set_lsn(buf, lsn);
+    set_key(buf, key);
     buf[SWIPS_AT..SWIPS_AT + 2].copy_from_slice(&swips.to_le_bytes());
 }
 
@@ -146,20 +158,21 @@ fn page_crc(buf: &[u8]) -> u32 {
     crc32c_parts(&[&buf[..CRC_AT], &buf[CRC_AT + 4..]])
 }
 
-/// Prepara para disco una página en claro: la cifra con `crypto` si lo hay y escribe el
-/// CRC.
+/// Prepara para disco una página en claro: la cifra con `crypto`, si lo hay, bajo la
+/// clave de su cabecera, y escribe el CRC.
 pub(crate) fn seal(buf: &mut [u8], crypto: Option<&mut Crypto>) {
     buf[..TAG_LEN].fill(0);
     match crypto {
         None => buf[KEY_AT..CRC_AT].fill(0),
         Some(c) => {
+            let key = key(buf);
+            assert_ne!(key, crypt::NO_KEY, "página sin clave en un almacén cifrado");
             let nonce = c.entropy.nonce();
-            buf[KEY_AT..NONCE_AT].copy_from_slice(&crypt::DATA_KEY.to_le_bytes());
             buf[NONCE_AT..CRC_AT].copy_from_slice(&nonce);
             let (head, body) = buf.split_at_mut(SEALED_FROM);
             let tag = c
                 .ring
-                .seal(crypt::DATA_KEY, crypt::PAGE_LABEL, &nonce, &head[AAD], body);
+                .seal(key, crypt::PAGE_LABEL, &nonce, &head[AAD], body);
             head[..TAG_LEN].copy_from_slice(&tag);
         }
     }
@@ -177,6 +190,9 @@ pub(crate) enum Invalid {
     /// El CRC cuadra pero la autenticación no: manipulada, de clave desconocida o sin
     /// cifrar en un almacén cifrado. No se repara.
     Tampered,
+    /// Cifrada con una clave destruida: el contenido de un árbol ya liberado. Solo
+    /// puede estar en una página libre; en un árbol vivo es manipulación.
+    Shredded,
 }
 
 /// Comprueba una página leída de disco y, si está cifrada, la descifra en su sitio.
@@ -196,6 +212,9 @@ pub(crate) fn check(buf: &mut [u8], pid: PageId, keys: Option<&Keyring>) -> Resu
         // Sin cifrar en un almacén cifrado, o cifrada en uno que no lo está: alguien
         // ha puesto ahí una página que no escribió este almacén.
         (crypt::NO_KEY, Some(_)) | (_, None) => return Err(Invalid::Tampered),
+        (key, Some(ring)) if ring.state(key) == crypt::Known::Shredded => {
+            return Err(Invalid::Shredded);
+        }
         (key, Some(ring)) => {
             let nonce: NonceBytes = buf[NONCE_AT..CRC_AT].try_into().expect("24 bytes");
             let tag: [u8; TAG_LEN] = buf[..TAG_LEN].try_into().expect("16 bytes");
@@ -212,9 +231,9 @@ pub(crate) fn check(buf: &mut [u8], pid: PageId, keys: Option<&Keyring>) -> Resu
     if !sane {
         return Err(Invalid::Corrupt);
     }
-    // En memoria, los campos de disco a cero.
+    // En memoria, los campos de disco a cero; la clave se queda.
     buf[..TAG_LEN].fill(0);
-    buf[KEY_AT..SWIPS_AT].fill(0);
+    buf[NONCE_AT..SWIPS_AT].fill(0);
     debug_assert_eq!(CRC_AT - NONCE_AT, NONCE_LEN);
     Ok(())
 }
@@ -247,7 +266,7 @@ mod tests {
         let pid = PageId::new(0, 3);
         let mut buf = vec![0; 256];
         assert_eq!(check(&mut buf.clone(), pid, None), Err(Invalid::Missing));
-        format(&mut buf, pid, 2, 9);
+        format(&mut buf, pid, 2, 9, crypt::NO_KEY);
         buf[200] = 42;
         seal(&mut buf, None);
         assert_eq!(check(&mut buf.clone(), pid, None), Ok(()));
@@ -262,7 +281,7 @@ mod tests {
     /// Página cifrada con `marker` en los datos, lista para disco.
     fn sealed(c: &mut Crypto, pid: PageId, marker: &[u8]) -> Vec<u8> {
         let mut buf = vec![0; 512];
-        format(&mut buf, pid, 1, 9);
+        format(&mut buf, pid, 1, 9, DATA_KEY);
         buf[300..300 + marker.len()].copy_from_slice(marker);
         seal(&mut buf, Some(c));
         buf
@@ -311,7 +330,7 @@ mod tests {
         }
         // Una página sin cifrar puesta en un almacén cifrado, y al revés.
         let mut plain = vec![0; 512];
-        format(&mut plain, pid, 1, 9);
+        format(&mut plain, pid, 1, 9, crypt::NO_KEY);
         seal(&mut plain, None);
         assert_eq!(
             check(&mut plain.clone(), pid, Some(&ring)),
@@ -324,6 +343,36 @@ mod tests {
         let other = Keyring::new(keys);
         assert_eq!(
             check(&mut disk.clone(), pid, Some(&other)),
+            Err(Invalid::Tampered)
+        );
+    }
+
+    #[test]
+    fn a_page_under_a_destroyed_key_is_shredded() {
+        let mut c = crypto();
+        let pid = PageId::new(0, 3);
+        let child = c.ring.allocate();
+        c.ring
+            .insert(child, zeroize::Zeroizing::new([8u8; KEY_LEN]));
+        let mut buf = vec![0; 512];
+        format(&mut buf, pid, 1, 9, child);
+        buf[300] = 1;
+        seal(&mut buf, Some(&mut c));
+        let mut open = buf.clone();
+        assert_eq!(check(&mut open, pid, Some(&c.ring)), Ok(()));
+        assert_eq!(key(&open), child, "la clave se queda en memoria");
+        c.ring.remove(child);
+        assert_eq!(
+            check(&mut buf.clone(), pid, Some(&c.ring)),
+            Err(Invalid::Shredded)
+        );
+        // Una clave que nunca existió es manipulación.
+        let mut forged = buf.clone();
+        set_key(&mut forged, child + 5);
+        let crc = page_crc(&forged);
+        forged[CRC_AT..CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            check(&mut forged, pid, Some(&c.ring)),
             Err(Invalid::Tampered)
         );
     }

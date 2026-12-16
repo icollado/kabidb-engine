@@ -20,6 +20,12 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   clave maestra externa (AES Key Wrap) y HMAC en el registro de control. Una página,
 >   un registro del log o un registro de control manipulados se detectan como tales y
 >   nunca se reparan en silencio.
+> - Borrado por destrucción de clave: una clave por esquema (envuelta con la maestra) y
+>   una por cada árbol de tabla o índice (envuelta con la de su esquema), que cifra
+>   también sus versiones anteriores. Liberar un árbol destruye su clave; el siguiente
+>   checkpoint estrena clave del log, borra los directorios de claves viejos y pone a
+>   cero las páginas liberadas y el doublewrite. La vista `purge_status` dice de cada
+>   borrado si espera a la purga, al checkpoint o ya está completo.
 > - Transacciones MVCC con bloqueos de fila y detección de interbloqueos. Las versiones
 >   antiguas se purgan con un horizonte, y se puede leer en el pasado (`AS OF`).
 > - Catálogo transaccional:
@@ -106,6 +112,13 @@ caída. La simulación exige que se detecte como manipulación. Los tests de
 `tests/encryption.rs` comprueban además que ningún fichero contiene datos ni claves en
 claro y que el almacén no abre sin su clave maestra.
 
+Cada árbol secundario tiene su propia clave. La simulación comprueba que el directorio
+de claves contiene exactamente las de los árboles vivos y que una clave destruida queda
+destruida del todo tras el checkpoint. En algunas caídas, un forense con la clave
+maestra intenta recuperar todas las claves posibles del control y del log, y leer con
+ellas cualquier página: también copias antiguas del disco, como las que quedarían en un
+SSD. Nunca debe leer una página de una clave destruida.
+
 La durabilidad combina lo mejor de cada motor: redo ARIES con LSN por página (IBM Db2),
 mini-transacciones atómicas en el log y doublewrite para páginas rotas (InnoDB), y
 checksum por página con reparación desde réplica prevista para el clúster (SQL Server,
@@ -147,7 +160,9 @@ filas confirmados. Además:
 - `DROP TABLE` manda a la papelera, `UNDROP` recupera (a veces con otro nombre), y
   `DROP DATABASE` y `CREATE DATABASE` se intercalan con lo demás;
 - la purga debe eliminar justo las tablas borradas hasta el horizonte, y al purgarlo
-  todo cada página vuelve a la lista libre.
+  todo cada página vuelve a la lista libre;
+- al purgarlo todo solo quedan las claves de los árboles vivos y del esquema, y tras
+  un checkpoint la vista del estado de los borrados los da todos por completos.
 
 ```bash
 cargo test -p kabi-catalog --test catalog_sim

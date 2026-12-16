@@ -6,8 +6,8 @@ use kabi_env::Disk;
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::crc::{crc32c, crc32c_parts};
 use kabi_storage::{
-    BTree, BufferConfig, Encryption, Entropy, Error, KeyError, LocalMasterKey, PageId, Store,
-    Tamper, TreeError,
+    BTree, BufferConfig, Encryption, Entropy, Error, KeyError, KeyId, KeyState, LocalMasterKey,
+    PageId, Store, Tamper, TreeError,
 };
 use std::sync::Arc;
 
@@ -383,7 +383,14 @@ fn a_tampered_free_list_pointer_is_detected() {
 fn a_tampered_doublewrite_copy_is_detected() {
     let m = master("pruebas", 1);
     let mut store = fresh(on(&m, 1));
-    fill(&mut store, false);
+    let tree = fill(&mut store, false);
+    // El checkpoint vacía el doublewrite: más escrituras, que desalojan páginas a
+    // través de él.
+    for i in 0..300u32 {
+        tree.insert(&mut store, &(1000 + i).to_be_bytes(), &[7; 900])
+            .expect("insertar");
+    }
+    store.sync().expect("sync");
     let (data, mut dw, wal, control) = store.into_disks();
     // Primera copia del doublewrite: `longitud u32 | página`.
     let area = bytes(&dw);
@@ -396,4 +403,278 @@ fn a_tampered_doublewrite_copy_is_detected() {
     overwrite(&mut dw, 4, &page);
     let err = open((data, dw, wal, control), on(&m, 2)).unwrap_err();
     assert!(matches!(err, Error::Tampered(Tamper::Page(_))), "{err}");
+}
+
+#[test]
+fn a_doublewrite_copy_cannot_pass_for_a_shredded_one() {
+    // Una copia del doublewrite con la clave de la cabecera cambiada por una destruida
+    // no se ignora: solo una página libre en el checkpoint puede tenerla.
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let schema = store.create_key(None).unwrap();
+    // Un árbol de una página: `fill` la reutiliza antes de su checkpoint, así que las
+    // copias del doublewrite son de páginas que no estaban libres.
+    let dead = BTree::create_keyed(&mut store, 0, schema).unwrap();
+    dead.insert(&mut store, b"k", MARKER).unwrap();
+    let key = dead.key(&mut store).unwrap();
+    dead.free(&mut store).unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.key_state(key), KeyState::Shredded);
+    let tree = fill(&mut store, false);
+    for i in 0..300u32 {
+        tree.insert(&mut store, &(1000 + i).to_be_bytes(), &[7; 900])
+            .expect("insertar");
+    }
+    store.sync().expect("sync");
+    let (data, mut dw, wal, control) = store.into_disks();
+    let area = bytes(&dw);
+    let n = u32::from_le_bytes(area[0..4].try_into().unwrap()) as usize;
+    assert_eq!(n, PAGE);
+    let mut page = area[4..4 + n].to_vec();
+    assert_eq!(page_key(&page), 1);
+    page[32..36].copy_from_slice(&key.to_le_bytes());
+    let crc = crc32c_parts(&[&page[..PAGE_CRC_AT], &page[PAGE_CRC_AT + 4..]]);
+    page[PAGE_CRC_AT..PAGE_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+    overwrite(&mut dw, 4, &page);
+    let Err(err) = open((data, dw, wal, control), on(&m, 2)) else {
+        panic!("la copia manipulada se ignoró");
+    };
+    assert!(matches!(err, Error::Tampered(Tamper::Page(_))), "{err}");
+}
+
+mod forensics;
+
+/// Árbol con clave propia (hija de una clave de esquema) lleno de testigos.
+fn keyed(store: &mut Store<SimDisk>, schema: KeyId) -> BTree {
+    let tree = BTree::create_keyed(store, 0, schema).expect("árbol");
+    for i in 0..300u32 {
+        let mut v = MARKER.to_vec();
+        v.extend_from_slice(&[0xAB; 600]);
+        tree.insert(store, &i.to_be_bytes(), &v).expect("insertar");
+    }
+    tree
+}
+
+fn all_pages(disks: &Disks) -> Vec<Vec<u8>> {
+    let mut pages: Vec<Vec<u8>> = bytes(&disks.0[0])
+        .chunks_exact(PAGE)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let dw = bytes(&disks.1);
+    let mut at = 0;
+    while let Some(len) = dw.get(at..at + 4) {
+        let n = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let Some(img) = dw.get(at + 4..at + 4 + n) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        pages.push(img.to_vec());
+        at += 4 + n;
+    }
+    pages
+}
+
+fn page_key(p: &[u8]) -> KeyId {
+    u32::from_le_bytes(p[32..36].try_into().unwrap())
+}
+
+#[test]
+fn a_freed_tree_is_shredded_even_for_whoever_holds_the_master_key() {
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let system = BTree::create(&mut store, 0).expect("árbol del sistema");
+    system.insert(&mut store, b"k", b"v").expect("insertar");
+    let schema = store.create_key(None).expect("clave de esquema");
+    let tree = keyed(&mut store, schema);
+    let key = tree.key(&mut store).expect("clave");
+    assert_ne!(key, store.system_key(), "el árbol tiene clave propia");
+    store.sync().unwrap();
+    store.checkpoint().unwrap();
+    // Con la clave viva, el forense con la maestra sí lee sus páginas: la prueba vale.
+    let (data, dw, wal, control) = store.into_disks();
+    let before = forensics::Forensics::run(&m, &bytes(&control), &bytes(&wal));
+    let disks = (data, dw, wal, control);
+    // Copia de las páginas del árbol vivo: lo que quedaría en un SSD o en una copia de
+    // seguridad del disco aunque el motor las borre.
+    let remnants: Vec<Vec<u8>> = all_pages(&disks)
+        .into_iter()
+        .filter(|p| page_key(p) == key)
+        .collect();
+    let readable = remnants.iter().filter(|p| before.reads_page(p)).count();
+    assert!(
+        readable > 10,
+        "el forense no lee el árbol vivo ({readable})"
+    );
+    let mut store = open(disks, on(&m, 2)).expect("reabrir");
+    tree.clone().free(&mut store).expect("liberar");
+    assert_eq!(store.key_state(key), KeyState::Pending);
+    store.sync().unwrap();
+    // Tras una caída antes del checkpoint, la destrucción sigue en el log y se completa
+    // al abrir.
+    let disks = store.into_disks();
+    let mut store = open(disks, on(&m, 3)).expect("reabrir");
+    assert_eq!(store.key_state(key), KeyState::Shredded);
+    assert_eq!(store.key_state(schema), KeyState::Live);
+    store.checkpoint().unwrap();
+    let disks = store.into_disks();
+    let after = forensics::Forensics::run(&m, &bytes(&disks.3), &bytes(&disks.2));
+    let pages = all_pages(&disks);
+    let left = pages.iter().filter(|p| page_key(p) == key).count();
+    assert_eq!(left, 0, "las páginas liberadas se ponen a cero");
+    for p in &remnants {
+        assert!(
+            !after.reads_page(p),
+            "el forense lee una copia de una página destruida"
+        );
+    }
+    assert!(
+        pages
+            .iter()
+            .any(|p| page_key(p) == 1 && after.reads_page(p)),
+        "el forense sí lee lo que sigue vivo"
+    );
+    assert_eq!(
+        after.log_records, 0,
+        "ningún registro del log anterior es legible"
+    );
+}
+
+#[test]
+fn a_live_page_cannot_pass_for_a_shredded_one() {
+    // Cambiar la clave de la cabecera por una destruida haría pasar la página por libre
+    // (ilegible, como ausente) y la recuperación la rehiciría desde el log: solo vale en
+    // una página que estaba libre en el checkpoint.
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let schema = store.create_key(None).unwrap();
+    let dead = keyed(&mut store, schema);
+    let key = dead.key(&mut store).unwrap();
+    dead.free(&mut store).unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.key_state(key), KeyState::Shredded);
+    let _tree = fill(&mut store, true);
+    let (mut data, dw, wal, control) = store.into_disks();
+    let disk = bytes(&data[0]);
+    let mut changed = 0;
+    for (n, chunk) in disk.chunks_exact(PAGE).enumerate() {
+        if page_key(chunk) != 1 {
+            continue;
+        }
+        let mut page = chunk.to_vec();
+        page[32..36].copy_from_slice(&key.to_le_bytes());
+        let crc = crc32c_parts(&[&page[..PAGE_CRC_AT], &page[PAGE_CRC_AT + 4..]]);
+        page[PAGE_CRC_AT..PAGE_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+        overwrite(&mut data[0], n * PAGE, &page);
+        changed += 1;
+    }
+    assert!(changed > 0);
+    let Err(err) = open((data, SimDisk::new(), wal, control), on(&m, 2)) else {
+        panic!("la página manipulada se aceptó");
+    };
+    assert!(matches!(err, Error::Tampered(Tamper::Page(_))), "{err}");
+    drop(dw);
+}
+
+#[test]
+fn a_retired_schema_key_dies_with_its_last_tree() {
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let schema = store.create_key(None).unwrap();
+    let a = keyed(&mut store, schema);
+    let b = BTree::create_keyed(&mut store, 0, schema).unwrap();
+    store.retire_key(schema).unwrap();
+    assert_eq!(store.key_state(schema), KeyState::Retired);
+    a.free(&mut store).unwrap();
+    assert_eq!(store.key_state(schema), KeyState::Retired);
+    let kb = b.key(&mut store).unwrap();
+    b.free(&mut store).unwrap();
+    assert_eq!(store.key_state(kb), KeyState::Pending);
+    assert_eq!(store.key_state(schema), KeyState::Pending);
+    store.checkpoint().unwrap();
+    assert_eq!(store.key_state(schema), KeyState::Shredded);
+    assert!(store.live_keys().is_empty());
+    // Sobrevive a reabrir.
+    let mut store = open(store.into_disks(), on(&m, 2)).unwrap();
+    assert_eq!(store.key_state(schema), KeyState::Shredded);
+    assert!(store.live_keys().is_empty());
+    let empty = store.create_key(None).unwrap();
+    store.retire_key(empty).unwrap();
+    assert_eq!(
+        store.key_state(empty),
+        KeyState::Pending,
+        "sin hijas, se destruye ya"
+    );
+}
+
+#[test]
+fn sealed_values_bind_key_and_position() {
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let schema = store.create_key(None).unwrap();
+    let tree = BTree::create_keyed(&mut store, 0, schema).unwrap();
+    let k = tree.key(&mut store).unwrap();
+    let sealed = store.seal_value(k, b"pos-1", MARKER);
+    assert!(!contains(&sealed, MARKER));
+    assert_eq!(
+        store.open_value(k, b"pos-1", &sealed).unwrap().unwrap(),
+        MARKER
+    );
+    assert!(matches!(
+        store.open_value(k, b"pos-2", &sealed),
+        Err(Error::Tampered(Tamper::Value))
+    ));
+    assert!(matches!(
+        store.open_value(schema, b"pos-1", &sealed),
+        Err(Error::Tampered(Tamper::Value))
+    ));
+    let mut bad = sealed.clone();
+    bad[30] ^= 1;
+    assert!(store.open_value(k, b"pos-1", &bad).is_err());
+    tree.free(&mut store).unwrap();
+    assert_eq!(
+        store.open_value(k, b"pos-1", &sealed).unwrap(),
+        None,
+        "destruida"
+    );
+    assert!(
+        store.open_value(k + 100, b"pos-1", &sealed).is_err(),
+        "inventada"
+    );
+}
+
+#[test]
+fn a_tampered_key_directory_is_detected() {
+    let m = master("pruebas", 1);
+    let mut store = fresh(on(&m, 1));
+    let schema = store.create_key(None).unwrap();
+    keyed(&mut store, schema);
+    store.sync().unwrap();
+    store.checkpoint().unwrap();
+    let (data, dw, wal, mut control) = store.into_disks();
+    let ctl = bytes(&control);
+    // Registro vigente: el de mayor secuencia con CRC válido.
+    let slot = (0..2)
+        .map(|i| CONTROL_START + i * CONTROL_SLOT)
+        .filter(|&at| {
+            let crc = u32::from_le_bytes(ctl[at..at + 4].try_into().unwrap());
+            crc == crc32c(&ctl[at + 8..at + CONTROL_SLOT])
+        })
+        .max_by_key(|&at| u64::from_le_bytes(ctl[at + 8..at + 16].try_into().unwrap()))
+        .unwrap();
+    let off = u64::from_le_bytes(ctl[slot + 32..slot + 40].try_into().unwrap()) as usize;
+    let len = u64::from_le_bytes(ctl[slot + 40..slot + 48].try_into().unwrap()) as usize;
+    // Cambia el último byte del bloque (una envoltura del directorio) y rehace su CRC
+    // en el registro: solo el HMAC lo delata.
+    let mut blob = ctl[off..off + len].to_vec();
+    *blob.last_mut().unwrap() ^= 1;
+    let mut rec = ctl[slot..slot + CONTROL_SLOT].to_vec();
+    rec[48..56].copy_from_slice(&u64::from(crc32c(&blob)).to_le_bytes());
+    let crc = crc32c(&rec[8..]);
+    rec[0..4].copy_from_slice(&crc.to_le_bytes());
+    overwrite(&mut control, off, &blob);
+    overwrite(&mut control, slot, &rec);
+    let err = open((data, dw, wal, control), on(&m, 2)).unwrap_err();
+    assert!(matches!(err, Error::Tampered(Tamper::Control)), "{err}");
 }

@@ -37,6 +37,13 @@
 //!   commit y leen la última versión confirmada. Un conflicto espera ([`TxnError::Wait`]);
 //!   un interbloqueo aborta a la transacción que lo provoca ([`TxnError::Deadlock`]).
 //!
+//! - **Claves** (borrado por destrucción de clave): cada árbol creado con
+//!   [`TxnManager::create_tree`] tiene su propia clave, hija de la de su esquema
+//!   ([`TxnManager::create_key`]). Las versiones anteriores de una fila se guardan
+//!   selladas con la clave de su tabla, así que liberar el árbol (con la purga, o al
+//!   abortar quien lo creó) deja ilegibles también sus versiones. Crear y retirar claves
+//!   de esquema es transaccional, como crear y borrar árboles.
+//!
 //! Límites de este hito: sin bloqueos de hueco (next-key) ni SERIALIZABLE. Las raíces de
 //! los árboles del sistema son fijas, como el `bootstrap$` de Oracle o la página de
 //! arranque de SQL Server.
@@ -44,7 +51,9 @@
 use crate::TxnId;
 use crate::lock::{Acquire, LockManager, LockMode};
 use kabi_env::Disk;
-use kabi_storage::{BTree, PageId, Store, TreeError, btree::MAX_VALUE};
+use kabi_storage::{
+    BTree, Error, KeyId, NO_KEY, PageId, Store, Tamper, TreeError, btree::MAX_VALUE,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -76,6 +85,11 @@ const ENTRY_ROW: u8 = 1;
 const ENTRY_CREATE_TREE: u8 = 2;
 const ENTRY_DROP_TREE: u8 = 3;
 const ENTRY_FREE_TREE: u8 = 4;
+const ENTRY_CREATE_KEY: u8 = 5;
+const ENTRY_DROP_KEY: u8 = 6;
+/// Lo que ocupa de más una entrada de fila sellada: tipo, tabla, clave, bytes
+/// aleatorios, etiqueta, longitud de la clave de la fila e indicador.
+const ROW_ENTRY_OVERHEAD: usize = 1 + 8 + 4 + 24 + 16 + 2 + 1;
 
 /// Errores de una operación transaccional.
 #[derive(Debug)]
@@ -248,23 +262,19 @@ enum Entry {
     /// La transacción borró el árbol sin retención: se libera en la primera purga tras
     /// el commit.
     FreeTree(PageId),
+    /// La transacción creó la clave de esquema: se retira si aborta.
+    CreateKey(KeyId),
+    /// La transacción retiró la clave de esquema: se retira cuando la purga la alcanza.
+    DropKey(KeyId),
+    /// Fila de una tabla cuya clave ya se destruyó: ilegible, solo queda borrarla.
+    Dead,
 }
 
+/// Forma guardada de una entrada que no es de fila (esas van selladas: ver
+/// [`TxnManager::seal_entry`]).
 fn encode_entry(e: &Entry) -> Vec<u8> {
     let mut out = Vec::new();
     match e {
-        Entry::Row { table, key, before } => {
-            out.push(ENTRY_ROW);
-            out.extend_from_slice(&table.raw().to_le_bytes());
-            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-            out.extend_from_slice(key);
-            if let Some(b) = before {
-                out.push(1);
-                out.extend_from_slice(b);
-            } else {
-                out.push(0);
-            }
-        }
         Entry::CreateTree(root) => {
             out.push(ENTRY_CREATE_TREE);
             out.extend_from_slice(&root.raw().to_le_bytes());
@@ -277,31 +287,29 @@ fn encode_entry(e: &Entry) -> Vec<u8> {
             out.push(ENTRY_FREE_TREE);
             out.extend_from_slice(&root.raw().to_le_bytes());
         }
+        Entry::CreateKey(k) => {
+            out.push(ENTRY_CREATE_KEY);
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        Entry::DropKey(k) => {
+            out.push(ENTRY_DROP_KEY);
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        Entry::Row { .. } | Entry::Dead => unreachable!("las filas van selladas"),
     }
     out
 }
 
-fn decode_entry(b: &[u8]) -> Entry {
-    let pid = |at: usize| {
-        PageId::from_raw(u64::from_le_bytes(b[at..at + 8].try_into().expect("8")))
-            .expect("raíz válida en el almacén de versiones")
-    };
-    match b[0] {
-        ENTRY_ROW => {
-            let kl = usize::from(u16::from_le_bytes([b[9], b[10]]));
-            let key = b[11..11 + kl].to_vec();
-            let before = (b[11 + kl] == 1).then(|| b[12 + kl..].to_vec());
-            Entry::Row {
-                table: pid(1),
-                key,
-                before,
-            }
-        }
-        ENTRY_CREATE_TREE => Entry::CreateTree(pid(1)),
-        ENTRY_DROP_TREE => Entry::DropTree(pid(1)),
-        ENTRY_FREE_TREE => Entry::FreeTree(pid(1)),
-        k => panic!("entrada de versiones desconocida: {k}"),
-    }
+/// Datos autenticados de una entrada de fila: su clave en el almacén de versiones y su
+/// tabla, para que no se pueda mover a otra posición ni a otra tabla.
+fn row_aad(vk: &[u8], table: PageId) -> Vec<u8> {
+    let mut a = vk.to_vec();
+    a.extend_from_slice(&table.raw().to_le_bytes());
+    a
+}
+
+fn corrupt_entry() -> TxnError {
+    TxnError::Storage(TreeError::Buffer(Error::Tampered(Tamper::Value)))
 }
 
 /// Gestor de transacciones de un nodo, dueño del almacén.
@@ -311,6 +319,8 @@ pub struct TxnManager<D> {
     status: BTree,
     versions: BTree,
     tables: BTreeMap<PageId, BTree>,
+    /// Clave de cada árbol abierto.
+    keys: BTreeMap<PageId, KeyId>,
     clock: u64,
     reserved: u64,
     last_commit: Ts,
@@ -357,6 +367,7 @@ impl<D: Disk> TxnManager<D> {
             status,
             versions,
             tables: BTreeMap::new(),
+            keys: BTreeMap::new(),
             clock,
             reserved: clock,
             // Todo lo confirmado antes de una caída tiene timestamp menor que la reserva.
@@ -426,14 +437,55 @@ impl<D: Disk> TxnManager<D> {
         Ok(root)
     }
 
-    /// Crea un árbol dentro de `txn`: si la transacción aborta, el árbol se libera. La
-    /// creación y su entrada van en una sola mini-transacción.
-    pub fn create_tree(&mut self, txn: TxnId) -> Result<PageId> {
+    /// Crea una clave de esquema (envuelta con la clave maestra) dentro de `txn`: si la
+    /// transacción aborta, se retira. Sin cifrado devuelve [`NO_KEY`].
+    pub fn create_key(&mut self, txn: TxnId) -> Result<KeyId> {
+        self.check_active(txn)?;
+        if !self.store.encrypted() {
+            return Ok(NO_KEY);
+        }
+        let vk = self.next_version_key(txn);
+        let versions = self.versions.clone();
+        let key = self.store.atomic(|s| {
+            let key = s.create_key(None)?;
+            versions.insert(s, &vk, &encode_entry(&Entry::CreateKey(key)))?;
+            Ok::<_, TreeError>(key)
+        })?;
+        Ok(key)
+    }
+
+    /// Retira la clave de esquema `key` dentro de `txn`. Cuando la purga alcanza el
+    /// commit, la clave se destruye en cuanto no le quede ningún árbol.
+    pub fn drop_key(&mut self, txn: TxnId, key: KeyId) -> Result<()> {
+        self.check_active(txn)?;
+        if key == NO_KEY {
+            return Ok(());
+        }
+        let vk = self.next_version_key(txn);
+        self.versions
+            .insert(&mut self.store, &vk, &encode_entry(&Entry::DropKey(key)))?;
+        Ok(())
+    }
+
+    /// Clave del árbol `root`.
+    pub fn tree_key(&mut self, root: PageId) -> Result<KeyId> {
+        if let Some(&k) = self.keys.get(&root) {
+            return Ok(k);
+        }
+        let k = self.tree(root).key(&mut self.store)?;
+        self.keys.insert(root, k);
+        Ok(k)
+    }
+
+    /// Crea un árbol dentro de `txn`, con su propia clave hija de `parent` (la clave
+    /// del esquema): si la transacción aborta, el árbol se libera y su clave se
+    /// destruye. La creación y su entrada van en una sola mini-transacción.
+    pub fn create_tree(&mut self, txn: TxnId, parent: KeyId) -> Result<PageId> {
         self.check_active(txn)?;
         let vk = self.next_version_key(txn);
         let versions = self.versions.clone();
         let root = self.store.atomic(|s| {
-            let tree = BTree::create(s, 0)?;
+            let tree = BTree::create_keyed(s, 0, parent)?;
             versions.insert(s, &vk, &encode_entry(&Entry::CreateTree(tree.root())))?;
             Ok::<_, TreeError>(tree.root())
         })?;
@@ -469,7 +521,8 @@ impl<D: Disk> TxnManager<D> {
     /// `true` si una fila con esa clave y ese valor cabe en la tabla. Los valores grandes
     /// desbordan; lo que limita es la clave.
     pub fn fits(&self, table: PageId, key_len: usize, value_len: usize) -> bool {
-        key_len <= self.tree(table).max_key() && value_len <= MAX_VALUE - REC_HDR - key_len - 16
+        key_len <= self.tree(table).max_key()
+            && value_len <= MAX_VALUE - REC_HDR - key_len - ROW_ENTRY_OVERHEAD
     }
 
     /// Registra una tabla existente.
@@ -638,7 +691,8 @@ impl<D: Disk> TxnManager<D> {
                 return Ok(None);
             };
             self.stats.chain_steps += 1;
-            let Some(entry) = self.versions.get(&mut self.store, &version_key(t, s))? else {
+            let vk = version_key(t, s);
+            let Some(entry) = self.versions.get(&mut self.store, &vk)? else {
                 // La purga ya se llevó la versión: solo le pasa a una lectura anterior al
                 // horizonte.
                 return Err(TxnError::SnapshotTooOld {
@@ -646,11 +700,13 @@ impl<D: Disk> TxnManager<D> {
                     horizon: self.horizon,
                 });
             };
-            match decode_entry(&entry) {
+            match self.open_entry(&vk, &entry)? {
                 Entry::Row {
                     before: Some(b), ..
                 } => *rec = b,
                 Entry::Row { before: None, .. } => return Ok(None),
+                // Una tabla viva no tiene versiones de clave destruida.
+                Entry::Dead => return Err(corrupt_entry()),
                 e => panic!("cadena de versiones apunta a {e:?}"),
             }
         }
@@ -843,12 +899,13 @@ impl<D: Disk> TxnManager<D> {
     /// Quita la versión de cabeza (abortada) y restaura la anterior.
     fn revert_one(&mut self, table: PageId, key: &[u8], h: Header) -> Result<()> {
         let (t, s) = h.roll.expect("versión abortada sin entrada");
+        let vk = version_key(t, s);
         let entry = self
             .versions
-            .get(&mut self.store, &version_key(t, s))?
+            .get(&mut self.store, &vk)?
             .expect("cadena de versiones rota");
-        let Entry::Row { before, .. } = decode_entry(&entry) else {
-            panic!("la cadena no apunta a una fila");
+        let Entry::Row { before, .. } = self.open_entry(&vk, &entry)? else {
+            return Err(corrupt_entry());
         };
         self.restore(table, key, before.as_deref())
     }
@@ -922,13 +979,8 @@ impl<D: Disk> TxnManager<D> {
                 };
                 let vk = self.next_version_key(txn);
                 let seq = u32::from_be_bytes(vk[8..12].try_into().expect("4"));
-                let entry = Entry::Row {
-                    table,
-                    key: key.to_vec(),
-                    before,
-                };
-                self.versions
-                    .insert(&mut self.store, &vk, &encode_entry(&entry))?;
+                let entry = self.seal_entry(&vk, table, key, before.as_deref())?;
+                self.versions.insert(&mut self.store, &vk, &entry)?;
                 Some((txn, seq))
             }
         };
@@ -1013,16 +1065,87 @@ impl<D: Disk> TxnManager<D> {
         result
     }
 
+    /// Forma guardada de una entrada de fila: `tipo | tabla u64 | clave u32 | sellado`,
+    /// donde lo sellado con la clave de la tabla es `longitud u16 | clave de la fila |
+    /// indicador | versión anterior`.
+    fn seal_entry(
+        &mut self,
+        vk: &[u8],
+        table: PageId,
+        key: &[u8],
+        before: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let k = self.tree_key(table)?;
+        let mut plain = Vec::with_capacity(3 + key.len() + before.map_or(0, <[u8]>::len));
+        plain.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        plain.extend_from_slice(key);
+        match before {
+            Some(b) => {
+                plain.push(1);
+                plain.extend_from_slice(b);
+            }
+            None => plain.push(0),
+        }
+        let sealed = self.store.seal_value(k, &row_aad(vk, table), &plain);
+        let mut out = Vec::with_capacity(13 + sealed.len());
+        out.push(ENTRY_ROW);
+        out.extend_from_slice(&table.raw().to_le_bytes());
+        out.extend_from_slice(&k.to_le_bytes());
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    /// Lee una entrada del almacén de versiones guardada con la clave `vk`.
+    fn open_entry(&mut self, vk: &[u8], b: &[u8]) -> Result<Entry> {
+        let bad = corrupt_entry;
+        let pid = |at: usize| -> Result<PageId> {
+            let raw = b.get(at..at + 8).ok_or_else(bad)?;
+            PageId::from_raw(u64::from_le_bytes(raw.try_into().expect("8"))).ok_or_else(bad)
+        };
+        let key_at = |at: usize| -> Result<KeyId> {
+            let raw = b.get(at..at + 4).ok_or_else(bad)?;
+            Ok(u32::from_le_bytes(raw.try_into().expect("4")))
+        };
+        Ok(match *b.first().ok_or_else(bad)? {
+            ENTRY_ROW => {
+                let table = pid(1)?;
+                let k = key_at(9)?;
+                let Some(plain) = self.store.open_value(k, &row_aad(vk, table), &b[13..])? else {
+                    return Ok(Entry::Dead);
+                };
+                let kl = usize::from(u16::from_le_bytes(
+                    plain.get(0..2).ok_or_else(bad)?.try_into().expect("2"),
+                ));
+                let key = plain.get(2..2 + kl).ok_or_else(bad)?.to_vec();
+                let before = match plain.get(2 + kl) {
+                    Some(1) => Some(plain[3 + kl..].to_vec()),
+                    Some(0) => None,
+                    _ => return Err(bad()),
+                };
+                Entry::Row { table, key, before }
+            }
+            ENTRY_CREATE_TREE => Entry::CreateTree(pid(1)?),
+            ENTRY_DROP_TREE => Entry::DropTree(pid(1)?),
+            ENTRY_FREE_TREE => Entry::FreeTree(pid(1)?),
+            ENTRY_CREATE_KEY => Entry::CreateKey(key_at(1)?),
+            ENTRY_DROP_KEY => Entry::DropKey(key_at(1)?),
+            _ => return Err(bad()),
+        })
+    }
+
     /// Entradas de `txn` en el almacén de versiones, en orden.
     fn entries_of(&mut self, txn: TxnId) -> Result<Vec<(Vec<u8>, Entry)>> {
         let lo = txn.to_be_bytes();
         let hi = (txn + 1).to_be_bytes();
-        Ok(self
+        let raw = self
             .versions
-            .scan(&mut self.store, &lo, Some(&hi), usize::MAX)?
-            .into_iter()
-            .map(|(k, v)| (k, decode_entry(&v)))
-            .collect())
+            .scan(&mut self.store, &lo, Some(&hi), usize::MAX)?;
+        raw.into_iter()
+            .map(|(k, v)| {
+                let e = self.open_entry(&k, &v)?;
+                Ok((k, e))
+            })
+            .collect()
     }
 
     /// Deshace una transacción abortada: primero las filas (revierte las que siguen
@@ -1031,27 +1154,50 @@ impl<D: Disk> TxnManager<D> {
     fn undo(&mut self, txn: TxnId) -> Result<()> {
         let entries = self.entries_of(txn)?;
         for (vk, e) in &entries {
-            if let Entry::Row { table, key, before } = e {
-                let tree = self.tree(*table);
-                if let Some(rec) = tree.get(&mut self.store, key)? {
-                    if decode_header(&rec).writer == Writer::Txn(txn) {
-                        self.restore(*table, key, before.as_deref())?;
-                        self.stats.reverted_by_purge += 1;
+            match e {
+                Entry::Row { table, key, before } => {
+                    let tree = self.tree(*table);
+                    if let Some(rec) = tree.get(&mut self.store, key)? {
+                        if decode_header(&rec).writer == Writer::Txn(txn) {
+                            self.restore(*table, key, before.as_deref())?;
+                            self.stats.reverted_by_purge += 1;
+                        }
                     }
+                    self.versions.delete(&mut self.store, vk)?;
                 }
-                self.versions.delete(&mut self.store, vk)?;
+                Entry::Dead => {
+                    self.versions.delete(&mut self.store, vk)?;
+                }
+                _ => {}
             }
         }
         for (vk, e) in &entries {
             match e {
                 Entry::CreateTree(root) => self.free_tree_with(*root, vk)?,
-                Entry::DropTree(_) | Entry::FreeTree(_) => {
+                Entry::DropTree(_) | Entry::FreeTree(_) | Entry::DropKey(_) => {
                     self.versions.delete(&mut self.store, vk)?;
                 }
-                Entry::Row { .. } => {}
+                Entry::Row { .. } | Entry::Dead | Entry::CreateKey(_) => {}
+            }
+        }
+        // Las claves al final: sus árboles ya se liberaron.
+        for (vk, e) in &entries {
+            if let Entry::CreateKey(k) = e {
+                self.retire_key_with(*k, vk)?;
             }
         }
         self.status.delete(&mut self.store, &txn.to_be_bytes())?;
+        Ok(())
+    }
+
+    /// Retira la clave `key` y borra la entrada `vk` en una sola mini-transacción.
+    fn retire_key_with(&mut self, key: KeyId, vk: &[u8]) -> Result<()> {
+        let versions = self.versions.clone();
+        self.store.atomic(|s| {
+            s.retire_key(key)?;
+            versions.delete(s, vk)?;
+            Ok::<_, TreeError>(())
+        })?;
         Ok(())
     }
 
@@ -1065,6 +1211,7 @@ impl<D: Disk> TxnManager<D> {
             Ok::<_, TreeError>(())
         })?;
         self.tables.remove(&root);
+        self.keys.remove(&root);
         self.stats.trees_freed += 1;
         Ok(())
     }
@@ -1125,6 +1272,7 @@ impl<D: Disk> TxnManager<D> {
             }
         }
         let mut trees = Vec::new();
+        let mut keys = Vec::new();
         for &(t, ts) in &committed {
             for (vk, e) in self.entries_of(t)? {
                 match e {
@@ -1132,10 +1280,11 @@ impl<D: Disk> TxnManager<D> {
                         self.cleanout(t, ts, table, &key)?;
                         self.versions.delete(&mut self.store, &vk)?;
                     }
-                    Entry::CreateTree(_) => {
+                    Entry::CreateTree(_) | Entry::CreateKey(_) | Entry::Dead => {
                         self.versions.delete(&mut self.store, &vk)?;
                     }
                     Entry::DropTree(root) | Entry::FreeTree(root) => trees.push((root, vk)),
+                    Entry::DropKey(k) => keys.push((k, vk)),
                 }
             }
         }
@@ -1149,6 +1298,10 @@ impl<D: Disk> TxnManager<D> {
         }
         for (root, vk) in trees {
             self.free_tree_with(root, &vk)?;
+        }
+        // Las claves retiradas, después de liberar sus árboles.
+        for (k, vk) in keys {
+            self.retire_key_with(k, &vk)?;
         }
         for &(t, _) in &committed {
             self.status.delete(&mut self.store, &t.to_be_bytes())?;
@@ -1258,6 +1411,61 @@ mod tests {
         let mut m = TxnManager::create(store).unwrap();
         let t = m.create_table().unwrap();
         (m, t)
+    }
+
+    #[test]
+    fn previous_versions_are_sealed_with_their_table_key() {
+        let (mut m, _) = manager();
+        let setup = m.begin().unwrap();
+        let schema = m.create_key(setup).unwrap();
+        let a = m.create_tree(setup, schema).unwrap();
+        let b = m.create_tree(setup, schema).unwrap();
+        m.put(setup, a, b"k", b"VALOR-ANTERIOR-SECRETO").unwrap();
+        m.put(setup, b, b"k", b"otro").unwrap();
+        m.commit(setup).unwrap();
+        let (ka, kb) = (m.tree_key(a).unwrap(), m.tree_key(b).unwrap());
+        assert!(ka != kb && ka != m.store.system_key());
+        let w = m.begin().unwrap();
+        m.put(w, a, b"k", b"nuevo").unwrap();
+        m.put(w, b, b"k", b"nuevo").unwrap();
+        let raw = m
+            .versions
+            .scan(
+                &mut m.store,
+                &w.to_be_bytes(),
+                Some(&(w + 1).to_be_bytes()),
+                10,
+            )
+            .unwrap();
+        assert_eq!(raw.len(), 2);
+        for (_, v) in &raw {
+            assert!(
+                !v.windows(6).any(|x| x == b"VALOR-"),
+                "versión anterior en claro"
+            );
+            // `ENTRY_ROW | tabla u64 | clave u32 | ...`: la clave es la de su tabla, que
+            // muere con ella.
+            let table = u64::from_le_bytes(v[1..9].try_into().unwrap());
+            let key = u32::from_le_bytes(v[9..13].try_into().unwrap());
+            let want = if table == a.raw() { ka } else { kb };
+            assert_eq!(key, want, "versión sellada con otra clave");
+        }
+        // Una entrada copiada a otra posición, o con otra tabla, no se abre.
+        let (ref k0, ref v0) = raw[0];
+        let (ref k1, _) = raw[1];
+        assert!(m.open_entry(k0, v0).is_ok());
+        assert!(m.open_entry(k1, v0).is_err());
+        let mut other = v0.clone();
+        other[1..9].copy_from_slice(&b.raw().to_le_bytes());
+        assert!(m.open_entry(k0, &other).is_err());
+        // Una lectura anterior sigue la cadena a través de lo sellado.
+        let r = m.begin().unwrap();
+        assert_eq!(
+            m.get(r, a, b"k").unwrap().as_deref(),
+            Some(&b"VALOR-ANTERIOR-SECRETO"[..])
+        );
+        m.commit(r).unwrap();
+        m.rollback(w).unwrap();
     }
 
     #[test]

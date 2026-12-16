@@ -1,6 +1,6 @@
 //! Esquemas, papelera, `UNDROP` y purga, paso a paso (la simulación los prueba al azar).
 
-use kabi_catalog::{ColumnSpec, Database, DbError, TableSpec};
+use kabi_catalog::{ColumnSpec, Database, DbError, PurgeKind, PurgeState, TableSpec};
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::{ColumnType, Value};
@@ -171,4 +171,77 @@ fn purge_honours_snapshots_and_retention_and_frees_pages() {
 
     assert_eq!(db.purge_to(u64::MAX).unwrap().tables, 1);
     assert_eq!(db.txn_manager().residue().unwrap(), (0, 0));
+}
+
+fn purge_states(db: &mut Database<SimDisk>) -> Vec<(PurgeKind, String, PurgeState)> {
+    let txn = db.begin().unwrap();
+    let out = db
+        .purge_status(txn)
+        .unwrap()
+        .into_iter()
+        .map(|p| {
+            (
+                p.kind,
+                format!("{}.{}{}", p.schema, p.table, p.index),
+                p.state,
+            )
+        })
+        .collect();
+    db.commit(txn).unwrap();
+    out
+}
+
+#[test]
+fn the_purge_status_view_follows_each_deletion_to_the_end() {
+    let mut db = db();
+    ddl(&mut db, |db, t| db.create_schema(t, "app"));
+    table_with(&mut db, "a", &[1, 2]);
+    table_with(&mut db, "b", &[3]);
+    // DROP ... PURGE: retenida hasta que la purga pase su commit.
+    ddl(&mut db, |db, t| db.drop_table(t, "app", "a", true));
+    assert_eq!(
+        purge_states(&mut db),
+        vec![(PurgeKind::Table, "app.a".into(), PurgeState::PendingPurge)]
+    );
+    db.purge_to(u64::MAX).unwrap();
+    assert_eq!(purge_states(&mut db)[0].2, PurgeState::PendingCheckpoint);
+    db.txn_manager().store_mut().checkpoint().unwrap();
+    assert_eq!(purge_states(&mut db)[0].2, PurgeState::Complete);
+    // DROP DATABASE: la tabla va a la papelera y la clave del esquema espera a que se
+    // purgue; después, todo completo.
+    let txn = db.begin().unwrap();
+    db.drop_schema(txn, "app").unwrap();
+    db.commit(txn).unwrap();
+    let states = purge_states(&mut db);
+    assert_eq!(
+        states[1],
+        (PurgeKind::Schema, "app.".into(), PurgeState::PendingPurge)
+    );
+    db.purge_to(u64::MAX).unwrap();
+    let states = purge_states(&mut db);
+    assert_eq!(states.len(), 3, "{states:?}");
+    assert!(
+        states[1..]
+            .iter()
+            .all(|s| s.2 == PurgeState::PendingCheckpoint),
+        "{states:?}"
+    );
+    db.txn_manager().store_mut().checkpoint().unwrap();
+    assert!(
+        purge_states(&mut db)
+            .iter()
+            .all(|s| s.2 == PurgeState::Complete)
+    );
+    assert!(db.txn_manager().store_mut().live_keys().is_empty());
+}
+
+#[test]
+fn an_aborted_create_leaves_no_key_behind() {
+    let mut db = db();
+    let txn = db.begin().unwrap();
+    db.create_schema(txn, "app").unwrap();
+    db.create_table(txn, "app", "t", &spec()).unwrap();
+    assert_eq!(db.txn_manager().store_mut().live_keys().len(), 2);
+    db.rollback(txn).unwrap();
+    assert!(db.txn_manager().store_mut().live_keys().is_empty());
 }

@@ -37,7 +37,7 @@ use aws_lc_rs::key_wrap::{AES_256, KeyEncryptionKey, KeyWrapPadded};
 use kabi_env::Rng;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroizing;
 
 /// Bytes de una clave AES-256.
@@ -53,15 +53,17 @@ pub const MAC_LEN: usize = 32;
 pub type KeyId = u32;
 /// Sin cifrar.
 pub const NO_KEY: KeyId = 0;
-/// Clave de las páginas.
+/// Clave del sistema: árboles del sistema y del catálogo, código de autenticación del
+/// control y envoltura de las claves del log. Es la única envuelta con la clave maestra
+/// en la cabecera de claves.
 pub const DATA_KEY: KeyId = 1;
-/// Clave del log.
-pub const LOG_KEY: KeyId = 2;
 
 /// Etiquetas de dominio del KDF.
 pub(crate) const PAGE_LABEL: &[u8] = b"kabidb/page/v1";
 pub(crate) const LOG_LABEL: &[u8] = b"kabidb/log/v1";
+pub(crate) const VALUE_LABEL: &[u8] = b"kabidb/value/v1";
 const CONTROL_LABEL: &[u8] = b"kabidb/control/v1";
+const WRAP_LABEL: &[u8] = b"kabidb/wrap/v1";
 
 /// Bytes aleatorios de una escritura.
 pub type NonceBytes = [u8; NONCE_LEN];
@@ -102,8 +104,10 @@ pub enum Tamper {
     Page(crate::PageId),
     /// Un registro del log, por su offset.
     Log(u64),
-    /// El registro de control o la lista de páginas libres.
+    /// El registro de control, la lista de páginas libres o el directorio de claves.
     Control,
+    /// Un valor sellado aparte (versión anterior de una fila).
+    Value,
 }
 
 impl fmt::Display for Tamper {
@@ -112,6 +116,7 @@ impl fmt::Display for Tamper {
             Tamper::Page(p) => write!(f, "página {p:?}"),
             Tamper::Log(at) => write!(f, "registro del log en el offset {at}"),
             Tamper::Control => f.write_str("registro de control"),
+            Tamper::Value => f.write_str("valor sellado"),
         }
     }
 }
@@ -260,27 +265,123 @@ impl Entropy {
     }
 }
 
-/// Claves de datos desenvueltas de un almacén.
-pub struct Keyring {
+/// Estado de una clave según el anillo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// Disponible.
+    Live,
+    /// Existió y se destruyó: lo cifrado con ella es ilegible para siempre.
+    Shredded,
+    /// Nunca existió en este almacén.
+    Unknown,
+}
+
+#[derive(Default)]
+struct Ring {
     keys: BTreeMap<KeyId, Secret>,
+    /// Próximo identificador: los menores que faltan en `keys` se destruyeron.
+    next: KeyId,
+}
+
+/// Claves de datos desenvueltas de un almacén. Se comparte entre el buffer manager, el
+/// log y el almacén; las claves se crean y destruyen con el almacén abierto.
+pub struct Keyring {
+    ring: RwLock<Ring>,
 }
 
 impl fmt::Debug for Keyring {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let r = self.read();
         f.debug_struct("Keyring")
-            .field("keys", &self.keys.keys().collect::<Vec<_>>())
+            .field("keys", &r.keys.keys().collect::<Vec<_>>())
+            .field("next", &r.next)
             .finish()
     }
 }
 
 impl Keyring {
     pub(crate) fn new(keys: BTreeMap<KeyId, Secret>) -> Self {
-        Self { keys }
+        let next = keys.keys().next_back().map_or(DATA_KEY + 1, |k| k + 1);
+        Self {
+            ring: RwLock::new(Ring { keys, next }),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Ring> {
+        self.ring.read().expect("anillo de claves")
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Ring> {
+        self.ring.write().expect("anillo de claves")
+    }
+
+    /// Añade una clave.
+    pub(crate) fn insert(&self, id: KeyId, key: Secret) {
+        let mut r = self.write();
+        r.next = r.next.max(id + 1);
+        r.keys.insert(id, key);
+    }
+
+    /// Olvida una clave: el secreto se borra de memoria.
+    pub(crate) fn remove(&self, id: KeyId) {
+        self.write().keys.remove(&id);
+    }
+
+    /// Reserva un identificador nuevo.
+    pub(crate) fn allocate(&self) -> KeyId {
+        let mut r = self.write();
+        let id = r.next;
+        r.next += 1;
+        id
+    }
+
+    /// Próximo identificador.
+    pub(crate) fn next_id(&self) -> KeyId {
+        self.read().next
+    }
+
+    /// Fija el próximo identificador (nunca retrocede).
+    pub(crate) fn set_next(&self, next: KeyId) {
+        let mut r = self.write();
+        r.next = r.next.max(next);
+    }
+
+    pub(crate) fn state(&self, id: KeyId) -> Known {
+        let r = self.read();
+        if r.keys.contains_key(&id) {
+            Known::Live
+        } else if id != NO_KEY && id < r.next {
+            Known::Shredded
+        } else {
+            Known::Unknown
+        }
+    }
+
+    /// Envuelve `key` con una clave derivada de `parent` (AES-256 KWP, RFC 5649).
+    pub(crate) fn wrap(&self, parent: KeyId, key: &Secret) -> Option<Vec<u8>> {
+        let kek = self.derive(parent, WRAP_LABEL, &[])?;
+        let kek = KeyEncryptionKey::new(&AES_256, kek.as_ref()).expect("AES-256");
+        let mut out = vec![0u8; KEY_LEN + 16];
+        let n = kek.wrap_with_padding(key.as_ref(), &mut out).ok()?.len();
+        out.truncate(n);
+        Some(out)
+    }
+
+    /// Desenvuelve una clave envuelta con [`Self::wrap`]. `None` si `parent` no existe o
+    /// la envoltura no es suya.
+    pub(crate) fn unwrap(&self, parent: KeyId, wrapped: &[u8]) -> Option<Secret> {
+        let kek = self.derive(parent, WRAP_LABEL, &[])?;
+        let kek = KeyEncryptionKey::new(&AES_256, kek.as_ref()).expect("AES-256");
+        let mut out = Zeroizing::new(vec![0u8; wrapped.len()]);
+        let plain = kek.unwrap_with_padding(wrapped, &mut out).ok()?;
+        let key: [u8; KEY_LEN] = plain.try_into().ok()?;
+        Some(Zeroizing::new(key))
     }
 
     /// Deriva la clave de un uso: `etiqueta ‖ sal` como información del KDF.
     fn derive(&self, id: KeyId, label: &[u8], salt: &[u8]) -> Option<Secret> {
-        let dek = self.keys.get(&id)?;
+        let r = self.read();
+        let dek = r.keys.get(&id)?;
         let mut info = Vec::with_capacity(label.len() + 1 + salt.len());
         info.extend_from_slice(label);
         info.push(0);
@@ -397,7 +498,7 @@ mod tests {
     fn ring() -> Keyring {
         let mut keys = BTreeMap::new();
         keys.insert(DATA_KEY, Zeroizing::new([7u8; KEY_LEN]));
-        keys.insert(LOG_KEY, Zeroizing::new([9u8; KEY_LEN]));
+        keys.insert(2, Zeroizing::new([9u8; KEY_LEN]));
         Keyring::new(keys)
     }
 
@@ -443,14 +544,7 @@ mod tests {
             &tag,
             &mut enc.clone()
         ));
-        assert!(!r.open(
-            LOG_KEY,
-            PAGE_LABEL,
-            &nonce,
-            b"cabecera",
-            &tag,
-            &mut enc.clone()
-        ));
+        assert!(!r.open(2, PAGE_LABEL, &nonce, b"cabecera", &tag, &mut enc.clone()));
         assert!(!r.open(
             DATA_KEY,
             LOG_LABEL,
@@ -497,6 +591,23 @@ mod tests {
             !format!("{m:?}").contains("[1, 1"),
             "Debug no muestra el secreto"
         );
+    }
+
+    #[test]
+    fn child_keys_wrap_under_their_parent_and_shred() {
+        let r = ring();
+        let child = Zeroizing::new([6u8; KEY_LEN]);
+        let w = r.wrap(DATA_KEY, &child).unwrap();
+        assert!(!w.windows(KEY_LEN).any(|s| s == *child));
+        assert_eq!(*r.unwrap(DATA_KEY, &w).unwrap(), *child);
+        assert!(r.unwrap(2, &w).is_none(), "otra madre no la abre");
+        let id = r.allocate();
+        r.insert(id, child);
+        assert_eq!(r.state(id), Known::Live);
+        r.remove(id);
+        assert_eq!(r.state(id), Known::Shredded);
+        assert_eq!(r.state(id + 10), Known::Unknown);
+        assert_eq!(r.state(NO_KEY), Known::Unknown);
     }
 
     #[test]

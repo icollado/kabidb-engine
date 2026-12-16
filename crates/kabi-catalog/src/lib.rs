@@ -27,8 +27,8 @@ pub mod def;
 pub mod export;
 
 pub use db::{
-    BinEntry, CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, PurgeReport, Result, Rows,
-    TableSpec, VerifyReport,
+    BinEntry, CATALOG_ROOT, ColumnSpec, Database, DbError, IndexSpec, PurgeKind, PurgeReport,
+    PurgeState, PurgeStatus, Result, Rows, TableSpec, VerifyReport,
 };
 pub use def::{Column, Index, ObjectId, TableDef};
 pub use export::{

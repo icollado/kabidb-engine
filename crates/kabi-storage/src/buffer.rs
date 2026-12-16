@@ -47,7 +47,7 @@
 //! - La asignación de páginas (qué números están libres) la lleva quien llama.
 //! - Los marcos se piden al asignador de memoria; Umbra reserva memoria virtual por clase.
 
-use crate::crypt::{Crypto, KeyError, Tamper};
+use crate::crypt::{Crypto, KeyError, KeyId, Tamper};
 use crate::page::{self, HOT, Invalid, Lsn, PageId};
 use kabi_env::{Disk, Rng};
 use std::collections::{BTreeMap, VecDeque};
@@ -262,11 +262,11 @@ impl<D: Disk> BufferManager<D> {
         self.durable_lsn = lsn;
     }
 
-    /// Crea en memoria la página `pid`, vacía, sucia y fijada, sin leer disco. Sirve
-    /// para páginas nuevas y para rehacer una página corrupta. La página debe enlazarse
-    /// con [`Self::link_child`] o declararse raíz con [`Self::make_root`] antes de
-    /// soltarla.
-    pub fn create(&mut self, pid: PageId, swips: u16, lsn: Lsn) -> Result<FrameId> {
+    /// Crea en memoria la página `pid`, vacía, sucia y fijada, sin leer disco, cifrada
+    /// con la clave `key` ([`crate::crypt::NO_KEY`] sin cifrado). Sirve para páginas
+    /// nuevas y para rehacer una página corrupta. La página debe enlazarse con
+    /// [`Self::link_child`] o declararse raíz con [`Self::make_root`] antes de soltarla.
+    pub fn create(&mut self, pid: PageId, swips: u16, lsn: Lsn, key: KeyId) -> Result<FrameId> {
         self.check_alive()?;
         assert!(pid.class() < self.cfg.classes, "clase sin disco");
         assert!(
@@ -278,7 +278,7 @@ impl<D: Disk> BufferManager<D> {
         let size = self.page_size(pid.class());
         self.ensure_space(size)?;
         let mut buf = vec![0; size].into_boxed_slice();
-        page::format(&mut buf, pid, swips, lsn);
+        page::format(&mut buf, pid, swips, lsn, key);
         Ok(self.install(Frame {
             buf,
             pid,
@@ -366,8 +366,8 @@ impl<D: Disk> BufferManager<D> {
     /// Crea en memoria la página suelta `pid` (sin *swips*), vacía, sucia y fijada. Las
     /// páginas sueltas no cuelgan de ninguna madre: sirven para el desbordamiento de
     /// valores grandes. Al soltarla pasa directamente a la etapa de enfriamiento.
-    pub fn create_detached(&mut self, pid: PageId, lsn: Lsn) -> Result<FrameId> {
-        let f = self.create(pid, 0, lsn)?;
+    pub fn create_detached(&mut self, pid: PageId, lsn: Lsn, key: KeyId) -> Result<FrameId> {
+        let f = self.create(pid, 0, lsn, key)?;
         self.frame_mut(f).detached = true;
         self.detached.insert(pid, f);
         Ok(f)
@@ -532,8 +532,9 @@ impl<D: Disk> BufferManager<D> {
         self.mark_dirty(f, lsn);
         let frame = self.frame_mut(f);
         let pid = frame.pid;
+        let key = page::key(&frame.buf);
         frame.buf.fill(0);
-        page::format(&mut frame.buf, pid, swips, lsn);
+        page::format(&mut frame.buf, pid, swips, lsn, key);
     }
 
     /// Descarta sin escribirlos los marcos de las páginas `pids` que estén en memoria
@@ -572,6 +573,47 @@ impl<D: Disk> BufferManager<D> {
         }
     }
 
+    /// Pone a cero en disco las páginas `pids` (liberadas y fuera de memoria) y vacía el
+    /// doublewrite, y sincroniza: borrado seguro de lo que ya no usa nadie. Solo tras un
+    /// checkpoint duradero, cuando la recuperación ya no necesita nada de eso.
+    pub(crate) fn scrub(&mut self, pids: &[PageId]) -> Result<()> {
+        self.check_alive()?;
+        let mut classes = Vec::new();
+        for &pid in pids {
+            debug_assert!(
+                !self.frames.iter().flatten().any(|f| f.pid == pid),
+                "{pid:?} en memoria"
+            );
+            let offset = self.offset(pid);
+            let size = self.page_size(pid.class());
+            let disk = &mut self.disks[usize::from(pid.class())];
+            if offset + size as u64 > disk.len() {
+                continue;
+            }
+            if let Err(e) = disk.write_at(offset, &vec![0; size]) {
+                self.poisoned = true;
+                return Err(Error::Io(e));
+            }
+            if !classes.contains(&pid.class()) {
+                classes.push(pid.class());
+            }
+        }
+        for class in classes {
+            if let Err(e) = self.disks[usize::from(class)].sync() {
+                self.poisoned = true;
+                return Err(Error::Io(e));
+            }
+        }
+        if let Some(dw) = &mut self.doublewrite
+            && dw.len() > 0
+            && let Err(e) = dw.set_len(0).and_then(|()| dw.sync())
+        {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        Ok(())
+    }
+
     /// Copia de la página tal como iría a disco (con los *swips* desswizzleados), en
     /// claro y sin CRC. Es la imagen completa que se guarda en el log, que se cifra
     /// aparte.
@@ -591,6 +633,19 @@ impl<D: Disk> BufferManager<D> {
     /// `PageId` del marco.
     pub fn page_id(&self, f: FrameId) -> PageId {
         self.frame(f).pid
+    }
+
+    /// Clave con la que se cifra la página.
+    pub fn page_key(&self, f: FrameId) -> KeyId {
+        page::key(&self.frame(f).buf)
+    }
+
+    /// `true` si alguna página en memoria se cifra con `key`.
+    pub(crate) fn uses_key(&self, key: KeyId) -> bool {
+        self.frames
+            .iter()
+            .flatten()
+            .any(|f| page::key(&f.buf) == key)
     }
 
     /// LSN de la última modificación de la página.
@@ -754,7 +809,10 @@ impl<D: Disk> BufferManager<D> {
             Ok(()) => {}
             Err(Invalid::Missing) => return Err(Error::Missing(pid)),
             Err(Invalid::Corrupt) => return Err(Error::Corrupt(pid)),
-            Err(Invalid::Tampered) => return Err(Error::Tampered(Tamper::Page(pid))),
+            // Un árbol vivo nunca apunta a una página de clave destruida.
+            Err(Invalid::Tampered | Invalid::Shredded) => {
+                return Err(Error::Tampered(Tamper::Page(pid)));
+            }
         }
         self.stats.loads += 1;
         let f = self.install(Frame {
