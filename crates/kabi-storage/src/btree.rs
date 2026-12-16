@@ -1254,7 +1254,11 @@ mod tests {
             cooling_percent: 20,
         };
         let d = MemDisk::default;
-        Store::open(cfg, vec![d()], d(), d(), d(), Rng::new(1)).unwrap()
+        let enc = crate::Encryption::On {
+            master: std::sync::Arc::new(crate::LocalMasterKey::new("pruebas", [7; 32])),
+            entropy: crate::Entropy::seeded(Rng::new(2)),
+        };
+        Store::open(cfg, vec![d()], d(), d(), d(), Rng::new(1), enc).unwrap()
     }
 
     #[test]

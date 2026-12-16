@@ -18,10 +18,11 @@
 //! 2. Se sincroniza el log, se escriben todas las páginas sucias y se sincronizan.
 //! 3. Se escribe la lista de páginas libres en el fichero de control, en una zona que
 //!    no pisa la del checkpoint anterior, y después el registro de control (dos copias
-//!    alternas con CRC, que guardan también dónde está la lista y su CRC); se
-//!    sincroniza una vez. Si la caída deja a medias la lista o el registro, su CRC no
-//!    cuadra y la recuperación usa el checkpoint anterior, que sigue intacto porque el
-//!    log no se recorta.
+//!    alternas con CRC, que guardan también dónde está la lista y su CRC). La lista se
+//!    sincroniza antes de escribir el registro, y el registro después. Si la caída deja
+//!    a medias el registro, su CRC no cuadra y la recuperación usa el checkpoint
+//!    anterior, que sigue intacto porque el log no se recorta; un registro entero
+//!    siempre tiene su lista entera.
 //!
 //! # Páginas libres
 //!
@@ -53,22 +54,192 @@
 //! una página válida. Las páginas resultantes se escriben y la apertura termina con un
 //! checkpoint.
 //!
+//! # Cifrado
+//!
+//! El fichero de control empieza con la cabecera de claves, en dos copias alternas con
+//! CRC: si el almacén está cifrado, el identificador de la clave maestra y las claves
+//! de datos envueltas con ella ([`crate::crypt`]). Se escribe al crear el almacén,
+//! antes que nada. Con cifrado, páginas, doublewrite y log van cifrados y
+//! autenticados, y cada registro de control lleva un código de autenticación (HMAC) que
+//! cubre también la lista de libres: quien lo cambie, por ejemplo para hacer retroceder
+//! el punto de recuperación, provoca [`Error::Tampered`]. Lo que queda en claro: la
+//! cabecera de claves, la posición del log y del checkpoint, los números de página
+//! libres y las cabeceras de página y de registro, todo autenticado salvo la cabecera
+//! de claves, cuyas envolturas se autentican solas.
+//!
 //! Límite actual: el log no se recorta; la recuperación solo lee desde el último
 //! checkpoint, pero el fichero crece. Se recortará por segmentos.
 
 use crate::btree::{self, PageAlloc};
 use crate::buffer::{BufferConfig, BufferManager, Error, Result};
 use crate::crc::crc32c;
+use crate::crypt::{self, Crypto, Encryption, KeyError, KeyId, Keyring, MAC_LEN, Secret, Tamper};
 use crate::page::{self, Lsn, PageId};
 use crate::wal::{Redo, Wal};
 use kabi_env::{Disk, Rng};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+/// Cada copia de la cabecera de claves: `crc u32 | 0 u32 | "KABIKEYS" | versión u32 |
+/// seq u64 | cifrado u32 | longitud u16 e identificador de la clave maestra | número
+/// u16 de claves | por clave: id u32, longitud u16 y envoltura`.
+const KEYS_SLOT: usize = 4096;
+const KEYS_MAGIC: &[u8; 8] = b"KABIKEYS";
+const KEYS_VERSION: u32 = 1;
+/// Los registros de control van detrás de las dos copias de la cabecera de claves.
+const CONTROL_START: u64 = 2 * KEYS_SLOT as u64;
 /// Registro de control: `crc u32 | 0 u32 | seq | offset del log | LSN de inicio |
-/// offset de la lista de libres | su longitud | su crc` (enteros u64 LE).
-const CONTROL_SLOT: usize = 64;
+/// offset de la lista de libres | su longitud | su crc` (enteros u64 LE), y el HMAC de
+/// todo ello más la lista (ceros sin cifrado). Sin relleno: no queda ningún byte que
+/// no cubran el CRC y el HMAC.
+const CONTROL_SLOT: usize = MAC_AT + MAC_LEN;
+const MAC_AT: usize = 56;
 /// Las listas de libres empiezan detrás de los dos registros de control.
-const BLOB_START: u64 = 2 * CONTROL_SLOT as u64;
+const BLOB_START: u64 = CONTROL_START + 2 * CONTROL_SLOT as u64;
+
+/// Cabecera de claves leída del fichero de control.
+struct KeyHeader {
+    seq: u64,
+    encrypted: bool,
+    master: String,
+    wrapped: Vec<(KeyId, Vec<u8>)>,
+}
+
+fn read_keys<D: Disk>(control: &D) -> Result<Option<KeyHeader>> {
+    let mut best: Option<KeyHeader> = None;
+    for slot in 0..2u64 {
+        let at = slot * KEYS_SLOT as u64;
+        if at + KEYS_SLOT as u64 > control.len() {
+            continue;
+        }
+        let mut b = vec![0u8; KEYS_SLOT];
+        control.read_at(at, &mut b).map_err(Error::Io)?;
+        let crc = u32::from_le_bytes(b[0..4].try_into().expect("4"));
+        if crc != crc32c(&b[8..]) || &b[8..16] != KEYS_MAGIC {
+            continue;
+        }
+        let Some(h) = parse_keys(&b) else { continue };
+        if best.as_ref().is_none_or(|c| c.seq < h.seq) {
+            best = Some(h);
+        }
+    }
+    Ok(best)
+}
+
+fn parse_keys(b: &[u8]) -> Option<KeyHeader> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    if u32_at(16)? != KEYS_VERSION {
+        return None;
+    }
+    let seq = u64::from_le_bytes(b.get(20..28)?.try_into().ok()?);
+    let encrypted = u32_at(28)? & 1 == 1;
+    let mut at = 32;
+    let n = usize::from(u16_at(at)?);
+    let master = String::from_utf8(b.get(at + 2..at + 2 + n)?.to_vec()).ok()?;
+    at += 2 + n;
+    let count = u16_at(at)?;
+    at += 2;
+    let mut wrapped = Vec::new();
+    for _ in 0..count {
+        let id = u32_at(at)?;
+        let n = usize::from(u16_at(at + 4)?);
+        wrapped.push((id, b.get(at + 6..at + 6 + n)?.to_vec()));
+        at += 6 + n;
+    }
+    Some(KeyHeader {
+        seq,
+        encrypted,
+        master,
+        wrapped,
+    })
+}
+
+fn write_keys<D: Disk>(control: &mut D, h: &KeyHeader) -> Result<()> {
+    let mut b = vec![0u8; KEYS_SLOT];
+    b[8..16].copy_from_slice(KEYS_MAGIC);
+    b[16..20].copy_from_slice(&KEYS_VERSION.to_le_bytes());
+    b[20..28].copy_from_slice(&h.seq.to_le_bytes());
+    b[28..32].copy_from_slice(&u32::from(h.encrypted).to_le_bytes());
+    let mut body = Vec::new();
+    body.extend_from_slice(&(h.master.len() as u16).to_le_bytes());
+    body.extend_from_slice(h.master.as_bytes());
+    body.extend_from_slice(&(h.wrapped.len() as u16).to_le_bytes());
+    for (id, w) in &h.wrapped {
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&(w.len() as u16).to_le_bytes());
+        body.extend_from_slice(w);
+    }
+    assert!(
+        32 + body.len() <= KEYS_SLOT,
+        "la cabecera de claves no cabe"
+    );
+    b[32..32 + body.len()].copy_from_slice(&body);
+    let crc = crc32c(&b[8..]);
+    b[0..4].copy_from_slice(&crc.to_le_bytes());
+    let at = (h.seq % 2) * KEYS_SLOT as u64;
+    control
+        .write_at(at, &b)
+        .and_then(|()| control.sync())
+        .map_err(Error::Io)
+}
+
+/// Lee o crea la cabecera de claves y devuelve las claves de datos desenvueltas.
+fn open_keys<D: Disk>(control: &mut D, enc: &mut Encryption) -> Result<Option<Arc<Keyring>>> {
+    let header = match read_keys(control)? {
+        Some(h) => h,
+        // Sin cabecera solo puede estar un almacén nuevo (o una creación a medias): si
+        // hay algo detrás, alguien la ha borrado o cambiado.
+        None if control.len() > CONTROL_START => return Err(Error::Tampered(Tamper::Control)),
+        None => {
+            let h = match enc {
+                Encryption::Off => KeyHeader {
+                    seq: 1,
+                    encrypted: false,
+                    master: String::new(),
+                    wrapped: Vec::new(),
+                },
+                Encryption::On { master, entropy } => {
+                    let mut wrapped = Vec::new();
+                    for id in [crypt::DATA_KEY, crypt::LOG_KEY] {
+                        let dek = entropy.key();
+                        wrapped.push((id, master.wrap(&dek).map_err(Error::Key)?));
+                    }
+                    KeyHeader {
+                        seq: 1,
+                        encrypted: true,
+                        master: master.id().to_string(),
+                        wrapped,
+                    }
+                }
+            };
+            write_keys(control, &h)?;
+            h
+        }
+    };
+    match enc {
+        Encryption::Off if header.encrypted => Err(Error::Key(KeyError::Required)),
+        Encryption::Off => Ok(None),
+        Encryption::On { .. } if !header.encrypted => Err(Error::Key(KeyError::NotEncrypted)),
+        Encryption::On { master, .. } => {
+            if master.id() != header.master {
+                return Err(Error::Key(KeyError::Rejected(format!(
+                    "el almacén usa la clave maestra '{}', no '{}'",
+                    header.master,
+                    master.id()
+                ))));
+            }
+            let mut keys: BTreeMap<KeyId, Secret> = BTreeMap::new();
+            for (id, w) in &header.wrapped {
+                keys.insert(*id, master.unwrap(w).map_err(Error::Key)?);
+            }
+            if !keys.contains_key(&crypt::DATA_KEY) || !keys.contains_key(&crypt::LOG_KEY) {
+                return Err(Error::Tampered(Tamper::Control));
+            }
+            Ok(Some(Arc::new(Keyring::new(keys))))
+        }
+    }
+}
 
 /// Qué hizo la última recuperación.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -92,6 +263,8 @@ pub struct Store<D> {
     pub(crate) alloc: PageAlloc,
     wal: Wal<D>,
     control: D,
+    /// Claves de datos, si el almacén está cifrado (para el HMAC del control).
+    keys: Option<Arc<Keyring>>,
     control_seq: u64,
     /// Zona del fichero de control con la lista de libres del último checkpoint.
     blob: (u64, u64),
@@ -123,7 +296,12 @@ enum OnDisk {
     Corrupt,
 }
 
-fn read_page<D: Disk>(disks: &[D], pid: PageId, size: usize) -> Result<OnDisk> {
+fn read_page<D: Disk>(
+    disks: &[D],
+    pid: PageId,
+    size: usize,
+    keys: Option<&Keyring>,
+) -> Result<OnDisk> {
     let disk = &disks[usize::from(pid.class())];
     let offset = (pid.number() - 1) * size as u64;
     if offset + size as u64 > disk.len() {
@@ -131,71 +309,97 @@ fn read_page<D: Disk>(disks: &[D], pid: PageId, size: usize) -> Result<OnDisk> {
     }
     let mut buf = vec![0; size];
     disk.read_at(offset, &mut buf).map_err(Error::Io)?;
-    Ok(match page::check(&buf, pid) {
+    Ok(match page::check(&mut buf, pid, keys) {
         Ok(()) => OnDisk::Valid(buf),
         Err(page::Invalid::Missing) => OnDisk::Missing,
         Err(page::Invalid::Corrupt) => OnDisk::Corrupt,
+        Err(page::Invalid::Tampered) => return Err(Error::Tampered(Tamper::Page(pid))),
     })
 }
 
-fn read_control<D: Disk>(control: &D) -> Result<Option<Control>> {
-    let mut best: Option<Control> = None;
+fn read_control<D: Disk>(control: &D, keys: Option<&Keyring>) -> Result<Option<Control>> {
+    // El registro vigente es el de mayor secuencia con el CRC bien. El otro es el
+    // anterior: su lista puede estar ya pisada por la de un checkpoint posterior, así
+    // que no se mira.
+    let mut newest: Option<[u8; CONTROL_SLOT]> = None;
     for slot in 0..2 {
-        let at = (slot * CONTROL_SLOT) as u64;
+        let at = CONTROL_START + (slot * CONTROL_SLOT) as u64;
         if at + CONTROL_SLOT as u64 > control.len() {
             continue;
         }
         let mut b = [0u8; CONTROL_SLOT];
         control.read_at(at, &mut b).map_err(Error::Io)?;
         let crc = u32::from_le_bytes(b[0..4].try_into().expect("4"));
-        if crc != crc32c(&b[8..]) {
+        let seq = u64::from_le_bytes(b[8..16].try_into().expect("8"));
+        if crc != crc32c(&b[8..]) || seq == 0 {
             continue;
         }
-        let field = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().expect("8"));
-        let (seq, offset, lsn) = (field(0), field(1), field(2));
-        let (blob_off, blob_len, blob_crc) = (field(3), field(4), field(5));
-        if seq == 0 || best.as_ref().is_some_and(|c| c.seq >= seq) {
-            continue;
+        let older =
+            |n: &[u8; CONTROL_SLOT]| u64::from_le_bytes(n[8..16].try_into().expect("8")) < seq;
+        if newest.as_ref().is_none_or(older) {
+            newest = Some(b);
         }
-        if blob_len % 8 != 0 || blob_off.saturating_add(blob_len) > control.len() {
-            continue;
-        }
-        let mut blob = vec![0u8; blob_len as usize];
-        control.read_at(blob_off, &mut blob).map_err(Error::Io)?;
-        if u64::from(crc32c(&blob)) != blob_crc {
-            continue;
-        }
-        let mut free = BTreeSet::new();
-        for raw in blob.chunks_exact(8) {
-            let raw = u64::from_le_bytes(raw.try_into().expect("8"));
-            let Some(pid) = PageId::from_raw(raw) else {
-                return Err(Error::Corrupt(PageId::new(0, 1)));
-            };
-            free.insert(pid);
-        }
-        best = Some(Control {
-            seq,
-            offset,
-            lsn,
-            blob: (blob_off, blob_len),
-            free,
-        });
     }
-    Ok(best)
+    let Some(b) = newest else { return Ok(None) };
+    let field = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().expect("8"));
+    let (seq, offset, lsn) = (field(0), field(1), field(2));
+    let (blob_off, blob_len, blob_crc) = (field(3), field(4), field(5));
+    // El registro es entero (su CRC cuadra) y su lista se sincronizó antes que él: si la
+    // lista no está o no cuadra, o el HMAC no cuadra, alguien cambió uno de los dos.
+    let tampered = || Error::Tampered(Tamper::Control);
+    if blob_len % 8 != 0 || blob_off.saturating_add(blob_len) > control.len() {
+        return Err(tampered());
+    }
+    let mut blob = vec![0u8; blob_len as usize];
+    control.read_at(blob_off, &mut blob).map_err(Error::Io)?;
+    if u64::from(crc32c(&blob)) != blob_crc {
+        return Err(tampered());
+    }
+    if let Some(ring) = keys
+        && !ring.verify_mac(&[&b[8..MAC_AT], &blob], &b[MAC_AT..MAC_AT + MAC_LEN])
+    {
+        return Err(tampered());
+    }
+    let mut free = BTreeSet::new();
+    for raw in blob.chunks_exact(8) {
+        let raw = u64::from_le_bytes(raw.try_into().expect("8"));
+        let Some(pid) = PageId::from_raw(raw) else {
+            return Err(tampered());
+        };
+        free.insert(pid);
+    }
+    Ok(Some(Control {
+        seq,
+        offset,
+        lsn,
+        blob: (blob_off, blob_len),
+        free,
+    }))
 }
 
 impl<D: Disk> Store<D> {
     /// Abre el almacén (vacío o existente), recupera lo que haga falta y termina con un
-    /// checkpoint. `data` lleva un disco por clase de tamaño.
+    /// checkpoint. `data` lleva un disco por clase de tamaño. `enc` debe coincidir con
+    /// cómo se creó el almacén: uno cifrado no se abre sin su clave maestra.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         cfg: BufferConfig,
         mut data: Vec<D>,
         doublewrite: D,
         wal: D,
-        control: D,
+        mut control: D,
         rng: Rng,
+        mut enc: Encryption,
     ) -> Result<Self> {
-        let ctl = read_control(&control)?.unwrap_or(Control {
+        let keys = open_keys(&mut control, &mut enc)?;
+        let mut crypto = match (&keys, enc) {
+            (Some(ring), Encryption::On { entropy, .. }) => {
+                Some(Crypto::new(Arc::clone(ring), entropy))
+            }
+            _ => None,
+        };
+        let ring = keys.as_deref();
+        let ctl = read_control(&control, ring)?.unwrap_or(Control {
             seq: 0,
             offset: 0,
             lsn: 1,
@@ -204,7 +408,8 @@ impl<D: Disk> Store<D> {
         });
         let (seq, start, redo_lsn) = (ctl.seq, ctl.offset, ctl.lsn);
         let mut free = ctl.free;
-        let (wal, records) = Wal::open(wal, start, redo_lsn)?;
+        let wal_crypto = crypto.as_mut().map(Crypto::fork);
+        let (wal, records) = Wal::open(wal, start, redo_lsn, wal_crypto)?;
         let page_size = |pid: PageId| cfg.base_page_size << pid.class();
         let mut stats = RecoveryStats {
             records: records.len() as u64,
@@ -222,11 +427,19 @@ impl<D: Disk> Store<D> {
             }
             let mut img = vec![0; n as usize];
             doublewrite.read_at(at + 4, &mut img).map_err(Error::Io)?;
-            let pid = PageId::from_raw(page::get_u64(&img, 4))
+            let pid = PageId::from_raw(page::stored_id(&img))
                 .filter(|p| p.class() < cfg.classes && img.len() == page_size(*p));
-            let Some(pid) = pid.filter(|p| page::check(&img, *p).is_ok()) else {
-                break;
-            };
+            let Some(pid) = pid else { break };
+            // Se comprueba una copia: lo que se restaura es la página tal como estaba en
+            // disco, cifrada.
+            match page::check(&mut img.clone(), pid, ring) {
+                Ok(()) => {}
+                Err(page::Invalid::Tampered) => {
+                    return Err(Error::Tampered(Tamper::Page(pid)));
+                }
+                // Zona a medias por una caída: lo que sigue no vale.
+                Err(_) => break,
+            }
             if copies
                 .get(&pid)
                 .is_none_or(|c| page::lsn(c) < page::lsn(&img))
@@ -236,7 +449,7 @@ impl<D: Disk> Store<D> {
             at += 4 + n;
         }
         for (pid, img) in copies {
-            if !matches!(read_page(&data, pid, img.len())?, OnDisk::Valid(_)) {
+            if !matches!(read_page(&data, pid, img.len(), ring)?, OnDisk::Valid(_)) {
                 let offset = (pid.number() - 1) * img.len() as u64;
                 data[usize::from(pid.class())]
                     .write_at(offset, &img)
@@ -271,7 +484,7 @@ impl<D: Disk> Store<D> {
                 let slot = match pages.entry(pid) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(read_page(&data, pid, page_size(pid))?)
+                        e.insert(read_page(&data, pid, page_size(pid), ring)?)
                     }
                 };
                 let current = match &*slot {
@@ -304,7 +517,7 @@ impl<D: Disk> Store<D> {
         }
         for (pid, page) in pages {
             if let OnDisk::Valid(mut buf) = page {
-                page::seal(&mut buf);
+                page::seal(&mut buf, crypto.as_mut());
                 let offset = (pid.number() - 1) * buf.len() as u64;
                 data[usize::from(pid.class())]
                     .write_at(offset, &buf)
@@ -324,6 +537,9 @@ impl<D: Disk> Store<D> {
             alloc.set_next(class, on_disk.max(max_number[usize::from(class)]) + 1);
         }
         let mut bm = BufferManager::new(cfg, data, rng).with_doublewrite(doublewrite);
+        if let Some(c) = crypto {
+            bm = bm.with_crypto(c);
+        }
         bm.set_durable_lsn(wal.durable_lsn());
         stats.free_pages = free.len() as u64;
         let mut store = Self {
@@ -331,6 +547,7 @@ impl<D: Disk> Store<D> {
             alloc,
             wal,
             control,
+            keys,
             control_seq: seq,
             blob: ctl.blob,
             free,
@@ -395,12 +612,20 @@ impl<D: Disk> Store<D> {
         for (i, v) in fields.iter().enumerate() {
             b[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
         }
+        if let Some(ring) = &self.keys {
+            let mac = ring.mac(&[&b[8..MAC_AT], &blob]);
+            b[MAC_AT..MAC_AT + MAC_LEN].copy_from_slice(&mac);
+        }
         let crc = crc32c(&b[8..]);
         b[0..4].copy_from_slice(&crc.to_le_bytes());
-        let at = ((seq % 2) as usize * CONTROL_SLOT) as u64;
+        let at = CONTROL_START + ((seq % 2) as usize * CONTROL_SLOT) as u64;
+        // La lista se sincroniza antes de escribir el registro que la señala: así un
+        // registro con el CRC bien siempre tiene su lista entera, y si no cuadra es que
+        // alguien la cambió, no una caída.
         let written = self
             .control
             .write_at(blob_off, &blob)
+            .and_then(|()| self.control.sync())
             .and_then(|()| self.control.write_at(at, &b))
             .and_then(|()| self.control.sync());
         if let Err(e) = written {

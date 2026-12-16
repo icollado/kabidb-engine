@@ -141,9 +141,44 @@ fn marker(root: PageId) -> Vec<u8> {
     k
 }
 
+/// Clave maestra de la simulación (ninguna: almacén sin cifrar) y registro de todos
+/// los nonces emitidos, que no se pueden repetir en toda la simulación.
+#[derive(Debug)]
+struct Keys {
+    master: Option<std::sync::Arc<kabi_storage::LocalMasterKey>>,
+    audit: kabi_storage::crypt::NonceAudit,
+}
+
+impl Keys {
+    fn new(rng: &mut Rng) -> Self {
+        let master = rng.chance(0.8).then(|| {
+            let mut k = [0u8; 32];
+            for c in k.chunks_mut(8) {
+                c.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            std::sync::Arc::new(kabi_storage::LocalMasterKey::new("sim", k))
+        });
+        Self {
+            master,
+            audit: Default::default(),
+        }
+    }
+
+    fn enc(&self, rng: &mut Rng) -> kabi_storage::Encryption {
+        match &self.master {
+            None => kabi_storage::Encryption::Off,
+            Some(m) => kabi_storage::Encryption::On {
+                master: m.clone(),
+                entropy: kabi_storage::Entropy::audited(rng.fork(), self.audit.clone()),
+            },
+        }
+    }
+}
+
 struct Sim {
     rng: Rng,
     cfg: BufferConfig,
+    crypt_keys: Keys,
     m: Option<TxnManager<SimDisk>>,
     tables: Vec<PageId>,
     keys: u64,
@@ -181,7 +216,17 @@ impl Sim {
             cooling_percent: rng.range(5, 40) as u8,
         };
         let d = SimDisk::new;
-        let store = Store::open(cfg.clone(), vec![d()], d(), d(), d(), rng.fork()).expect("abrir");
+        let sim_keys = Keys::new(&mut rng);
+        let store = Store::open(
+            cfg.clone(),
+            vec![d()],
+            d(),
+            d(),
+            d(),
+            rng.fork(),
+            sim_keys.enc(&mut rng),
+        )
+        .expect("abrir");
         let mut m = TxnManager::create(store).expect("crear");
         let tables = (0..rng.range(1, 3))
             .map(|_| m.create_table().expect("tabla"))
@@ -191,6 +236,7 @@ impl Sim {
         Self {
             rng,
             cfg,
+            crypt_keys: sim_keys,
             m: Some(m),
             tables,
             keys,
@@ -559,8 +605,16 @@ impl Sim {
                 disk.crash(&mut self.rng);
             }
         }
-        let store = Store::open(self.cfg.clone(), data, dw, wal, control, self.rng.fork())
-            .unwrap_or_else(|e| panic!("la recuperación falla: {e}"));
+        let store = Store::open(
+            self.cfg.clone(),
+            data,
+            dw,
+            wal,
+            control,
+            self.rng.fork(),
+            self.crypt_keys.enc(&mut self.rng),
+        )
+        .unwrap_or_else(|e| panic!("la recuperación falla: {e}"));
         let mut m = TxnManager::open(store).unwrap_or_else(|e| panic!("abrir tras caída: {e}"));
         for &t in &self.tables {
             m.open_table(t);

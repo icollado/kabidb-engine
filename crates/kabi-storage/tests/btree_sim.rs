@@ -19,6 +19,13 @@
 //!   principal, en un árbol secundario o en la lista de libres (sin fugas ni páginas
 //!   libres y usadas a la vez), también tras cada caída.
 //!
+//! En el 80 % de las semillas el almacén va cifrado, y cada nonce emitido se anota para
+//! comprobar que ninguno se repite en toda la simulación. En algunas caídas un atacante
+//! cambia, sobre una copia de los discos, un byte de algo que el almacén leerá seguro (la
+//! raíz, el primer registro del log tras el checkpoint o un registro de control) y
+//! rehace el CRC para que no parezca una caída: debe detectarse como manipulación
+//! (`Error::Tampered`), nunca aceptarse ni repararse en silencio.
+//!
 //! Los valores grandes desbordan a cadenas de páginas; los borrados por rangos fuerzan
 //! fusiones y que el árbol pierda niveles. Los árboles secundarios se crean junto con
 //! la entrada del árbol principal que guarda su raíz, y se liberan junto con su borrado,
@@ -27,7 +34,9 @@
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
+use kabi_env::Disk;
 use kabi_sim::{Rng, SimDisk};
+use kabi_storage::crc::{crc32c, crc32c_parts};
 use kabi_storage::{BTree, BufferConfig, Error, PageId, Store, TreeError};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +78,7 @@ struct Totals {
     side_trees: u64,
     freed_trees: u64,
     max_free: u64,
+    attacks: u64,
 }
 
 impl Totals {
@@ -85,12 +95,48 @@ impl Totals {
         self.side_trees += o.side_trees;
         self.freed_trees += o.freed_trees;
         self.max_free = self.max_free.max(o.max_free);
+        self.attacks += o.attacks;
+    }
+}
+
+/// Clave maestra de la simulación (ninguna: almacén sin cifrar) y registro de todos
+/// los nonces emitidos, que no se pueden repetir en toda la simulación.
+#[derive(Debug)]
+struct Keys {
+    master: Option<std::sync::Arc<kabi_storage::LocalMasterKey>>,
+    audit: kabi_storage::crypt::NonceAudit,
+}
+
+impl Keys {
+    fn new(rng: &mut Rng) -> Self {
+        let master = rng.chance(0.8).then(|| {
+            let mut k = [0u8; 32];
+            for c in k.chunks_mut(8) {
+                c.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            std::sync::Arc::new(kabi_storage::LocalMasterKey::new("sim", k))
+        });
+        Self {
+            master,
+            audit: Default::default(),
+        }
+    }
+
+    fn enc(&self, rng: &mut Rng) -> kabi_storage::Encryption {
+        match &self.master {
+            None => kabi_storage::Encryption::Off,
+            Some(m) => kabi_storage::Encryption::On {
+                master: m.clone(),
+                entropy: kabi_storage::Entropy::audited(rng.fork(), self.audit.clone()),
+            },
+        }
     }
 }
 
 struct Sim {
     rng: Rng,
     cfg: BufferConfig,
+    crypt_keys: Keys,
     store: Option<Store<SimDisk>>,
     tree: BTree,
     committed: Map,
@@ -113,8 +159,17 @@ impl Sim {
             cooling_percent: rng.range(5, 40) as u8,
         };
         let d = SimDisk::new;
-        let mut store =
-            Store::open(cfg.clone(), vec![d()], d(), d(), d(), rng.fork()).expect("abrir");
+        let sim_keys = Keys::new(&mut rng);
+        let mut store = Store::open(
+            cfg.clone(),
+            vec![d()],
+            d(),
+            d(),
+            d(),
+            rng.fork(),
+            sim_keys.enc(&mut rng),
+        )
+        .expect("abrir");
         let tree = BTree::create(&mut store, 0).expect("crear árbol");
         assert_eq!(tree.root(), PageId::new(0, 1));
         store.sync().expect("sync inicial");
@@ -122,6 +177,7 @@ impl Sim {
         Self {
             rng,
             cfg,
+            crypt_keys: sim_keys,
             store: Some(store),
             tree,
             committed: Map::new(),
@@ -367,6 +423,101 @@ impl Sim {
         Ok(())
     }
 
+    /// Atacante sobre una copia de los discos tras una caída: ver la documentación del
+    /// módulo. Las posiciones salen de los formatos de `page.rs`, `wal.rs` y `store.rs`.
+    fn attack(&mut self, data: &[SimDisk], dw: &SimDisk, wal: &SimDisk, control: &SimDisk) {
+        const PAGE_CRC_AT: usize = 60;
+        const CONTROL_START: usize = 8192;
+        const CONTROL_SLOT: usize = 88;
+        const WAL_FRAME: usize = 36;
+        const WAL_TAG: usize = 16;
+        let read = |d: &SimDisk| {
+            let mut b = vec![0; d.len() as usize];
+            d.read_at(0, &mut b).expect("leer");
+            b
+        };
+        let (mut data, mut wal, mut control) = (data.to_vec(), wal.clone(), control.clone());
+        let ctl = read(&control);
+        // Registro de control vigente: CRC válido y mayor secuencia.
+        let newest = (0..2)
+            .map(|i| CONTROL_START + i * CONTROL_SLOT)
+            .filter(|&at| at + CONTROL_SLOT <= ctl.len())
+            .filter(|&at| {
+                let crc = u32::from_le_bytes(ctl[at..at + 4].try_into().unwrap());
+                crc == crc32c(&ctl[at + 8..at + CONTROL_SLOT])
+            })
+            .max_by_key(|&at| u64::from_le_bytes(ctl[at + 8..at + 16].try_into().unwrap()));
+        let Some(slot) = newest else { return };
+        let log = read(&wal);
+        let start = u64::from_le_bytes(ctl[slot + 16..slot + 24].try_into().unwrap()) as usize;
+        let first_record = log.get(start..start + WAL_FRAME).and_then(|f| {
+            let n = u32::from_le_bytes(f[0..4].try_into().unwrap()) as usize;
+            let whole = log.get(start..start + WAL_FRAME + n + WAL_TAG)?;
+            let crc = u32::from_le_bytes(whole[4..8].try_into().unwrap());
+            (crc == crc32c(&whole[8..])).then_some(n)
+        });
+        let size = self.cfg.base_page_size;
+        let target = self.rng.below(3);
+        match target {
+            0 if data[0].len() >= size as u64 => {
+                let mut page = read(&data[0])[..size].to_vec();
+                let at = self.rng.range(0, size as u64) as usize;
+                if (PAGE_CRC_AT..PAGE_CRC_AT + 4).contains(&at) {
+                    return;
+                }
+                page[at] ^= 1 << self.rng.below(8);
+                let crc = crc32c_parts(&[&page[..PAGE_CRC_AT], &page[PAGE_CRC_AT + 4..]]);
+                page[PAGE_CRC_AT..PAGE_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+                data[0].write_at(0, &page).expect("escribir");
+            }
+            1 if first_record.is_some() => {
+                let n = first_record.expect("registro");
+                let mut frame = log[start..start + WAL_FRAME + n + WAL_TAG].to_vec();
+                let at = self.rng.range(8, frame.len() as u64) as usize;
+                frame[at] ^= 1 << self.rng.below(8);
+                let crc = crc32c(&frame[8..]);
+                frame[4..8].copy_from_slice(&crc.to_le_bytes());
+                wal.write_at(start as u64, &frame).expect("escribir");
+            }
+            2 => {
+                let mut b = ctl[slot..slot + CONTROL_SLOT].to_vec();
+                // Cualquier byte salvo la secuencia (8..16): bajarla haría que se
+                // usara el otro registro, que es válido.
+                let at = self.rng.range(16, CONTROL_SLOT as u64) as usize;
+                b[at] ^= 1 << self.rng.below(8);
+                let crc = crc32c(&b[8..]);
+                b[0..4].copy_from_slice(&crc.to_le_bytes());
+                control.write_at(slot as u64, &b).expect("escribir");
+            }
+            _ => return,
+        }
+        self.t.attacks += 1;
+        let dw = dw.clone();
+        let result = Store::open(
+            self.cfg.clone(),
+            data,
+            dw,
+            wal,
+            control,
+            self.rng.fork(),
+            self.crypt_keys.enc(&mut self.rng),
+        );
+        let err = match result {
+            Err(e) => e,
+            Ok(mut store) => {
+                let tree = BTree::open(&store, PageId::new(0, 1));
+                match tree.check(&mut store) {
+                    Err(TreeError::Buffer(e)) => e,
+                    other => panic!("manipulación {target} aceptada: {other:?}"),
+                }
+            }
+        };
+        assert!(
+            matches!(err, Error::Tampered(_)),
+            "manipulación no detectada como tal: {err}"
+        );
+    }
+
     fn crash(&mut self) {
         self.t.crashes += 1;
         let store = self.store.take().expect("abierto");
@@ -379,8 +530,19 @@ impl Sim {
                 disk.crash(&mut self.rng);
             }
         }
-        let store = Store::open(self.cfg.clone(), data, dw, wal, control, self.rng.fork())
-            .unwrap_or_else(|e| panic!("la recuperación falla: {e}"));
+        if self.crypt_keys.master.is_some() && self.rng.chance(0.1) {
+            self.attack(&data, &dw, &wal, &control);
+        }
+        let store = Store::open(
+            self.cfg.clone(),
+            data,
+            dw,
+            wal,
+            control,
+            self.rng.fork(),
+            self.crypt_keys.enc(&mut self.rng),
+        )
+        .unwrap_or_else(|e| panic!("la recuperación falla: {e}"));
         let r = store.recovery_stats().clone();
         self.t.records += r.records;
         self.t.images += r.images;

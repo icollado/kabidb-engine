@@ -1250,7 +1250,11 @@ mod tests {
             cooling_percent: 20,
         };
         let d = MemDisk::default;
-        let store = Store::open(cfg, vec![d()], d(), d(), d(), kabi_env::Rng::new(1)).unwrap();
+        let enc = kabi_storage::Encryption::On {
+            master: std::sync::Arc::new(kabi_storage::LocalMasterKey::new("pruebas", [7; 32])),
+            entropy: kabi_storage::Entropy::seeded(kabi_env::Rng::new(2)),
+        };
+        let store = Store::open(cfg, vec![d()], d(), d(), d(), kabi_env::Rng::new(1), enc).unwrap();
         let mut m = TxnManager::create(store).unwrap();
         let t = m.create_table().unwrap();
         (m, t)

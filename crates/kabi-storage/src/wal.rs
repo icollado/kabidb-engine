@@ -5,19 +5,30 @@
 //! El CRC cubre el registro entero, así que tras una caída una mini-transacción se
 //! recupera completa o no se recupera.
 //!
-//! Formato: `longitud u32 LE | crc32c u32 LE | contenido`, y el contenido es
-//! `lsn u64 | número de cambios u32 | cambios`. Los LSN son consecutivos; un registro con
-//! un LSN fuera de secuencia marca el final del log.
+//! Formato de cada registro:
+//!
+//! `longitud u32 | crc32c u32 | clave u32 | bytes aleatorios (24) | contenido | etiqueta (16)`
+//!
+//! El contenido es `lsn u64 | número de cambios u32 | cambios`, cifrado con AES-256-GCM
+//! y una clave propia derivada de la clave del log ([`crate::crypt`]); sin cifrado, la
+//! clave es 0 y la etiqueta, ceros. La autenticación cubre la clave, los bytes
+//! aleatorios y el offset del registro, así que tampoco se puede mover un registro
+//! válido a otra posición. El CRC cubre todo lo que le sigue: si no cuadra, el registro
+//! quedó a medias en una caída y marca el final del log; si cuadra y la autenticación
+//! no, el log se manipuló y la recuperación se detiene ([`Error::Tampered`]). Los LSN
+//! son consecutivos; un registro con un LSN fuera de secuencia marca el final del log.
 //!
 //! En el clúster, el log de Raft hará este papel y este módulo quedará para el caso de
 //! un nodo.
 
 use crate::buffer::Error;
 use crate::crc::crc32c;
+use crate::crypt::{self, Crypto, Keyring, NONCE_LEN, NonceBytes, TAG_LEN, Tamper};
 use crate::page::{Lsn, PageId};
 use kabi_env::Disk;
 
-const FRAME: usize = 8;
+/// Longitud, CRC, clave y bytes aleatorios.
+const FRAME: usize = 8 + 4 + NONCE_LEN;
 const TAG_IMAGE: u8 = 1;
 const TAG_PUT: u8 = 2;
 const TAG_DEL: u8 = 3;
@@ -63,7 +74,16 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
-fn encode(rec: &Record) -> Vec<u8> {
+fn aad(key: u32, nonce: &NonceBytes, offset: u64) -> [u8; 4 + NONCE_LEN + 8] {
+    let mut a = [0u8; 4 + NONCE_LEN + 8];
+    a[..4].copy_from_slice(&key.to_le_bytes());
+    a[4..4 + NONCE_LEN].copy_from_slice(nonce);
+    a[4 + NONCE_LEN..].copy_from_slice(&offset.to_le_bytes());
+    a
+}
+
+/// Registro listo para escribir en `offset`.
+fn encode(rec: &Record, crypto: Option<&mut Crypto>, offset: u64) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&rec.lsn.to_le_bytes());
     p.extend_from_slice(&(rec.changes.len() as u32).to_le_bytes());
@@ -91,10 +111,26 @@ fn encode(rec: &Record) -> Vec<u8> {
             }
         }
     }
-    let mut out = Vec::with_capacity(FRAME + p.len());
+    let (key, nonce, tag) = match crypto {
+        None => (crypt::NO_KEY, [0u8; NONCE_LEN], [0u8; TAG_LEN]),
+        Some(c) => {
+            let nonce = c.entropy.nonce();
+            let a = aad(crypt::LOG_KEY, &nonce, offset);
+            let tag = c
+                .ring
+                .seal(crypt::LOG_KEY, crypt::LOG_LABEL, &nonce, &a, &mut p);
+            (crypt::LOG_KEY, nonce, tag)
+        }
+    };
+    let mut out = Vec::with_capacity(FRAME + p.len() + TAG_LEN);
     out.extend_from_slice(&(p.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32c(&p).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&key.to_le_bytes());
+    out.extend_from_slice(&nonce);
     out.extend_from_slice(&p);
+    out.extend_from_slice(&tag);
+    let crc = crc32c(&out[8..]);
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
@@ -151,6 +187,7 @@ fn decode(p: &[u8]) -> Option<Record> {
 #[derive(Debug)]
 pub(crate) struct Wal<D> {
     disk: D,
+    crypto: Option<Crypto>,
     end: u64,
     next_lsn: Lsn,
     durable_lsn: Lsn,
@@ -160,8 +197,14 @@ pub(crate) struct Wal<D> {
 impl<D: Disk> Wal<D> {
     /// Abre el log y lee los registros desde `start` (offset en bytes). Los LSN deben
     /// empezar en `first_lsn` o después y ser consecutivos. Recorta y sincroniza la cola
-    /// inválida que haya dejado una caída.
-    pub fn open(mut disk: D, start: u64, first_lsn: Lsn) -> Result<(Self, Vec<Record>), Error> {
+    /// inválida que haya dejado una caída. Con `crypto`, los registros se descifran y
+    /// los nuevos se cifran.
+    pub fn open(
+        mut disk: D,
+        start: u64,
+        first_lsn: Lsn,
+        crypto: Option<Crypto>,
+    ) -> Result<(Self, Vec<Record>), Error> {
         let len = disk.len();
         let mut buf = vec![0; len.saturating_sub(start) as usize];
         if !buf.is_empty() {
@@ -170,16 +213,33 @@ impl<D: Disk> Wal<D> {
         let mut records = Vec::new();
         let mut at = 0usize;
         let mut expected: Option<Lsn> = None;
+        let keys: Option<&Keyring> = crypto.as_ref().map(|c| &*c.ring);
         while let Some(frame) = buf.get(at..at + FRAME) {
             let n = u32::from_le_bytes(frame[0..4].try_into().expect("4")) as usize;
             let crc = u32::from_le_bytes(frame[4..8].try_into().expect("4"));
-            let Some(payload) = buf.get(at + FRAME..at + FRAME + n) else {
+            let key = u32::from_le_bytes(frame[8..12].try_into().expect("4"));
+            let nonce: NonceBytes = frame[12..FRAME].try_into().expect("24");
+            let Some(whole) = buf.get(at..at + FRAME + n + TAG_LEN) else {
                 break;
             };
-            if crc32c(payload) != crc {
+            if crc32c(&whole[8..]) != crc {
                 break;
             }
-            let Some(rec) = decode(payload) else { break };
+            let offset = start + at as u64;
+            let tampered = Error::Tampered(Tamper::Log(offset));
+            let mut payload = whole[FRAME..FRAME + n].to_vec();
+            match (key, keys) {
+                (crypt::NO_KEY, None) => {}
+                (crypt::NO_KEY, Some(_)) | (_, None) => return Err(tampered),
+                (key, Some(ring)) => {
+                    let tag = &whole[FRAME + n..];
+                    let a = aad(key, &nonce, offset);
+                    if !ring.open(key, crypt::LOG_LABEL, &nonce, &a, tag, &mut payload) {
+                        return Err(tampered);
+                    }
+                }
+            }
+            let Some(rec) = decode(&payload) else { break };
             let in_order = match expected {
                 None => rec.lsn >= first_lsn,
                 Some(e) => rec.lsn == e,
@@ -188,7 +248,7 @@ impl<D: Disk> Wal<D> {
                 break;
             }
             expected = Some(rec.lsn + 1);
-            at += FRAME + n;
+            at += FRAME + n + TAG_LEN;
             records.push(rec);
         }
         let end = start + at as u64;
@@ -200,6 +260,7 @@ impl<D: Disk> Wal<D> {
         Ok((
             Self {
                 disk,
+                crypto,
                 end,
                 next_lsn,
                 durable_lsn: next_lsn - 1,
@@ -233,7 +294,7 @@ impl<D: Disk> Wal<D> {
             lsn: self.next_lsn,
             changes,
         };
-        let bytes = encode(&rec);
+        let bytes = encode(&rec, self.crypto.as_mut(), self.end);
         if let Err(e) = self.disk.write_at(self.end, &bytes) {
             self.poisoned = true;
             return Err(Error::Io(e));
@@ -294,7 +355,7 @@ mod tests {
                 },
             ],
         };
-        let bytes = encode(&rec);
-        assert_eq!(decode(&bytes[FRAME..]), Some(rec));
+        let bytes = encode(&rec, None, 0);
+        assert_eq!(decode(&bytes[FRAME..bytes.len() - TAG_LEN]), Some(rec));
     }
 }

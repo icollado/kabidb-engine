@@ -34,12 +34,20 @@
 //! página rota por una caída se detecta por su CRC ([`Error::Corrupt`]) y se repara
 //! desde otra réplica o desde el log, fuera de este módulo.
 //!
+//! # Cifrado
+//!
+//! Con [`BufferManager::with_crypto`], cada página se cifra al escribirla y se descifra
+//! y autentica al leerla ([`crate::page`]); en memoria está en claro, como en los cuatro
+//! grandes motores. Una página con el CRC bien y la autenticación mal es
+//! [`Error::Tampered`]: no se repara, se informa.
+//!
 //! # Límites del prototipo
 //!
 //! - E/S síncrona; io_uring y escrituras en segundo plano vendrán con `kabi-runtime`.
 //! - La asignación de páginas (qué números están libres) la lleva quien llama.
 //! - Los marcos se piden al asignador de memoria; Umbra reserva memoria virtual por clase.
 
+use crate::crypt::{Crypto, KeyError, Tamper};
 use crate::page::{self, HOT, Invalid, Lsn, PageId};
 use kabi_env::{Disk, Rng};
 use std::collections::{BTreeMap, VecDeque};
@@ -75,6 +83,11 @@ pub enum Error {
     PoolFull,
     /// Un `write` o `sync` falló antes; hay que reiniciar y recuperar, no reintentar.
     Poisoned,
+    /// Datos autenticados que no cuadran: manipulación o clave incorrecta. Es un
+    /// incidente de seguridad y no se repara solo.
+    Tampered(Tamper),
+    /// Problema con las claves al abrir.
+    Key(KeyError),
 }
 
 impl fmt::Display for Error {
@@ -85,6 +98,8 @@ impl fmt::Display for Error {
             Error::Missing(p) => write!(f, "página {p:?} ausente en disco"),
             Error::PoolFull => write!(f, "buffer pool lleno"),
             Error::Poisoned => write!(f, "buffer manager envenenado por un fallo de E/S"),
+            Error::Tampered(t) => write!(f, "datos manipulados o clave incorrecta: {t}"),
+            Error::Key(e) => e.fmt(f),
         }
     }
 }
@@ -140,6 +155,7 @@ pub struct BufferManager<D> {
     cfg: BufferConfig,
     disks: Vec<D>,
     doublewrite: Option<D>,
+    crypto: Option<Crypto>,
     rng: Rng,
     frames: Vec<Option<Frame>>,
     free: Vec<u32>,
@@ -170,6 +186,7 @@ impl<D: Disk> BufferManager<D> {
             cfg,
             disks,
             doublewrite: None,
+            crypto: None,
             rng,
             frames: Vec::new(),
             free: Vec::new(),
@@ -203,9 +220,16 @@ impl<D: Disk> BufferManager<D> {
 
     /// Activa el doublewrite (como InnoDB): antes de sobrescribir páginas en su sitio,
     /// se escriben y sincronizan en `disk`; tras una caída, una página rota se restaura
-    /// desde allí. El formato es una secuencia de `longitud u32 LE | página con CRC`.
+    /// desde allí. El formato es una secuencia de `longitud u32 LE | página tal como va
+    /// a disco` (cifrada si el gestor cifra).
     pub fn with_doublewrite(mut self, disk: D) -> Self {
         self.doublewrite = Some(disk);
+        self
+    }
+
+    /// Cifra las páginas al escribirlas y las descifra al leerlas.
+    pub fn with_crypto(mut self, crypto: Crypto) -> Self {
+        self.crypto = Some(crypto);
         self
     }
 
@@ -487,7 +511,7 @@ impl<D: Disk> BufferManager<D> {
         }
         self.mark_dirty(parent, lsn);
         let p = self.frame_mut(parent);
-        page::put_u64(&mut buf, 4, p.pid.raw());
+        page::set_id(&mut buf, p.pid);
         page::set_lsn(&mut buf, lsn);
         p.buf = buf;
         p.hot_children = hot;
@@ -548,8 +572,9 @@ impl<D: Disk> BufferManager<D> {
         }
     }
 
-    /// Copia de la página tal como iría a disco (con los *swips* desswizzleados), sin
-    /// CRC. Es la imagen completa que se guarda en el log.
+    /// Copia de la página tal como iría a disco (con los *swips* desswizzleados), en
+    /// claro y sin CRC. Es la imagen completa que se guarda en el log, que se cifra
+    /// aparte.
     pub(crate) fn page_image(&self, f: FrameId) -> Vec<u8> {
         let mut image = self.frame(f).buf.to_vec();
         for slot in 0..page::swip_count(&image) {
@@ -724,10 +749,12 @@ impl<D: Disk> BufferManager<D> {
         }
         let mut buf = vec![0; size].into_boxed_slice();
         disk.read_at(offset, &mut buf).map_err(Error::Io)?;
-        match page::check(&buf, pid) {
+        let keys = self.crypto.as_ref().map(|c| &*c.ring);
+        match page::check(&mut buf, pid, keys) {
             Ok(()) => {}
             Err(Invalid::Missing) => return Err(Error::Missing(pid)),
             Err(Invalid::Corrupt) => return Err(Error::Corrupt(pid)),
+            Err(Invalid::Tampered) => return Err(Error::Tampered(Tamper::Page(pid))),
         }
         self.stats.loads += 1;
         let f = self.install(Frame {
@@ -748,19 +775,17 @@ impl<D: Disk> BufferManager<D> {
         Ok(f)
     }
 
-    /// Escribe la página con sus *swips* desswizzleados. No sincroniza.
     /// Escribe las páginas en su sitio, pasando antes por el doublewrite si lo hay. Con
     /// doublewrite sincroniza también los datos, para que la zona se pueda reutilizar en
     /// el siguiente lote sin perder la copia de una escritura aún no duradera.
     fn write_batch(&mut self, frames: &[FrameId]) -> Result<()> {
-        let images: Vec<(PageId, Vec<u8>)> = frames
+        let mut images: Vec<(PageId, Vec<u8>)> = frames
             .iter()
-            .map(|&f| {
-                let mut image = self.page_image(f);
-                page::seal(&mut image);
-                (self.frame(f).pid, image)
-            })
+            .map(|&f| (self.frame(f).pid, self.page_image(f)))
             .collect();
+        for (_, image) in &mut images {
+            page::seal(image, self.crypto.as_mut());
+        }
         if let Some(dw) = &mut self.doublewrite {
             let mut area = Vec::new();
             for (_, image) in &images {

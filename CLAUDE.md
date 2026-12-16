@@ -39,6 +39,12 @@ de `kabi-env`.
   las simulaciones comprueban que cada página está en un árbol vivo o en la lista libre.
 - `crates/kabi-types/src/uca_0900.bin` se genera con `tools/gen_uca.py` a partir de la
   DUCET 9.0.0 (licencia de datos de Unicode, ver `NOTICE`); no se edita a mano.
+- Todo lo que llega a disco (páginas, doublewrite, log, control) pasa por `kabi-storage::crypt`
+  y va autenticado. Nada de criptografía propia: solo primitivas de `aws-lc-rs`. Los nonces y
+  las claves salen de `crypt::Entropy` (`System` en producción); nunca del `Rng` xoshiro, que
+  no es criptográfico. Un dato autenticado que no cuadra es `Error::Tampered` y no se repara
+  solo. Un cambio en un formato de disco exige los tests de `tests/encryption.rs` y la
+  `btree_sim` con 10.000 semillas (que incluye el atacante).
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

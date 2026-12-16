@@ -2,8 +2,9 @@
 
 use kabi_catalog::{ColumnSpec, Database, DbError, TableSpec};
 use kabi_sim::{Rng, SimDisk};
-use kabi_storage::{BufferConfig, Store};
+use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::{ColumnType, Value};
+use std::sync::Arc;
 
 fn db() -> Database<SimDisk> {
     let cfg = BufferConfig {
@@ -14,7 +15,11 @@ fn db() -> Database<SimDisk> {
     };
     let mut rng = Rng::new(1);
     let d = SimDisk::new;
-    let store = Store::open(cfg, vec![d()], d(), d(), d(), rng.fork()).unwrap();
+    let enc = Encryption::On {
+        master: Arc::new(LocalMasterKey::new("pruebas", [7; 32])),
+        entropy: Entropy::seeded(rng.fork()),
+    };
+    let store = Store::open(cfg, vec![d()], d(), d(), d(), rng.fork(), enc).unwrap();
     Database::create(store).unwrap()
 }
 

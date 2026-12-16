@@ -15,6 +15,11 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - B+tree sobre el buffer manager, con log de redo, doublewrite, checkpoints y
 >   recuperación tras caída. Se reutiliza el espacio con lista de páginas libres y
 >   fusión de hojas, y los valores grandes van a páginas de desbordamiento.
+> - Cifrado en disco autenticado: páginas, doublewrite y log con AES-256-GCM y una
+>   clave derivada por escritura (NIST SP 800-108), claves de datos envueltas con una
+>   clave maestra externa (AES Key Wrap) y HMAC en el registro de control. Una página,
+>   un registro del log o un registro de control manipulados se detectan como tales y
+>   nunca se reparan en silencio.
 > - Transacciones MVCC con bloqueos de fila y detección de interbloqueos. Las versiones
 >   antiguas se purgan con un horizonte, y se puede leer en el pasado (`AS OF`).
 > - Catálogo transaccional:
@@ -93,6 +98,14 @@ que fusionan hojas, y árboles que se crean y se liberan enteros. En cada compro
 y tras cada caída, toda página debe estar en un árbol vivo o en la lista libre, nunca
 en los dos ni en ninguno.
 
+El 80 % de las semillas usa un almacén cifrado, y cada nonce emitido se anota para
+comprobar que ninguno se repite en toda la simulación. En algunas caídas, un atacante
+cambia sobre una copia de los discos un byte de la raíz, del primer registro del log
+tras el checkpoint o del registro de control, y rehace el CRC para que no parezca una
+caída. La simulación exige que se detecte como manipulación. Los tests de
+`tests/encryption.rs` comprueban además que ningún fichero contiene datos ni claves en
+claro y que el almacén no abre sin su clave maestra.
+
 La durabilidad combina lo mejor de cada motor: redo ARIES con LSN por página (IBM Db2),
 mini-transacciones atómicas en el log y doublewrite para páginas rotas (InnoDB), y
 checksum por página con reparación desde réplica prevista para el clúster (SQL Server,
@@ -149,6 +162,7 @@ cifrado según la edición).
 
 ## Licencia
 
-Apache License 2.0. Consulta [LICENSE](LICENSE). La tabla de pesos de
+Apache License 2.0. Consulta [LICENSE](LICENSE). La criptografía es la de AWS-LC, a
+través de `aws-lc-rs` (licencias ISC y Apache 2.0); ver `NOTICE`. La tabla de pesos de
 `utf8mb4_0900_ai_ci` se deriva de la DUCET 9.0.0 de Unicode, bajo la licencia de datos
 de Unicode; ver [NOTICE](NOTICE).

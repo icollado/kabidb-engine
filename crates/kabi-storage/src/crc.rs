@@ -24,9 +24,16 @@ static TABLE: [u32; 256] = make_table();
 
 /// CRC-32C de `data`.
 pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_parts(&[data])
+}
+
+/// CRC-32C de la concatenación de `parts`, sin copiarlos.
+pub fn crc32c_parts(parts: &[&[u8]]) -> u32 {
     let mut c = !0u32;
-    for &b in data {
-        c = TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+    for data in parts {
+        for &b in *data {
+            c = TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+        }
     }
     !c
 }
@@ -36,5 +43,6 @@ mod tests {
     #[test]
     fn known_vector() {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(super::crc32c_parts(&[b"1234", b"", b"56789"]), 0xE306_9283);
     }
 }

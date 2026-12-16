@@ -2,6 +2,11 @@ KabiDB engine
 Copyright the KabiDB engine authors. Licensed under the Apache License, Version 2.0
 (see LICENSE).
 
+This product uses AWS-LC (https://github.com/aws/aws-lc) through the aws-lc-rs crate
+(https://github.com/aws/aws-lc-rs) for all cryptography. AWS-LC and aws-lc-rs are
+licensed under ISC and Apache License 2.0 terms, and include code under the MIT and
+BSD-3-Clause licenses; their license files are distributed with their sources.
+
 This product includes data derived from the Unicode Collation Algorithm's Default
 Unicode Collation Element Table (DUCET), version 9.0.0
 (https://www.unicode.org/Public/UCA/9.0.0/allkeys.txt). The file
