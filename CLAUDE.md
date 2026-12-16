@@ -53,6 +53,11 @@ de `kabi-env`.
   `Database::statement`: si falla, se deshace solo ella. Toda escritura nueva en el
   almacén de versiones debe poder deshacerse con `TxnManager::rollback_to` (filas, árboles,
   claves), de lo más nuevo a lo más viejo.
+- Una expresión viene del usuario: se analiza con `kabi_sql::expr::parse` (límites de
+  texto y anidamiento) y se enlaza antes de evaluarla. Los hilos que analizan, enlazan o
+  evalúan expresiones se crean con `expr::STACK_SIZE` de pila. Una función nueva entra en
+  `Func` (nombre, aridad, determinismo), en `codec::FUNCS` al final (nunca reordenar) y en
+  la `expr_sim`; un cambio en el formato serializado sube `FORMAT_VERSION`.
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

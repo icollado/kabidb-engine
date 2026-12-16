@@ -219,6 +219,256 @@ impl Decimal {
     }
 }
 
+/// Decimales que `/` añade a los del dividendo (`div_precision_increment` de MySQL).
+pub const DIV_PRECISION_INCREMENT: u8 = 4;
+
+/// Compara dos magnitudes sin ceros a la izquierda.
+fn cmp_mag(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let a = strip(a);
+    let b = strip(b);
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn strip(a: &[u8]) -> &[u8] {
+    let lead = a.iter().take_while(|&&d| d == 0).count();
+    &a[lead..]
+}
+
+/// `a + b` sobre magnitudes del mismo número de decimales.
+fn add_mag(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let n = a.len().max(b.len()) + 1;
+    let mut out = vec![0u8; n];
+    let mut carry = 0;
+    for i in 0..n {
+        let x = if i < a.len() { a[a.len() - 1 - i] } else { 0 };
+        let y = if i < b.len() { b[b.len() - 1 - i] } else { 0 };
+        let s = x + y + carry;
+        out[n - 1 - i] = s % 10;
+        carry = s / 10;
+    }
+    out
+}
+
+/// `a - b` sobre magnitudes del mismo número de decimales, con `a >= b`.
+fn sub_mag(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = a.to_vec();
+    let mut borrow = 0i8;
+    for i in 0..out.len() {
+        let x = out[out.len() - 1 - i] as i8;
+        let y = if i < b.len() {
+            b[b.len() - 1 - i] as i8
+        } else {
+            0
+        };
+        let mut d = x - y - borrow;
+        borrow = if d < 0 {
+            d += 10;
+            1
+        } else {
+            0
+        };
+        let at = out.len() - 1 - i;
+        out[at] = d as u8;
+    }
+    debug_assert_eq!(borrow, 0, "resta con el minuendo menor");
+    out
+}
+
+fn mul_mag(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut acc = vec![0u32; a.len() + b.len()];
+    for (i, &x) in a.iter().enumerate().rev() {
+        for (j, &y) in b.iter().enumerate().rev() {
+            acc[i + j + 1] += u32::from(x) * u32::from(y);
+        }
+    }
+    for k in (1..acc.len()).rev() {
+        let c = acc[k] / 10;
+        acc[k] %= 10;
+        acc[k - 1] += c;
+    }
+    acc.into_iter().map(|d| d as u8).collect()
+}
+
+impl Decimal {
+    /// `true` si es cero.
+    pub fn is_zero(&self) -> bool {
+        self.digits.iter().all(|&d| d == 0)
+    }
+
+    /// Opuesto.
+    pub fn neg(&self) -> Self {
+        Self::new(!self.negative, self.digits.clone(), self.scale)
+    }
+
+    /// Valor absoluto.
+    pub fn abs(&self) -> Self {
+        Self::new(false, self.digits.clone(), self.scale)
+    }
+
+    /// Dígitos con `scale` decimales (`scale` no menor que el propio).
+    fn widened(&self, scale: u8) -> Vec<u8> {
+        let mut d = self.digits.clone();
+        d.extend(std::iter::repeat_n(0, usize::from(scale - self.scale)));
+        d
+    }
+
+    /// Compara los valores (`1.0` y `1.00` son iguales).
+    pub fn cmp_value(&self, o: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.negative, o.negative) {
+            (false, true) => return Ordering::Greater,
+            (true, false) => return Ordering::Less,
+            _ => {}
+        }
+        let s = self.scale.max(o.scale);
+        let m = cmp_mag(&self.widened(s), &o.widened(s));
+        if self.negative { m.reverse() } else { m }
+    }
+
+    /// Lo ajusta a un `DECIMAL` de MySQL: como mucho 65 dígitos, de ellos 30 decimales.
+    /// Si sobran dígitos se truncan decimales, como `decimal_add` y `decimal_mul` de
+    /// MySQL; solo es `None` si no cabe la parte entera.
+    fn checked(self) -> Option<Self> {
+        let ints = self.int_digits();
+        let max = usize::from(MAX_PRECISION);
+        if ints > max {
+            return None;
+        }
+        let scale = self.scale.min(MAX_SCALE).min((max - ints) as u8);
+        Some(if scale < self.scale {
+            self.truncate(scale)
+        } else {
+            self
+        })
+    }
+
+    /// El mismo valor con `scale` decimales si caben en 65 dígitos; si no, con los que
+    /// quepan (truncando).
+    pub fn fit_scale(&self, scale: u8) -> Self {
+        let room = usize::from(MAX_PRECISION).saturating_sub(self.int_digits());
+        let s = scale.min(room.min(usize::from(MAX_SCALE)) as u8);
+        if s >= self.scale || s == scale {
+            // Redondea como un `rescale` normal si la escala pedida cabe.
+            self.rescale(s)
+        } else {
+            self.truncate(s)
+        }
+    }
+
+    /// `self + o`, o `None` si el resultado no cabe en 65 dígitos.
+    pub fn add(&self, o: &Self) -> Option<Self> {
+        let s = self.scale.max(o.scale);
+        let (a, b) = (self.widened(s), o.widened(s));
+        let r = if self.negative == o.negative {
+            Self::new(self.negative, add_mag(&a, &b), s)
+        } else if cmp_mag(&a, &b) == std::cmp::Ordering::Less {
+            Self::new(o.negative, sub_mag(&b, &a), s)
+        } else {
+            Self::new(self.negative, sub_mag(&a, &b), s)
+        };
+        r.checked()
+    }
+
+    /// `self - o`.
+    pub fn sub(&self, o: &Self) -> Option<Self> {
+        self.add(&o.neg())
+    }
+
+    /// `self × o`, con la suma de las escalas (como mucho 30, truncando).
+    pub fn mul(&self, o: &Self) -> Option<Self> {
+        let scale = self.scale + o.scale;
+        let r = Self::new(
+            self.negative != o.negative,
+            mul_mag(&self.digits, &o.digits),
+            scale,
+        );
+        r.checked()
+    }
+
+    /// `self / o` con `self.scale + extra` decimales (como mucho 30), redondeando la mitad
+    /// hacia fuera del cero, como MySQL. `None` si `o` es cero o el resultado no cabe.
+    pub fn div(&self, o: &Self, extra: u8) -> Option<Self> {
+        if o.is_zero() {
+            return None;
+        }
+        let scale = (self.scale + extra).min(MAX_SCALE);
+        // Cociente entero de (|a| × 10^(scale + 1 + o.scale - self.scale)) / |b|, con un
+        // dígito de más para redondear.
+        let shift = usize::from(scale) + 1 + usize::from(o.scale);
+        let mut num = self.digits.clone();
+        let have = usize::from(self.scale);
+        if shift >= have {
+            num.extend(std::iter::repeat_n(0, shift - have));
+        } else {
+            num.truncate(num.len() - (have - shift));
+        }
+        let den = strip(&o.digits).to_vec();
+        let mut q = Vec::with_capacity(num.len());
+        let mut rem: Vec<u8> = Vec::new();
+        for d in num {
+            rem.push(d);
+            let r = strip(&rem).to_vec();
+            rem = r;
+            let mut digit = 0;
+            while cmp_mag(&rem, &den) != std::cmp::Ordering::Less {
+                rem = strip(&sub_mag(&rem, &den)).to_vec();
+                digit += 1;
+            }
+            q.push(digit);
+        }
+        let r = Self::new(self.negative != o.negative, q, scale + 1);
+        r.rescale(scale).checked()
+    }
+
+    /// El mismo valor con `scale` decimales, truncando (hacia el cero).
+    pub fn truncate(&self, scale: u8) -> Self {
+        if scale >= self.scale {
+            return self.rescale(scale);
+        }
+        let mut digits = self.digits.clone();
+        digits.truncate(digits.len() - usize::from(self.scale - scale));
+        Self::new(self.negative, digits, scale)
+    }
+
+    /// Entero más cercano por debajo.
+    pub fn floor(&self) -> Self {
+        let t = self.truncate(0);
+        if self.negative && t.cmp_value(self) != std::cmp::Ordering::Equal {
+            t.sub(&Self::from_i128(1)).expect("cabe")
+        } else {
+            t
+        }
+    }
+
+    /// Entero más cercano por encima.
+    pub fn ceil(&self) -> Self {
+        let t = self.truncate(0);
+        if !self.negative && t.cmp_value(self) != std::cmp::Ordering::Equal {
+            t.add(&Self::from_i128(1)).expect("cabe")
+        } else {
+            t
+        }
+    }
+
+    /// Valor entero si cabe en `i128` (tras redondear a 0 decimales).
+    pub fn to_i128(&self) -> Option<i128> {
+        let r = self.rescale(0);
+        if r.digits.len() > 38 {
+            return None;
+        }
+        let mut n: i128 = 0;
+        for &d in &r.digits {
+            n = n * 10 + i128::from(d);
+        }
+        Some(if r.negative { -n } else { n })
+    }
+
+    /// Aproximación en coma flotante.
+    pub fn to_f64(&self) -> f64 {
+        self.to_string().parse().unwrap_or(0.0)
+    }
+}
+
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.negative {
@@ -245,9 +495,91 @@ impl fmt::Display for Decimal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
 
     fn d(s: &str) -> Decimal {
         Decimal::parse(s).unwrap()
+    }
+
+    #[test]
+    fn arithmetic_matches_scaled_integers() {
+        // Referencia exacta: enteros escalados de 128 bits.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let (sa, sb) = ((next() % 6) as u32, (next() % 6) as u32);
+            let a = (next() % 2_000_000) as i128 - 1_000_000;
+            let b = (next() % 2_000_000) as i128 - 1_000_000;
+            let da = d(&format!("{}e-{sa}", a));
+            let db = d(&format!("{}e-{sb}", b));
+            let s = sa.max(sb);
+            let (aa, bb) = (a * 10i128.pow(s - sa), b * 10i128.pow(s - sb));
+            let want = |n: i128, scale: u32| d(&format!("{n}e-{scale}"));
+            assert_eq!(
+                da.add(&db).unwrap().cmp_value(&want(aa + bb, s)),
+                Ordering::Equal
+            );
+            assert_eq!(
+                da.sub(&db).unwrap().cmp_value(&want(aa - bb, s)),
+                Ordering::Equal
+            );
+            assert_eq!(
+                da.mul(&db).unwrap().cmp_value(&want(a * b, sa + sb)),
+                Ordering::Equal
+            );
+            assert_eq!(da.cmp_value(&db), aa.cmp(&bb));
+            if b != 0 {
+                // a / b con sa + 4 decimales, la mitad hacia fuera del cero.
+                let scale = sa + 4;
+                let num = a * 10i128.pow(scale + sb) * 10;
+                let den = b * 10i128.pow(sa);
+                let q = num / den;
+                let r = if q.abs() % 10 >= 5 {
+                    q / 10 + q.signum()
+                } else {
+                    q / 10
+                };
+                let got = da.div(&db, 4).unwrap();
+                assert_eq!(got.scale(), scale as u8);
+                assert_eq!(
+                    got.cmp_value(&want(r, scale)),
+                    Ordering::Equal,
+                    "{da} / {db}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_limits_and_rounding() {
+        assert_eq!(d("1").div(&d("3"), 4).unwrap().to_string(), "0.3333");
+        assert_eq!(d("2").div(&d("3"), 4).unwrap().to_string(), "0.6667");
+        assert_eq!(d("-2").div(&d("3"), 4).unwrap().to_string(), "-0.6667");
+        assert_eq!(d("1.00").div(&d("8"), 4).unwrap().to_string(), "0.125000");
+        assert!(d("1").div(&d("0"), 4).is_none());
+        let big = d(&"9".repeat(65));
+        assert!(big.add(&d("1")).is_none(), "66 dígitos no caben");
+        assert!(big.mul(&d("10")).is_none());
+        // Si solo sobran decimales, se truncan.
+        let wide = d(&format!("{}.{}", "1".repeat(36), "5".repeat(2)));
+        let frac = d(&format!("1.{}", "1".repeat(30)));
+        let sum = wide.add(&frac).unwrap();
+        assert_eq!((sum.int_digits(), sum.scale()), (36, 29));
+        assert_eq!(sum.fit_scale(30).scale(), 29);
+        assert_eq!(d("1.25").fit_scale(1).to_string(), "1.3");
+        assert_eq!(d("0.1").mul(&d("0.2")).unwrap().to_string(), "0.02");
+        assert_eq!(d("-1.5").floor().to_string(), "-2");
+        assert_eq!(d("-1.5").ceil().to_string(), "-1");
+        assert_eq!(d("1.5").floor().to_string(), "1");
+        assert_eq!(d("1.2").ceil().to_string(), "2");
+        assert_eq!(d("-2.5").to_i128(), Some(-3));
+        assert_eq!(d("1.0").cmp_value(&d("1.000")), Ordering::Equal);
+        assert_eq!(d("-0.5").cmp_value(&d("0.1")), Ordering::Less);
     }
 
     #[test]

@@ -31,6 +31,12 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - Puntos de guardado (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, con las reglas de MySQL)
 >   que deshacen también el DDL, y sentencias atómicas: una que falla deshace solo lo
 >   suyo y la transacción sigue.
+> - Expresiones de MySQL 8.4 (`kabi-sql`): parser con su precedencia de operadores,
+>   enlace con tipos y colaciones (choques de colación detectados antes de evaluar),
+>   evaluación con lógica de tres valores, aritmética exacta que detecta los
+>   desbordamientos y modo estricto. Se guardan como texto normalizado y como árbol
+>   serializado y validado; las funciones no deterministas quedan marcadas. Límites de
+>   tamaño, anidamiento y longitud de resultados frente a entradas hostiles.
 > - Catálogo transaccional:
 >   - esquemas, tablas en clúster e índices secundarios;
 >   - `ADD`/`DROP COLUMN` instantáneos y DDL transaccional;
@@ -182,6 +188,25 @@ La exportación del DDL se configura con un destino como `mysql:8.4`, `mariadb:1
 `postgresql:16`, y devuelve las sentencias más los avisos de lo que el destino no puede
 expresar igual (rango de enteros sin signo, orden del texto, `NULL` en índices únicos,
 cifrado según la edición).
+
+Las expresiones (`kabi-sql`) se prueban con esquemas, filas y expresiones al azar que
+usan todos los operadores, funciones, literales y colaciones. De cada expresión:
+
+- el texto normalizado y la forma serializada vuelven al mismo árbol; un texto o unos
+  bytes manipulados dan un error o una expresión estable, nunca un pánico, y cada árbol
+  tiene una sola forma serializada;
+- el resultado es del tipo calculado al enlazar, y en modo estricto el primer aviso es
+  el error;
+- se cumplen la doble negación, De Morgan, `IN` como cadena de `OR`, `BETWEEN` como dos
+  comparaciones, la simetría de las comparaciones y la conmutatividad de `+` y `*`;
+- la aritmética entera y decimal coincide con una referencia en i128, desbordamientos
+  incluidos, y el orden del texto con la clave de la colación;
+- las expresiones anidadas hasta el límite caben en la pila prevista (`STACK_SIZE`).
+
+```bash
+cargo test -p kabi-sql --test expr_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test expr_sim
+```
 
 ## Licencia
 
