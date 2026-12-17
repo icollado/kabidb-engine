@@ -59,6 +59,8 @@ fn col(name: &str, ty: ColumnType, nullable: bool, default: Option<Value>) -> Co
         ty,
         nullable,
         default,
+        auto_increment: false,
+        default_expr: None,
     }
 }
 

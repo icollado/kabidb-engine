@@ -33,6 +33,45 @@ pub(crate) fn check_sql(
     p.cond(e)
 }
 
+/// SQL de un `DEFAULT (expr)` en el destino, ya con sus paréntesis si los pide.
+pub(crate) fn default_sql(
+    e: &Expr,
+    t: &Target,
+    warnings: &mut Vec<String>,
+) -> Result<String, String> {
+    // `NOW()` es `CURRENT_TIMESTAMP` en los seis motores.
+    if let Expr::Func(Func::Now | Func::SysDate, args) = e {
+        let fsp = match args.first() {
+            None => 0,
+            Some(Expr::Lit(Lit::Int(n))) if (0..=6).contains(n) => *n,
+            Some(_) => return Err("precisión de segundos no constante".to_string()),
+        };
+        if fsp == 0 {
+            return Ok("CURRENT_TIMESTAMP".to_string());
+        }
+        if t.engine == Engine::SqlServer {
+            warnings.push(format!(
+                "SQL Server no admite CURRENT_TIMESTAMP({fsp}): queda con su precisión"
+            ));
+            return Ok("CURRENT_TIMESTAMP".to_string());
+        }
+        return Ok(format!("CURRENT_TIMESTAMP({fsp})"));
+    }
+    match t.engine {
+        // El texto normalizado de KabiDB es MySQL.
+        Engine::MySql | Engine::MariaDb => Ok(format!("({e})")),
+        Engine::Db2 => Err("Db2 solo admite constantes y registros especiales".to_string()),
+        Engine::SqlServer => {
+            let mut p = Printer { t, warnings };
+            Ok(format!("({})", p.value(e)?))
+        }
+        Engine::Oracle | Engine::PostgreSql => {
+            let mut p = Printer { t, warnings };
+            p.value(e)
+        }
+    }
+}
+
 struct Printer<'a> {
     t: &'a Target,
     warnings: &'a mut Vec<String>,

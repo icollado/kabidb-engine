@@ -33,9 +33,9 @@ mod dialect;
 pub mod export;
 
 pub use db::{
-    BinEntry, CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, ForeignKeySpec, IndexSpec,
-    MAX_CHECK_DEPTH, MAX_FK_DEPTH, PurgeKind, PurgeReport, PurgeState, PurgeStatus, Result, Rows,
-    TableSpec, Validate, VerifyReport,
+    AUTO_CHUNK, BinEntry, CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, ForeignKeySpec,
+    IndexSpec, MAX_CHECK_DEPTH, MAX_FK_DEPTH, PurgeKind, PurgeReport, PurgeState, PurgeStatus,
+    Result, Rows, TableSpec, Validate, VerifyReport,
 };
 pub use def::{Check, Column, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef};
 pub use export::{

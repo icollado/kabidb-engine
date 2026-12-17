@@ -13,9 +13,11 @@ workspace = true
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 kabi-types.workspace = true
+kabi-env.workspace = true
 kabi-txn.workspace = true
 kabi-catalog.workspace = true
 kabi-expr.workspace = true
 
 [dev-dependencies]
+kabi-storage.workspace = true
 kabi-sim.workspace = true

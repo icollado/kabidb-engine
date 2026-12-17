@@ -44,6 +44,16 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   rechaza con 1235 en vez de ignorarse: `MATCH FULL` o un `REFERENCES` de columna, que
 >   MySQL acepta sin hacer nada, aquí fallan o crean la clave. Una sola sentencia por
 >   texto salvo que se pidan varias, y huella (*digest*) de cada sentencia.
+> - Ejecución de sentencias (`kabi-sql`): sesiones con `autocommit`, transacciones y
+>   puntos de guardado; DDL transaccional (no confirma la transacción en curso, a
+>   diferencia de MySQL); `INSERT` con `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE` e
+>   `INSERT ... SELECT`; `UPDATE` y `DELETE` con `ORDER BY` y `LIMIT`; `SELECT` de una
+>   tabla con `WHERE`, `ORDER BY`, `LIMIT` y `FOR UPDATE`. El acceso por la clave primaria
+>   o por un índice sale de los predicados del `WHERE`. Conversión de valores con el modo
+>   estricto de MySQL 8.4 y sus códigos de error.
+> - `AUTO_INCREMENT` con un contador por tabla que no retrocede con un `ROLLBACK` ni se
+>   repite tras una caída, y `DEFAULT (expr)` (`DEFAULT CURRENT_TIMESTAMP`) evaluado en
+>   cada sentencia. Los dos se exportan a los seis motores.
 > - Catálogo transaccional:
 >   - esquemas, tablas en clúster e índices secundarios;
 >   - `ADD`/`DROP COLUMN` instantáneos y DDL transaccional;
@@ -76,7 +86,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
 | `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
-| `kabi-sql` | Analizador de sentencias (hoy); optimizador y ejecución vectorizada |
+| `kabi-sql` | Analizador y ejecución de sentencias; pendiente: joins, agregados y optimizador |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
@@ -257,6 +267,23 @@ directamente como árbol:
 ```bash
 cargo test -p kabi-sql --test sql_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test sql_sim
+```
+
+La ejecución de sentencias se prueba contra un modelo en memoria que no usa índices.
+Cada semilla ejecuta cientos de sentencias SQL al azar:
+
+- los índices cambian durante la prueba (compuestos, descendentes, únicos) y el `WHERE`
+  mezcla igualdades, rangos, `OR`, `NOT` y constantes de otro tipo: el acceso elegido da
+  las mismas filas que recorrer la tabla;
+- `INSERT` (con `IGNORE`, `REPLACE` y `ON DUPLICATE KEY UPDATE`), `UPDATE` y `DELETE` dan
+  las mismas filas afectadas, el mismo error y el mismo estado, y una sentencia que falla
+  no deja nada;
+- transacciones, puntos de guardado y DDL dentro de la transacción;
+- el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.
+
+```bash
+cargo test -p kabi-sql --test exec_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test exec_sim
 ```
 
 ## Licencia

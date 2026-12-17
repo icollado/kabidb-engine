@@ -1020,6 +1020,8 @@ impl Sim {
             ty,
             nullable,
             default,
+            auto_increment: false,
+            default_expr: None,
         }
     }
 

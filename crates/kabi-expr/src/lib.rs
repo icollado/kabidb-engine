@@ -22,6 +22,7 @@ mod eval;
 mod lex;
 mod parse;
 mod print;
+mod store;
 
 pub use bind::{BindError, Coercibility, Schema, Ty, Typed, bind};
 pub use codec::{CodecError, FORMAT_VERSION, decode, encode};
@@ -32,6 +33,7 @@ pub use parse::{
     is_reserved, node, parse,
 };
 pub use print::{ident, quote};
+pub use store::{assign, literal, order};
 
 use kabi_types::{Collation, Date, DateTime, Decimal};
 
@@ -595,27 +597,42 @@ impl<X> Expr<X> {
         self,
         f: &mut impl FnMut(X) -> Result<Expr<Y>, E>,
     ) -> Result<Expr<Y>, E> {
-        let b = |e: Box<Expr<X>>, f: &mut _| -> Result<Box<Expr<Y>>, E> {
-            Ok(Box::new((*e).try_map_ext(f)?))
-        };
+        self.try_rewrite(f, &mut |func, args| Ok(Expr::Func(func, args)))
+    }
+
+    /// Como [`Expr::try_map_ext`], y además `g` decide en qué se convierte cada llamada
+    /// a función, con sus argumentos ya convertidos (la capa SQL sustituye así `NOW()`
+    /// por su valor en la sentencia).
+    pub fn try_rewrite<Y, E>(
+        self,
+        f: &mut impl FnMut(X) -> Result<Expr<Y>, E>,
+        g: &mut impl FnMut(Func, Vec<Expr<Y>>) -> Result<Expr<Y>, E>,
+    ) -> Result<Expr<Y>, E> {
+        fn boxed<X, Y, E>(
+            e: Expr<X>,
+            f: &mut impl FnMut(X) -> Result<Expr<Y>, E>,
+            g: &mut impl FnMut(Func, Vec<Expr<Y>>) -> Result<Expr<Y>, E>,
+        ) -> Result<Box<Expr<Y>>, E> {
+            Ok(Box::new(e.try_rewrite(f, g)?))
+        }
         Ok(match self {
             Expr::Lit(l) => Expr::Lit(l),
             Expr::Col(c) => Expr::Col(c),
             Expr::Ext(x) => f(x)?,
-            Expr::Unary(op, a) => Expr::Unary(op, b(a, f)?),
-            Expr::Binary(op, x, y) => Expr::Binary(op, b(x, f)?, b(y, f)?),
-            Expr::Is(a, w, n) => Expr::Is(b(a, f)?, w, n),
+            Expr::Unary(op, a) => Expr::Unary(op, boxed(*a, f, g)?),
+            Expr::Binary(op, x, y) => Expr::Binary(op, boxed(*x, f, g)?, boxed(*y, f, g)?),
+            Expr::Is(a, w, n) => Expr::Is(boxed(*a, f, g)?, w, n),
             Expr::Between { e, lo, hi, negated } => Expr::Between {
-                e: b(e, f)?,
-                lo: b(lo, f)?,
-                hi: b(hi, f)?,
+                e: boxed(*e, f, g)?,
+                lo: boxed(*lo, f, g)?,
+                hi: boxed(*hi, f, g)?,
                 negated,
             },
             Expr::In { e, list, negated } => Expr::In {
-                e: b(e, f)?,
+                e: boxed(*e, f, g)?,
                 list: list
                     .into_iter()
-                    .map(|x| x.try_map_ext(f))
+                    .map(|x| x.try_rewrite(f, g))
                     .collect::<Result<_, E>>()?,
                 negated,
             },
@@ -625,10 +642,10 @@ impl<X> Expr<X> {
                 escape,
                 negated,
             } => Expr::Like {
-                e: b(e, f)?,
-                pat: b(pat, f)?,
+                e: boxed(*e, f, g)?,
+                pat: boxed(*pat, f, g)?,
                 escape: match escape {
-                    Some(x) => Some(b(x, f)?),
+                    Some(x) => Some(boxed(*x, f, g)?),
                     None => None,
                 },
                 negated,
@@ -639,26 +656,27 @@ impl<X> Expr<X> {
                 otherwise,
             } => Expr::Case {
                 operand: match operand {
-                    Some(x) => Some(b(x, f)?),
+                    Some(x) => Some(boxed(*x, f, g)?),
                     None => None,
                 },
                 whens: whens
                     .into_iter()
-                    .map(|(w, t)| Ok((w.try_map_ext(f)?, t.try_map_ext(f)?)))
+                    .map(|(w, t)| Ok((w.try_rewrite(f, g)?, t.try_rewrite(f, g)?)))
                     .collect::<Result<_, E>>()?,
                 otherwise: match otherwise {
-                    Some(x) => Some(b(x, f)?),
+                    Some(x) => Some(boxed(*x, f, g)?),
                     None => None,
                 },
             },
-            Expr::Func(func, args) => Expr::Func(
-                func,
-                args.into_iter()
-                    .map(|x| x.try_map_ext(f))
-                    .collect::<Result<_, E>>()?,
-            ),
-            Expr::Cast(a, t) => Expr::Cast(b(a, f)?, t),
-            Expr::Collate(a, c) => Expr::Collate(b(a, f)?, c),
+            Expr::Func(func, args) => {
+                let args = args
+                    .into_iter()
+                    .map(|x| x.try_rewrite(f, g))
+                    .collect::<Result<_, E>>()?;
+                g(func, args)?
+            }
+            Expr::Cast(a, t) => Expr::Cast(boxed(*a, f, g)?, t),
+            Expr::Collate(a, c) => Expr::Collate(boxed(*a, f, g)?, c),
         })
     }
 

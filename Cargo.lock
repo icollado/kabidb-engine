@@ -175,8 +175,10 @@ version = "0.0.1"
 dependencies = [
  "aws-lc-rs",
  "kabi-catalog",
+ "kabi-env",
  "kabi-expr",
  "kabi-sim",
+ "kabi-storage",
  "kabi-txn",
  "kabi-types",
 ]

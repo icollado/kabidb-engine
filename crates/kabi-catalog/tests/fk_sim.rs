@@ -540,6 +540,8 @@ impl Sim {
             ty: INT,
             nullable,
             default: default.map(Value::Int),
+            auto_increment: false,
+            default_expr: None,
         };
         let cols = [
             vec!["id", "code", "v"],

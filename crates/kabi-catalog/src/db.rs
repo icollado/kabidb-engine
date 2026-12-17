@@ -47,6 +47,12 @@ const CHECK_NAME: u8 = b'K';
 /// Nombres de las claves foráneas por esquema (un espacio aparte del de los `CHECK`, como
 /// en MySQL): `F` + esquema + 0 + clave de orden del nombre → tabla hija.
 const FK_NAME: u8 = b'F';
+/// Contador `AUTO_INCREMENT` de una tabla: `A` + identificador → último valor reservado.
+const AUTO: u8 = b'A';
+/// Valores `AUTO_INCREMENT` que se reservan de una vez. El contador se guarda al
+/// reservar, no en cada fila: tras una caída sigue después de lo reservado, así que
+/// puede saltarse valores pero nunca repite uno (la `CACHE` de las secuencias de Oracle).
+pub const AUTO_CHUNK: u64 = 64;
 /// Profundidad máxima de un `CHECK`: se evalúa en cada escritura y en cualquier hilo, así
 /// que su pila debe caber de sobra también en debug.
 pub const MAX_CHECK_DEPTH: usize = 64;
@@ -73,6 +79,13 @@ pub struct ColumnSpec {
     pub nullable: bool,
     /// Cláusula `DEFAULT`.
     pub default: Option<Value>,
+    /// `AUTO_INCREMENT`: un entero, primera columna de la clave primaria o de un índice,
+    /// como mucho uno por tabla. Es `NOT NULL` aunque no se diga.
+    pub auto_increment: bool,
+    /// `DEFAULT (expr)` que no es una constante. No puede usar columnas. Quien la da ya
+    /// la evaluó una vez: ese valor va en `default` y es el de las filas que ya existen
+    /// en un `ADD COLUMN`.
+    pub default_expr: Option<Expr>,
 }
 
 /// Índice de un `CREATE TABLE` o un `CREATE INDEX`.
@@ -328,8 +341,94 @@ pub enum DbError {
     },
     /// Solo se puede validar una clave foránea impuesta.
     FkNotEnforced(String),
+    /// Más de una columna `AUTO_INCREMENT`, o no es la primera de una clave
+    /// (`ER_WRONG_AUTO_KEY`, 1075).
+    AutoKey,
+    /// `AUTO_INCREMENT` en una columna que no es un entero o que tiene `DEFAULT`
+    /// (`ER_WRONG_FIELD_SPEC`, 1063).
+    AutoType(String),
+    /// El contador `AUTO_INCREMENT` ya no cabe en la columna (`ER_AUTOINC_READ_FAILED`,
+    /// 1467).
+    AutoExhausted(String),
+    /// `DEFAULT (expr)` no válido: usa columnas, anida demasiado o no enlaza
+    /// (`ER_INVALID_DEFAULT`, 1067).
+    InvalidDefault(String),
     /// Datos o catálogo corruptos.
     Corrupt(String),
+}
+
+impl DbError {
+    /// Código de error de MySQL. Lo que MySQL no tiene usa el más cercano: 1030
+    /// (`ER_GET_ERRNO`) para la corrupción y la E/S, 1235 para lo que aquí no se puede
+    /// hacer todavía.
+    pub fn code(&self) -> u16 {
+        match self {
+            DbError::Txn(TxnError::Wait(_)) => 1205,
+            DbError::Txn(TxnError::Deadlock) => 1213,
+            DbError::Txn(TxnError::NotActive(_)) => 1180,
+            DbError::Txn(TxnError::SnapshotTooOld { .. }) => 1412,
+            DbError::Txn(TxnError::Storage(_)) | DbError::Corrupt(_) => 1030,
+            DbError::Type { error, .. } => match error {
+                TypeError::OutOfRange => 1264,
+                TypeError::TooLong => 1406,
+                TypeError::WrongValue | TypeError::InvalidUtf8 => 1366,
+            },
+            DbError::NotNull(_) => 1048,
+            DbError::ColumnCount { .. } => 1136,
+            DbError::DuplicateKey(_) => 1062,
+            DbError::NoSuchTable => 1146,
+            DbError::TableExists => 1050,
+            DbError::NoSuchSchema(_) => 1049,
+            DbError::SchemaExists(_) => 1007,
+            DbError::NoSuchColumn(_) => 1054,
+            DbError::DuplicateColumn(_) => 1060,
+            DbError::NoSuchIndex(_) | DbError::NoSuchForeignKey(_) => 1091,
+            DbError::DuplicateIndex(_) => 1061,
+            DbError::InvalidName(_) => 1103,
+            DbError::LastColumn => 1090,
+            DbError::TooLarge => 1118,
+            DbError::TableDefChanged => 1412,
+            DbError::NoSuchSavepoint(_) => 1305,
+            DbError::CheckViolated(_) => 3819,
+            DbError::CheckNotBoolean(_) => 3812,
+            DbError::CheckFunction { .. } => 3814,
+            DbError::CheckUnknownColumn { .. } => 3820,
+            DbError::NoSuchCheck(_) => 3821,
+            DbError::DuplicateCheck(_) => 3822,
+            DbError::ColumnInCheck { .. } => 3959,
+            DbError::CheckTooDeep(_) => 1473,
+            DbError::CheckBind { error, .. } => error.code(),
+            DbError::CheckEval { error, .. } => error.code(),
+            DbError::NoReferencedRow(_) => 1452,
+            DbError::RowIsReferenced(_) => 1451,
+            DbError::FkNoParent { .. } => 1824,
+            DbError::FkNoIndex(_) => 1822,
+            DbError::FkNoUniqueIndex(_) => 6125,
+            DbError::FkNoParentColumn { .. } => 3734,
+            DbError::FkWrongDefinition(_) => 1239,
+            DbError::FkIncompatible { .. } => 3780,
+            DbError::FkSetNullNotNull { .. } => 1830,
+            DbError::DuplicateForeignKey(_) => 1826,
+            DbError::FkDepth => 3008,
+            DbError::FkCannotDropParent { .. } => 3730,
+            DbError::IndexInForeignKey { .. } => 1553,
+            DbError::ColumnInForeignKey { parent, .. } => {
+                if *parent {
+                    1829
+                } else {
+                    1828
+                }
+            }
+            DbError::AutoKey => 1075,
+            DbError::AutoType(_) => 1063,
+            DbError::AutoExhausted(_) => 1467,
+            DbError::InvalidDefault(_) => 1067,
+            DbError::ColumnInIndex(_)
+            | DbError::HiddenKey
+            | DbError::CheckNotEnforced(_)
+            | DbError::FkNotEnforced(_) => 1235,
+        }
+    }
 }
 
 impl fmt::Display for DbError {
@@ -461,6 +560,19 @@ impl fmt::Display for DbError {
                 f,
                 "la clave foránea '{fk}' no está impuesta: no se puede validar"
             ),
+            DbError::AutoKey => f.write_str(
+                "solo puede haber una columna AUTO_INCREMENT y tiene que ser la primera de una clave",
+            ),
+            DbError::AutoType(c) => write!(
+                f,
+                "la columna '{c}' no puede ser AUTO_INCREMENT: tiene que ser un entero sin DEFAULT"
+            ),
+            DbError::AutoExhausted(c) => {
+                write!(f, "el contador AUTO_INCREMENT ya no cabe en la columna '{c}'")
+            }
+            DbError::InvalidDefault(c) => {
+                write!(f, "valor por defecto no válido para '{c}'")
+            }
             DbError::Corrupt(what) => write!(f, "corrupción: {what}"),
         }
     }
@@ -655,6 +767,14 @@ pub struct Database<D> {
     ddl: BTreeSet<TxnId>,
     /// Puntos de guardado con nombre de cada transacción, del más viejo al más nuevo.
     savepoints: BTreeMap<TxnId, Vec<(String, Savepoint)>>,
+    /// Contadores `AUTO_INCREMENT` en memoria: siguiente valor y último reservado.
+    auto: BTreeMap<ObjectId, (u64, u64)>,
+}
+
+fn auto_key(id: ObjectId) -> Vec<u8> {
+    let mut k = vec![AUTO];
+    k.extend_from_slice(&id.to_be_bytes());
+    k
 }
 
 fn schema_key(schema: &str) -> Vec<u8> {
@@ -803,6 +923,7 @@ impl<D: Disk> Database<D> {
             cache: BTreeMap::new(),
             ddl: BTreeSet::new(),
             savepoints: BTreeMap::new(),
+            auto: BTreeMap::new(),
         }
     }
 
@@ -1179,13 +1300,40 @@ impl<D: Disk> Database<D> {
         if default == Some(Value::Null) && !spec.nullable {
             return Err(DbError::NotNull(spec.name.clone()));
         }
+        if let Some(e) = &spec.default_expr {
+            // Sin columnas a la vista: una expresión que use alguna no enlaza.
+            let none: [(&str, ColumnType); 0] = [];
+            if spec.auto_increment
+                || e.depth() > MAX_CHECK_DEPTH
+                || kabi_expr::bind(e, &none[..]).is_err()
+            {
+                return Err(DbError::InvalidDefault(spec.name.clone()));
+            }
+        }
+        if spec.auto_increment {
+            use ColumnType::*;
+            let integer = matches!(
+                spec.ty,
+                TinyInt { .. } | SmallInt { .. } | MediumInt { .. } | Int { .. } | BigInt { .. }
+            );
+            if !integer || default.is_some() {
+                return Err(DbError::AutoType(spec.name.clone()));
+            }
+        }
         Ok(Column {
             name: spec.name.clone(),
             ty: spec.ty,
-            nullable: spec.nullable,
-            default,
+            nullable: spec.nullable && !spec.auto_increment,
+            // Con expresión, el valor ya evaluado solo sirve a las filas que existen.
+            default: if spec.default_expr.is_some() {
+                None
+            } else {
+                default
+            },
             missing: Value::Null,
             dropped: false,
+            auto_increment: spec.auto_increment,
+            default_expr: spec.default_expr.clone(),
         })
     }
 
@@ -1394,6 +1542,19 @@ impl<D: Disk> Database<D> {
                 return Err(DbError::DuplicateColumn(c.name.clone()));
             }
             columns.push(Self::new_column(c)?);
+        }
+        // Como mucho una columna `AUTO_INCREMENT`, y la primera de una clave.
+        let autos: Vec<&ColumnSpec> = spec.columns.iter().filter(|c| c.auto_increment).collect();
+        if let Some(a) = autos.first() {
+            let first = |cols: &[(String, bool)]| {
+                cols.first()
+                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(&a.name))
+            };
+            if autos.len() > 1
+                || !(first(&spec.primary_key) || spec.indexes.iter().any(|i| first(&i.columns)))
+            {
+                return Err(DbError::AutoKey);
+            }
         }
         let mut d = TableDef {
             id: 0,
@@ -1794,6 +1955,11 @@ impl<D: Disk> Database<D> {
             self.ddl.insert(txn);
             self.save(txn, Some(&d), None)?;
             self.tm.delete(txn, CATALOG_ROOT, &k)?;
+            let ak = auto_key(e.id);
+            if self.tm.get_for_update(txn, CATALOG_ROOT, &ak)?.is_some() {
+                self.tm.delete(txn, CATALOG_ROOT, &ak)?;
+            }
+            self.auto.remove(&e.id);
             let keys = self.table_keys(&d)?;
             for i in std::iter::once(&d.primary).chain(&d.secondary) {
                 self.tm.drop_tree(txn, i.root, false)?;
@@ -1814,14 +1980,21 @@ impl<D: Disk> Database<D> {
         name: &str,
         spec: &ColumnSpec,
     ) -> Result<()> {
+        if spec.auto_increment {
+            // Aún no es la primera columna de ninguna clave.
+            return Err(DbError::AutoKey);
+        }
         let mut col = Self::new_column(spec)?;
         let old = self.alter(txn, schema, name)?;
         let mut d = old.clone();
         if d.column(&spec.name).is_some() {
             return Err(DbError::DuplicateColumn(spec.name.clone()));
         }
-        col.missing = match (&col.default, col.nullable) {
-            (Some(v), _) => v.clone(),
+        col.missing = match (&spec.default, col.nullable) {
+            (Some(v), _) => spec.ty.coerce(v).map_err(|error| DbError::Type {
+                column: spec.name.clone(),
+                error,
+            })?,
             (None, true) => Value::Null,
             (None, false) => col.ty.implicit_default(),
         };
@@ -1984,6 +2157,13 @@ impl<D: Disk> Database<D> {
             .position(|i| i.name.eq_ignore_ascii_case(index))
             .ok_or_else(|| DbError::NoSuchIndex(index.to_string()))?;
         let gone = d.secondary.remove(i);
+        // La columna `AUTO_INCREMENT` tiene que seguir siendo la primera de una clave.
+        if let Some(a) = d.auto_column() {
+            let first = |i: &Index| i.columns.first().is_some_and(|(c, _)| usize::from(*c) == a);
+            if !first(&d.primary) && !d.secondary.iter().any(first) {
+                return Err(DbError::AutoKey);
+            }
+        }
         // Ni el índice de la madre ni el único que sirve para buscar a las hijas.
         for r in d.referenced_by.clone() {
             let child = if r.child == d.id {
@@ -2215,6 +2395,96 @@ impl<D: Disk> Database<D> {
             key::encode(&mut out, c.ty, &v, desc);
         }
         Ok(out)
+    }
+
+    // ---- AUTO_INCREMENT ------------------------------------------------------------
+
+    /// Guarda `reserved` como último valor reservado de la tabla, en una transacción
+    /// propia que se confirma ya: el contador no vuelve atrás aunque quien lo pidió se
+    /// deshaga (como en InnoDB).
+    fn auto_reserve(&mut self, id: ObjectId, reserved: u64) -> Result<()> {
+        let t = self.tm.begin()?;
+        let r = self
+            .tm
+            .put(t, CATALOG_ROOT, &auto_key(id), &reserved.to_be_bytes());
+        match r {
+            Ok(_) => {
+                self.tm.commit(t)?;
+                Ok(())
+            }
+            Err(e) => {
+                if self.tm.read_ts(t).is_some() {
+                    self.tm.rollback(t)?;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Contador de la tabla: siguiente valor y último reservado. Al abrir la base de
+    /// datos sigue después de lo reservado.
+    fn auto_state(&mut self, id: ObjectId) -> Result<(u64, u64)> {
+        if let Some(s) = self.auto.get(&id) {
+            return Ok(*s);
+        }
+        let t = self.tm.begin()?;
+        let rec = self.tm.get(t, CATALOG_ROOT, &auto_key(id));
+        self.tm.rollback(t)?;
+        let reserved = match rec? {
+            None => 0,
+            Some(v) => u64::from_be_bytes(
+                v.as_slice()
+                    .try_into()
+                    .map_err(|_| corrupt("contador AUTO_INCREMENT"))?,
+            ),
+        };
+        let s = (reserved.saturating_add(1), reserved);
+        self.auto.insert(id, s);
+        Ok(s)
+    }
+
+    fn auto_column(d: &TableDef) -> Result<&Column> {
+        d.auto_column()
+            .map(|i| &d.columns[i])
+            .ok_or(DbError::AutoKey)
+    }
+
+    /// Siguiente valor `AUTO_INCREMENT` de la tabla. No es transaccional: un valor dado
+    /// no se repite aunque la transacción se deshaga.
+    pub fn auto_next(&mut self, d: &TableDef) -> Result<u64> {
+        let col = Self::auto_column(d)?;
+        let (next, reserved) = self.auto_state(d.id)?;
+        if next == u64::MAX || col.ty.coerce(&Value::UInt(next)).is_err() {
+            return Err(DbError::AutoExhausted(col.name.clone()));
+        }
+        let reserved = if next > reserved {
+            let r = next.saturating_add(AUTO_CHUNK - 1);
+            self.auto_reserve(d.id, r)?;
+            r
+        } else {
+            reserved
+        };
+        self.auto.insert(d.id, (next + 1, reserved));
+        Ok(next)
+    }
+
+    /// Avisa de un valor escrito a mano en la columna `AUTO_INCREMENT`: el contador
+    /// sigue después del mayor, como en MySQL.
+    pub fn auto_observe(&mut self, d: &TableDef, value: u64) -> Result<()> {
+        Self::auto_column(d)?;
+        let (next, reserved) = self.auto_state(d.id)?;
+        if value < next {
+            return Ok(());
+        }
+        let next = value.saturating_add(1);
+        let reserved = if value > reserved {
+            self.auto_reserve(d.id, value)?;
+            value
+        } else {
+            reserved
+        };
+        self.auto.insert(d.id, (next, reserved));
+        Ok(())
     }
 
     /// Clave primaria codificada a partir de los valores de sus columnas.

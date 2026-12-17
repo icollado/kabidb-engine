@@ -1,0 +1,1023 @@
+//! Simulación de la ejecución de sentencias (hito 6b).
+//!
+//! Cada semilla crea una tabla y ejecuta cientos de sentencias SQL al azar contra el
+//! motor y contra un modelo en memoria que no usa índices. Comprueba que coinciden:
+//!
+//! - **Acceso.** Los índices cambian durante la prueba (compuestos, descendentes,
+//!   únicos); el `WHERE` mezcla igualdades, rangos, `BETWEEN`, `IN`, `IS NULL`, `OR`,
+//!   `NOT` y constantes de otro tipo (decimales, cadenas, enteros que no caben). El
+//!   acceso que elijan las reglas tiene que dar las mismas filas que recorrer la tabla.
+//! - **Escritura.** `INSERT` (con `IGNORE`, `REPLACE` y `ON DUPLICATE KEY UPDATE`),
+//!   `UPDATE` y `DELETE` con `ORDER BY` y `LIMIT`: mismas filas afectadas, mismo error
+//!   (1062) y mismo estado. Una sentencia que falla no deja nada.
+//! - **Transacciones.** `BEGIN`, `COMMIT`, `ROLLBACK`, puntos de guardado y DDL dentro
+//!   de la transacción.
+//! - **`AUTO_INCREMENT`.** El contador no retrocede con un `ROLLBACK` ni se repite tras
+//!   reabrir la base de datos.
+//!
+//! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
+//! repite una.
+
+use kabi_catalog::{AUTO_CHUNK, Database};
+use kabi_sim::{Rng, SimDisk};
+use kabi_sql::{Engine, Failure, Outcome, Session};
+use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
+use kabi_types::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const STRINGS: [&str; 8] = ["", "a", "b", "ab", "abc", "c", "d", "e"];
+const COLS: [&str; 4] = ["id", "a", "b", "s"];
+
+fn cfg() -> BufferConfig {
+    BufferConfig {
+        base_page_size: 1024,
+        classes: 1,
+        memory_budget: 1 << 20,
+        cooling_percent: 20,
+    }
+}
+
+fn enc(rng: &mut Rng) -> Encryption {
+    Encryption::On {
+        master: Arc::new(LocalMasterKey::new("pruebas", [7; 32])),
+        entropy: Entropy::seeded(rng.fork()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    id: i64,
+    a: i64,
+    b: Option<i64>,
+    s: String,
+}
+
+/// Valor de una columna, comparable: `NULL` es el menor.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum V {
+    Null,
+    I(i64),
+    S(String),
+}
+
+impl Row {
+    fn get(&self, col: usize) -> V {
+        match col {
+            0 => V::I(self.id),
+            1 => V::I(self.a),
+            2 => self.b.map_or(V::Null, V::I),
+            _ => V::S(self.s.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Idx {
+    name: String,
+    cols: Vec<(usize, bool)>,
+    unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct State {
+    rows: BTreeMap<i64, Row>,
+    indexes: Vec<Idx>,
+}
+
+impl State {
+    /// Fila que choca con `row` en la clave primaria o en un índice único, mirados en
+    /// ese orden, sin contar la fila `except`.
+    fn conflict(&self, row: &Row, except: Option<i64>) -> Option<i64> {
+        if Some(row.id) != except && self.rows.contains_key(&row.id) {
+            return Some(row.id);
+        }
+        for i in self.indexes.iter().filter(|i| i.unique) {
+            let key: Vec<V> = i.cols.iter().map(|(c, _)| row.get(*c)).collect();
+            if key.contains(&V::Null) {
+                continue;
+            }
+            for o in self.rows.values() {
+                if Some(o.id) != except
+                    && i.cols.iter().map(|(c, _)| o.get(*c)).collect::<Vec<_>>() == key
+                {
+                    return Some(o.id);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Constante de un predicado sobre una columna entera, con su valor doblado (para
+/// comparar exactamente con los decimales `x.5`).
+#[derive(Debug, Clone)]
+struct Const {
+    sql: String,
+    twice: Option<i128>,
+}
+
+#[derive(Debug, Clone)]
+enum Pred {
+    /// `col op const` (o `const op col` si `flipped`).
+    Cmp {
+        col: usize,
+        op: &'static str,
+        k: Const,
+        flipped: bool,
+    },
+    /// Comparación de `s` con una cadena, sin distinguir mayúsculas.
+    Str {
+        op: &'static str,
+        k: String,
+    },
+    Between(usize, i64, i64),
+    In(usize, Vec<i64>),
+    IsNull(usize, bool),
+    And(Box<Pred>, Box<Pred>),
+    Or(Box<Pred>, Box<Pred>),
+    Not(Box<Pred>),
+}
+
+fn compare(op: &str, o: std::cmp::Ordering) -> bool {
+    match op {
+        "=" => o.is_eq(),
+        "<>" => o.is_ne(),
+        "<" => o.is_lt(),
+        "<=" => o.is_le(),
+        ">" => o.is_gt(),
+        _ => o.is_ge(),
+    }
+}
+
+fn mirror(op: &'static str) -> &'static str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        op => op,
+    }
+}
+
+impl Pred {
+    fn sql(&self) -> String {
+        match self {
+            Pred::Cmp {
+                col,
+                op,
+                k,
+                flipped: false,
+            } => format!("{} {op} {}", COLS[*col], k.sql),
+            Pred::Cmp { col, op, k, .. } => format!("{} {} {}", k.sql, mirror(op), COLS[*col]),
+            Pred::Str { op, k } => format!("s {op} '{k}'"),
+            Pred::Between(c, lo, hi) => format!("{} between {lo} and {hi}", COLS[*c]),
+            Pred::In(c, list) => format!(
+                "{} in ({})",
+                COLS[*c],
+                list.iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Pred::IsNull(c, false) => format!("{} is null", COLS[*c]),
+            Pred::IsNull(c, true) => format!("{} is not null", COLS[*c]),
+            Pred::And(a, b) => format!("({} and {})", a.sql(), b.sql()),
+            Pred::Or(a, b) => format!("({} or {})", a.sql(), b.sql()),
+            Pred::Not(a) => format!("not ({})", a.sql()),
+        }
+    }
+
+    /// Lógica de tres valores: `None` es desconocido.
+    fn eval(&self, r: &Row) -> Option<bool> {
+        let int = |c: usize| match r.get(c) {
+            V::I(n) => Some(n),
+            _ => None,
+        };
+        match self {
+            Pred::Cmp { col, op, k, .. } => {
+                let (x, y) = (i128::from(int(*col)?) * 2, k.twice?);
+                Some(compare(op, x.cmp(&y)))
+            }
+            Pred::Str { op, k } => Some(compare(op, r.s.cmp(&k.to_lowercase()))),
+            Pred::Between(c, lo, hi) => {
+                let x = int(*c)?;
+                Some(*lo <= x && x <= *hi)
+            }
+            Pred::In(c, list) => Some(list.contains(&int(*c)?)),
+            Pred::IsNull(c, negated) => Some((r.get(*c) == V::Null) != *negated),
+            Pred::And(a, b) => match (a.eval(r), b.eval(r)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Pred::Or(a, b) => match (a.eval(r), b.eval(r)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Pred::Not(a) => a.eval(r).map(|b| !b),
+        }
+    }
+}
+
+/// Cambio de un `UPDATE` o de un `ON DUPLICATE KEY UPDATE`.
+#[derive(Debug, Clone)]
+enum Change {
+    AddA(i64),
+    SetB(Option<i64>),
+    IncB,
+    SetS(&'static str),
+    AddId(i64),
+}
+
+impl Change {
+    fn sql(&self) -> String {
+        match self {
+            Change::AddA(k) => format!("a = a + {k}"),
+            Change::SetB(None) => "b = null".to_string(),
+            Change::SetB(Some(n)) => format!("b = {n}"),
+            Change::IncB => "b = b + 1".to_string(),
+            Change::SetS(s) => format!("s = '{s}'"),
+            Change::AddId(k) => format!("id = id + {k}"),
+        }
+    }
+
+    fn apply(&self, r: &mut Row) {
+        match self {
+            Change::AddA(k) => r.a += k,
+            Change::SetB(v) => r.b = *v,
+            Change::IncB => r.b = r.b.map(|n| n + 1),
+            Change::SetS(s) => r.s = (*s).to_string(),
+            Change::AddId(k) => r.id += k,
+        }
+    }
+}
+
+/// Contador `AUTO_INCREMENT` del modelo: el mismo autómata que el del catálogo.
+#[derive(Debug, Clone, Copy)]
+struct Auto {
+    next: u64,
+    reserved: u64,
+}
+
+impl Auto {
+    fn take(&mut self) -> i64 {
+        let n = self.next;
+        if n > self.reserved {
+            self.reserved = n + AUTO_CHUNK - 1;
+        }
+        self.next += 1;
+        n as i64
+    }
+
+    fn observe(&mut self, v: i64) {
+        if v > 0 && v as u64 >= self.next {
+            self.next = v as u64 + 1;
+            self.reserved = self.reserved.max(v as u64);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Totals {
+    statements: u64,
+    selects: u64,
+    rows: u64,
+    duplicates: u64,
+    writes: u64,
+    reopens: u64,
+    indexes: u64,
+}
+
+impl Totals {
+    fn add(&mut self, o: &Totals) {
+        self.statements += o.statements;
+        self.selects += o.selects;
+        self.rows += o.rows;
+        self.duplicates += o.duplicates;
+        self.writes += o.writes;
+        self.reopens += o.reopens;
+        self.indexes += o.indexes;
+    }
+}
+
+struct Sim {
+    rng: Rng,
+    engine: Option<Engine<SimDisk>>,
+    session: Session,
+    /// Lo confirmado.
+    committed: State,
+    /// Lo que ve la sesión.
+    cur: State,
+    in_txn: bool,
+    saves: Vec<(String, State)>,
+    /// `id` es `AUTO_INCREMENT`.
+    auto: Option<Auto>,
+    next_index: u32,
+    totals: Totals,
+    log: Vec<String>,
+}
+
+impl Sim {
+    fn new(seed: u64) -> Sim {
+        let mut rng = Rng::new(seed);
+        let mut store_rng = Rng::new(seed ^ 0x5eed);
+        let d = SimDisk::new;
+        let store = Store::open(
+            cfg(),
+            vec![d()],
+            d(),
+            d(),
+            d(),
+            store_rng.fork(),
+            enc(&mut store_rng),
+        )
+        .unwrap();
+        let mut engine = Engine::new(Database::create(store).unwrap());
+        engine.set_now(1_797_502_830_123);
+        let session = engine.session();
+        let auto = rng.chance(0.5).then_some(Auto {
+            next: 1,
+            reserved: 0,
+        });
+        let mut sim = Sim {
+            rng,
+            engine: Some(engine),
+            session,
+            committed: State::default(),
+            cur: State::default(),
+            in_txn: false,
+            saves: Vec::new(),
+            auto,
+            next_index: 0,
+            totals: Totals::default(),
+            log: Vec::new(),
+        };
+        sim.expect_done("create database app", 0);
+        sim.expect_done("use app", 0);
+        let id = if auto.is_some() {
+            "int auto_increment primary key"
+        } else {
+            "int primary key"
+        };
+        sim.expect_done(
+            &format!(
+                "create table t (id {id}, a int not null, b int, \
+                 s varchar(8) not null default 'x')"
+            ),
+            0,
+        );
+        sim
+    }
+
+    fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+        items[self.rng.below(items.len() as u64) as usize].clone()
+    }
+
+    fn run(&mut self, sql: &str) -> Result<Outcome, Failure> {
+        self.log.push(sql.to_string());
+        self.totals.statements += 1;
+        self.engine
+            .as_mut()
+            .expect("motor")
+            .execute(&mut self.session, sql, &[])
+    }
+
+    fn fail(&self, what: String) -> ! {
+        let from = self.log.len().saturating_sub(25);
+        panic!(
+            "{what}\núltimas sentencias:\n{}",
+            self.log[from..].join(";\n")
+        );
+    }
+
+    fn expect_done(&mut self, sql: &str, affected: u64) {
+        match self.run(sql) {
+            Ok(Outcome::Done { affected: n }) if n == affected => {}
+            other => self.fail(format!(
+                "se esperaban {affected} filas afectadas: {other:?}"
+            )),
+        }
+    }
+
+    fn expect_error(&mut self, sql: &str, code: u16) {
+        match self.run(sql) {
+            Err(Failure::Error(e)) if e.code == code => {}
+            other => self.fail(format!("se esperaba el error {code}: {other:?}")),
+        }
+    }
+
+    /// Tras una sentencia que ha ido bien fuera de una transacción, queda confirmada.
+    fn settle(&mut self) {
+        if !self.in_txn {
+            self.committed = self.cur.clone();
+        }
+    }
+
+    fn konst(&mut self, col: usize) -> Const {
+        let n = self.rng.below(if col == 0 { 45 } else { 14 }) as i64 - 2;
+        match self.rng.below(12) {
+            // `-1.5` está por debajo de -1.
+            0 => Const {
+                sql: format!("{n}.5"),
+                twice: Some(i128::from(n) * 2 + if n < 0 { -1 } else { 1 }),
+            },
+            1 => Const {
+                sql: format!("'{n}'"),
+                twice: Some(i128::from(n) * 2),
+            },
+            2 => Const {
+                sql: "99999999999".to_string(),
+                twice: Some(99_999_999_999 * 2),
+            },
+            3 => Const {
+                sql: "null".to_string(),
+                twice: None,
+            },
+            4 => Const {
+                sql: format!("{n}.0"),
+                twice: Some(i128::from(n) * 2),
+            },
+            _ => Const {
+                sql: n.to_string(),
+                twice: Some(i128::from(n) * 2),
+            },
+        }
+    }
+
+    fn pred(&mut self, depth: u32) -> Pred {
+        if depth > 0 && self.rng.chance(0.45) {
+            let a = Box::new(self.pred(depth - 1));
+            return match self.rng.below(5) {
+                0..=2 => Pred::And(a, Box::new(self.pred(depth - 1))),
+                3 => Pred::Or(a, Box::new(self.pred(depth - 1))),
+                _ => Pred::Not(a),
+            };
+        }
+        let col = self.rng.below(3) as usize;
+        let op = self.pick(&["=", "=", "=", "<", "<=", ">", ">=", "<>"]);
+        match self.rng.below(10) {
+            0 => {
+                let lo = self.rng.below(40) as i64;
+                Pred::Between(col, lo, lo + self.rng.below(12) as i64)
+            }
+            1 => Pred::In(
+                col,
+                (0..self.rng.range(1, 4))
+                    .map(|_| self.rng.below(40) as i64)
+                    .collect(),
+            ),
+            2 => Pred::IsNull(self.rng.below(4) as usize, self.rng.chance(0.5)),
+            3 | 4 => {
+                let k = self.pick(&STRINGS);
+                let k = if self.rng.chance(0.3) {
+                    k.to_uppercase()
+                } else {
+                    k.to_string()
+                };
+                Pred::Str { op, k }
+            }
+            _ => Pred::Cmp {
+                col,
+                op,
+                k: self.konst(col),
+                flipped: self.rng.chance(0.2),
+            },
+        }
+    }
+
+    fn filter(&mut self) -> Option<Pred> {
+        self.rng.chance(0.85).then(|| self.pred(2))
+    }
+
+    fn matching(&self, p: &Option<Pred>) -> Vec<Row> {
+        self.cur
+            .rows
+            .values()
+            .filter(|r| p.as_ref().is_none_or(|p| p.eval(r) == Some(true)))
+            .cloned()
+            .collect()
+    }
+
+    /// `ORDER BY` al azar que acaba en `id`, para que el orden sea total.
+    fn order(&mut self) -> Vec<(usize, bool)> {
+        let mut out = Vec::new();
+        for _ in 0..self.rng.below(3) {
+            out.push((self.rng.range(1, 4) as usize, self.rng.chance(0.4)));
+        }
+        out.push((0, self.rng.chance(0.3)));
+        out
+    }
+
+    fn order_sql(order: &[(usize, bool)]) -> String {
+        order
+            .iter()
+            .map(|(c, desc)| format!("{}{}", COLS[*c], if *desc { " desc" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn sort(rows: &mut [Row], order: &[(usize, bool)]) {
+        rows.sort_by(|x, y| {
+            for (c, desc) in order {
+                let o = x.get(*c).cmp(&y.get(*c));
+                if o.is_ne() {
+                    return if *desc { o.reverse() } else { o };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    fn row_of(v: &[Value]) -> Row {
+        let int = |v: &Value| match v {
+            Value::Int(n) => *n,
+            v => panic!("entero: {v:?}"),
+        };
+        Row {
+            id: int(&v[0]),
+            a: int(&v[1]),
+            b: (v[2] != Value::Null).then(|| int(&v[2])),
+            s: match &v[3] {
+                Value::Bytes(b) => String::from_utf8(b.clone()).expect("utf8"),
+                v => panic!("texto: {v:?}"),
+            },
+        }
+    }
+
+    fn select(&mut self) {
+        let p = self.filter();
+        let mut want = self.matching(&p);
+        let mut sql = "select id, a, b, s from t".to_string();
+        if let Some(p) = &p {
+            sql += &format!(" where {}", p.sql());
+        }
+        let ordered = self.rng.chance(0.6);
+        if ordered {
+            let order = self.order();
+            Self::sort(&mut want, &order);
+            sql += &format!(" order by {}", Self::order_sql(&order));
+            if self.rng.chance(0.4) {
+                let (n, off) = (self.rng.below(6) as usize, self.rng.below(4) as usize);
+                want = want.into_iter().skip(off).take(n).collect();
+                sql += &format!(" limit {n} offset {off}");
+            }
+        }
+        let got = match self.run(&sql) {
+            Ok(Outcome::Rows { rows, .. }) => rows,
+            other => self.fail(format!("se esperaban filas: {other:?}")),
+        };
+        let mut got: Vec<Row> = got.iter().map(|r| Self::row_of(r)).collect();
+        if !ordered {
+            got.sort_by_key(|r| r.id);
+        }
+        if got != want {
+            self.fail(format!(
+                "filas distintas\n  motor: {got:?}\n modelo: {want:?}"
+            ));
+        }
+        self.totals.selects += 1;
+        self.totals.rows += want.len() as u64;
+    }
+
+    fn change(&mut self, with_id: bool) -> Change {
+        match self.rng.below(if with_id { 6 } else { 5 }) {
+            0 => Change::AddA(self.rng.below(5) as i64 - 1),
+            1 => Change::SetB(self.rng.chance(0.7).then(|| self.rng.below(7) as i64)),
+            2 => Change::IncB,
+            3 | 4 => Change::SetS(self.pick(&STRINGS)),
+            _ => Change::AddId(self.rng.below(4) as i64 + 1),
+        }
+    }
+
+    fn insert(&mut self) {
+        #[derive(PartialEq)]
+        enum Mode {
+            Plain,
+            Ignore,
+            Replace,
+            OnDup,
+        }
+        let mode = match self.rng.below(8) {
+            0 => Mode::Ignore,
+            1 => Mode::Replace,
+            2 | 3 => Mode::OnDup,
+            _ => Mode::Plain,
+        };
+        let changes: Vec<Change> = if mode == Mode::OnDup {
+            (0..self.rng.range(1, 3))
+                .map(|_| self.change(false))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let n = self.rng.range(1, 4);
+        let mut values = Vec::new();
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            let generated = self.auto.is_some() && self.rng.chance(0.5);
+            let id = if generated {
+                self.auto.as_mut().expect("auto").take()
+            } else {
+                // De vez en cuando, un valor por encima de lo que el contador tiene
+                // reservado.
+                let id = if self.rng.chance(0.04) {
+                    self.rng.range(100, 400) as i64
+                } else {
+                    self.rng.range(1, 40) as i64
+                };
+                if let Some(a) = &mut self.auto {
+                    a.observe(id);
+                }
+                id
+            };
+            let r = Row {
+                id,
+                a: self.rng.below(12) as i64,
+                b: self.rng.chance(0.7).then(|| self.rng.below(7) as i64),
+                s: self.pick(&STRINGS).to_string(),
+            };
+            values.push(format!(
+                "({}, {}, {}, '{}')",
+                if generated {
+                    self.pick(&["null", "0", "default"]).to_string()
+                } else {
+                    r.id.to_string()
+                },
+                r.a,
+                r.b.map_or("null".to_string(), |b| b.to_string()),
+                r.s
+            ));
+            rows.push(r);
+        }
+        let mut sql = format!(
+            "{} into t (id, a, b, s) values {}",
+            match mode {
+                Mode::Replace => "replace",
+                Mode::Ignore => "insert ignore",
+                _ => "insert",
+            },
+            values.join(", ")
+        );
+        if mode == Mode::OnDup {
+            let sets: Vec<String> = changes.iter().map(Change::sql).collect();
+            sql += &format!(" on duplicate key update {}", sets.join(", "));
+        }
+        // El modelo: fila a fila, y si una falla no queda nada.
+        let mut st = self.cur.clone();
+        let mut affected = 0;
+        let mut failed = false;
+        'rows: for r in rows {
+            loop {
+                let Some(other) = st.conflict(&r, None) else {
+                    st.rows.insert(r.id, r);
+                    affected += 1;
+                    break;
+                };
+                match mode {
+                    Mode::Plain => {
+                        failed = true;
+                        break 'rows;
+                    }
+                    Mode::Ignore => break,
+                    Mode::Replace => {
+                        st.rows.remove(&other);
+                        affected += 1;
+                    }
+                    Mode::OnDup => {
+                        let old = st.rows[&other].clone();
+                        let mut new = old.clone();
+                        for c in &changes {
+                            c.apply(&mut new);
+                        }
+                        if new != old {
+                            if st.conflict(&new, Some(other)).is_some() {
+                                failed = true;
+                                break 'rows;
+                            }
+                            st.rows.insert(other, new);
+                            affected += 2;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            self.expect_error(&sql, 1062);
+            self.totals.duplicates += 1;
+        } else {
+            self.expect_done(&sql, affected);
+            self.cur = st;
+            self.settle();
+            self.totals.writes += affected;
+        }
+    }
+
+    /// Filas que toca un `UPDATE` o un `DELETE`, en su orden, y el final de su SQL.
+    fn victims(&mut self, force_order: bool) -> (Vec<Row>, String) {
+        let p = self.filter();
+        let mut rows = self.matching(&p);
+        let mut sql = String::new();
+        if let Some(p) = &p {
+            sql += &format!(" where {}", p.sql());
+        }
+        if force_order || self.rng.chance(0.4) {
+            let order = self.order();
+            Self::sort(&mut rows, &order);
+            sql += &format!(" order by {}", Self::order_sql(&order));
+            if self.rng.chance(0.5) {
+                let n = self.rng.below(5) as usize;
+                rows.truncate(n);
+                sql += &format!(" limit {n}");
+            }
+        }
+        (rows, sql)
+    }
+
+    fn update(&mut self) {
+        let changes: Vec<Change> = (0..self.rng.range(1, 3))
+            .map(|_| self.change(true))
+            .collect();
+        // Si puede chocar con una clave única, el orden de las filas importa: se fija.
+        let (rows, tail) = self.victims(true);
+        let sets: Vec<String> = changes.iter().map(Change::sql).collect();
+        let sql = format!("update t set {}{tail}", sets.join(", "));
+        let mut st = self.cur.clone();
+        let mut affected = 0;
+        let mut failed = false;
+        for old in rows {
+            let mut new = old.clone();
+            for c in &changes {
+                c.apply(&mut new);
+            }
+            if new == old {
+                continue;
+            }
+            if let Some(a) = &mut self.auto {
+                a.observe(new.id);
+            }
+            if st.conflict(&new, Some(old.id)).is_some() {
+                failed = true;
+                break;
+            }
+            st.rows.remove(&old.id);
+            st.rows.insert(new.id, new);
+            affected += 1;
+        }
+        if failed {
+            self.expect_error(&sql, 1062);
+            self.totals.duplicates += 1;
+        } else {
+            self.expect_done(&sql, affected);
+            self.cur = st;
+            self.settle();
+            self.totals.writes += affected;
+        }
+    }
+
+    fn delete(&mut self) {
+        let (rows, tail) = self.victims(false);
+        self.expect_done(&format!("delete from t{tail}"), rows.len() as u64);
+        for r in &rows {
+            self.cur.rows.remove(&r.id);
+        }
+        self.settle();
+        self.totals.writes += rows.len() as u64;
+    }
+
+    fn ddl(&mut self) {
+        if !self.cur.indexes.is_empty() && self.rng.chance(0.4) {
+            let i = self.rng.below(self.cur.indexes.len() as u64) as usize;
+            let name = self.cur.indexes[i].name.clone();
+            self.expect_done(&format!("drop index {name} on t"), 0);
+            self.cur.indexes.remove(i);
+            self.settle();
+            return;
+        }
+        if self.cur.indexes.len() >= 4 {
+            return;
+        }
+        let mut cols: Vec<(usize, bool)> = Vec::new();
+        for _ in 0..self.rng.range(1, 4) {
+            let c = self.rng.below(4) as usize;
+            if !cols.iter().any(|(o, _)| *o == c) {
+                cols.push((c, self.rng.chance(0.3)));
+            }
+        }
+        self.next_index += 1;
+        let idx = Idx {
+            name: format!("ix{}", self.next_index),
+            cols,
+            unique: self.rng.chance(0.35),
+        };
+        let sql = format!(
+            "create {}index {} on t ({})",
+            if idx.unique { "unique " } else { "" },
+            idx.name,
+            Self::order_sql(&idx.cols)
+        );
+        // Un índice único no se crea si ya hay claves repetidas.
+        let mut st = State {
+            rows: BTreeMap::new(),
+            indexes: vec![idx.clone()],
+        };
+        let mut dup = false;
+        for r in self.cur.rows.values() {
+            if st.conflict(r, None).is_some() {
+                dup = true;
+                break;
+            }
+            st.rows.insert(r.id, r.clone());
+        }
+        if dup {
+            self.expect_error(&sql, 1062);
+            self.totals.duplicates += 1;
+        } else {
+            self.expect_done(&sql, 0);
+            self.cur.indexes.push(idx);
+            self.settle();
+            self.totals.indexes += 1;
+        }
+    }
+
+    fn txn(&mut self) {
+        match self.rng.below(6) {
+            0 | 1 if !self.in_txn => {
+                self.expect_done("begin", 0);
+                self.in_txn = true;
+            }
+            0 if self.in_txn => {
+                self.expect_done("commit", 0);
+                self.in_txn = false;
+                self.saves.clear();
+                self.committed = self.cur.clone();
+            }
+            1 if self.in_txn => {
+                self.expect_done("rollback", 0);
+                self.in_txn = false;
+                self.saves.clear();
+                self.cur = self.committed.clone();
+            }
+            2 | 3 if self.in_txn => {
+                let name = self.pick(&["s1", "s2", "s3"]).to_string();
+                self.expect_done(&format!("savepoint {name}"), 0);
+                // Como MySQL: uno con el mismo nombre sustituye al anterior.
+                self.saves.retain(|(n, _)| *n != name);
+                self.saves.push((name, self.cur.clone()));
+            }
+            4 if self.in_txn => {
+                let name = self.pick(&["s1", "s2", "s3"]).to_string();
+                let sql = format!("rollback to {name}");
+                match self.saves.iter().position(|(n, _)| *n == name) {
+                    None => self.expect_error(&sql, 1305),
+                    Some(i) => {
+                        self.expect_done(&sql, 0);
+                        self.cur = self.saves[i].1.clone();
+                        self.saves.truncate(i + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Cierra y vuelve a abrir la base de datos: queda lo confirmado.
+    fn reopen(&mut self) {
+        let engine = self.engine.take().expect("motor");
+        let mut rng = Rng::new(self.rng.next_u64());
+        let (data, dw, wal, control) = engine.into_database().into_store().into_disks();
+        let store = Store::open(cfg(), data, dw, wal, control, rng.fork(), enc(&mut rng)).unwrap();
+        let mut engine = Engine::new(Database::open(store).unwrap());
+        engine.set_now(1_797_502_830_123);
+        self.session = engine.session();
+        self.engine = Some(engine);
+        self.in_txn = false;
+        self.saves.clear();
+        self.cur = self.committed.clone();
+        if let Some(a) = &mut self.auto {
+            a.next = a.reserved + 1;
+        }
+        self.expect_done("use app", 0);
+        self.totals.reopens += 1;
+    }
+
+    fn check_all(&mut self) {
+        let got = match self.run("select id, a, b, s from t") {
+            Ok(Outcome::Rows { rows, .. }) => rows,
+            other => self.fail(format!("se esperaban filas: {other:?}")),
+        };
+        let mut got: Vec<Row> = got.iter().map(|r| Self::row_of(r)).collect();
+        got.sort_by_key(|r| r.id);
+        let want: Vec<Row> = self.cur.rows.values().cloned().collect();
+        if got != want {
+            self.fail(format!(
+                "estado distinto\n  motor: {got:?}\n modelo: {want:?}"
+            ));
+        }
+    }
+
+    fn run_all(mut self) -> Totals {
+        for step in 0..300 {
+            match self.rng.below(100) {
+                0..=34 => self.select(),
+                35..=59 => self.insert(),
+                60..=74 => self.update(),
+                75..=82 => self.delete(),
+                83..=90 => self.ddl(),
+                91..=97 => self.txn(),
+                98 => self.reopen(),
+                _ => self.check_all(),
+            }
+            if step % 50 == 49 {
+                self.check_all();
+            }
+        }
+        if self.in_txn {
+            self.expect_done("commit", 0);
+            self.in_txn = false;
+            self.committed = self.cur.clone();
+        }
+        self.check_all();
+        let db = self.engine.as_mut().expect("motor").database();
+        let txn = db.begin().unwrap();
+        db.verify(txn).unwrap();
+        db.rollback(txn).unwrap();
+        self.totals
+    }
+}
+
+fn run_seed(seed: u64) -> Totals {
+    Sim::new(seed).run_all()
+}
+
+#[test]
+fn exec_sim() {
+    let seeds: Vec<u64> = match std::env::var("KABI_SIM_SEED") {
+        Ok(s) => vec![s.parse().expect("KABI_SIM_SEED numérico")],
+        Err(_) => {
+            let n = std::env::var("KABI_SIM_SEEDS")
+                .map_or(64, |s| s.parse().expect("KABI_SIM_SEEDS numérico"));
+            (0..n).collect()
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let previous_hook = std::panic::take_hook();
+    if seeds.len() > 1 {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
+    let results: Vec<(Totals, Vec<(u64, String)>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let chunk: Vec<u64> = seeds.iter().copied().skip(t).step_by(threads).collect();
+                std::thread::Builder::new()
+                    .stack_size(kabi_sql::expr::STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        let mut total = Totals::default();
+                        let mut failures = Vec::new();
+                        for seed in chunk {
+                            match std::panic::catch_unwind(|| run_seed(seed)) {
+                                Ok(t) => total.add(&t),
+                                Err(e) => {
+                                    let msg = e
+                                        .downcast_ref::<String>()
+                                        .cloned()
+                                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                                        .unwrap_or_default();
+                                    failures.push((seed, msg));
+                                }
+                            }
+                        }
+                        (total, failures)
+                    })
+                    .expect("hilo")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("hilo"))
+            .collect()
+    });
+    std::panic::set_hook(previous_hook);
+    let mut total = Totals::default();
+    let mut failures = Vec::new();
+    for (t, f) in results {
+        total.add(&t);
+        failures.extend(f);
+    }
+    failures.sort();
+    eprintln!("semillas: {}, {total:?}", seeds.len());
+    if let Some((seed, msg)) = failures.first() {
+        let msg: String = msg.chars().take(6000).collect();
+        panic!(
+            "{} de {} semillas fallan; primera: {seed}: {msg}\nrepetir con KABI_SIM_SEED={seed}",
+            failures.len(),
+            seeds.len()
+        );
+    }
+    if seeds.len() >= 32 {
+        assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
+        assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
+    }
+}

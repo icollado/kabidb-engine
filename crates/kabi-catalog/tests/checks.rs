@@ -51,6 +51,8 @@ fn col(name: &str, ty: ColumnType, nullable: bool) -> ColumnSpec {
         ty,
         nullable,
         default: None,
+        auto_increment: false,
+        default_expr: None,
     }
 }
 

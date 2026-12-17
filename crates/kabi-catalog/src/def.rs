@@ -32,6 +32,12 @@ pub struct Column {
     pub missing: Value,
     /// Quitada con `DROP COLUMN`: ni se lee ni se escribe.
     pub dropped: bool,
+    /// `AUTO_INCREMENT`: sin valor (o con `NULL` o 0) toma el siguiente del contador de
+    /// la tabla ([`crate::Database::auto_next`]).
+    pub auto_increment: bool,
+    /// `DEFAULT (expr)` cuando no es una constante (`DEFAULT CURRENT_TIMESTAMP`): la
+    /// capa SQL la evalúa en cada `INSERT`. Con ella, `default` es `None`.
+    pub default_expr: Option<Expr>,
 }
 
 /// Un índice: el primario (en clúster, con la fila entera) o uno secundario.
@@ -243,6 +249,13 @@ impl TableDef {
             .find(|i| i.name.eq_ignore_ascii_case(name))
     }
 
+    /// Posición física de la columna `AUTO_INCREMENT`, si la hay.
+    pub fn auto_column(&self) -> Option<usize> {
+        self.visible()
+            .find(|(_, c)| c.auto_increment)
+            .map(|(i, _)| i)
+    }
+
     /// `true` si la clave primaria es el identificador de fila oculto.
     pub fn hidden_key(&self) -> bool {
         self.primary.columns.is_empty()
@@ -336,12 +349,20 @@ pub(crate) fn records(def: &TableDef) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut w = Vec::new();
         put_str(&mut w, &c.name);
         put_type(&mut w, c.ty);
-        let flags = c.nullable as u8 | (c.dropped as u8) << 1 | (c.default.is_some() as u8) << 2;
+        let flags = c.nullable as u8
+            | (c.dropped as u8) << 1
+            | (c.default.is_some() as u8) << 2
+            | (c.auto_increment as u8) << 3
+            | (c.default_expr.is_some() as u8) << 4;
         w.push(flags);
         if let Some(d) = &c.default {
             put_value(&mut w, d);
         }
         put_value(&mut w, &c.missing);
+        // El árbol va al final del registro, como el de un `CHECK`.
+        if let Some(e) = &c.default_expr {
+            w.extend_from_slice(&kabi_expr::encode(e));
+        }
         out.insert(key(COLUMN, &(pos as u16).to_be_bytes()), w);
     }
     for (primary, i) in
@@ -471,12 +492,22 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
                 let name = r.str()?;
                 let ty = r.ty()?;
                 let flags = r.u8()?;
+                if flags > 31 {
+                    return None;
+                }
                 let default = if flags & 4 != 0 {
                     Some(r.value()?)
                 } else {
                     None
                 };
                 let missing = r.value()?;
+                let default_expr = if flags & 16 != 0 {
+                    let rest = r.buf.get(r.at..)?;
+                    r.at = r.buf.len();
+                    Some(kabi_expr::decode(rest).ok()?)
+                } else {
+                    None
+                };
                 r.end()?;
                 columns.push(Column {
                     name,
@@ -485,6 +516,8 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
                     default,
                     missing,
                     dropped: flags & 2 != 0,
+                    auto_increment: flags & 8 != 0,
+                    default_expr,
                 });
             }
             INDEX => {
@@ -793,6 +826,8 @@ mod tests {
                     default: None,
                     missing: Value::Null,
                     dropped: false,
+                    auto_increment: true,
+                    default_expr: None,
                 },
                 Column {
                     name: "c".into(),
@@ -804,6 +839,8 @@ mod tests {
                     default: Some(Value::Bytes(Vec::new())),
                     missing: Value::Bytes(b"x".to_vec()),
                     dropped: true,
+                    auto_increment: false,
+                    default_expr: None,
                 },
             ],
             primary: Index {

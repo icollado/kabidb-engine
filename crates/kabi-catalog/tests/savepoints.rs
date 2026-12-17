@@ -35,6 +35,8 @@ fn spec() -> TableSpec {
             ty: ColumnType::Int { unsigned: false },
             nullable: false,
             default: None,
+            auto_increment: false,
+            default_expr: None,
         }],
         primary_key: vec![("id".into(), false)],
         indexes: vec![],

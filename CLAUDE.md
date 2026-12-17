@@ -72,6 +72,16 @@ de `kabi-env`.
   ignorarla. Toda forma nueva del árbol entra en `print.rs` (el texto normalizado tiene
   que volver al mismo árbol) y en el generador de `sql_sim`. Un cambio en el
   analizador: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test sql_sim`.
+- Las sentencias se ejecutan con `kabi_sql::Engine::execute`, dentro de un punto de
+  guardado: si fallan se deshacen enteras. Una espera (`Failure::Wait`) deshace la
+  sentencia y quien llama la repite. El acceso por índice (`exec/access.rs`) solo tiene
+  que leer un superconjunto de las filas: el `WHERE` entero se vuelve a evaluar sobre
+  cada una, y un `UPDATE`, un `DELETE` o un `SELECT ... FOR UPDATE` lo evalúan otra vez
+  sobre la última versión de la fila ya bloqueada. Un cambio en la ejecución:
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test exec_sim`.
+- El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
+  (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
+  Nunca debe repetir un valor.
 - Un `CHECK` fiable (`trusted`) se cumple en todas las filas: `verify` trata lo
   contrario como corrupción. Solo lo marca fiable una validación que vea todas las filas
   (`Validate::Now` con el bloqueo exclusivo, o `validate_check` con una instantánea que
