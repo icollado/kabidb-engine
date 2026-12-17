@@ -58,7 +58,7 @@ fn eq(p: &mut P) {
     p.eat_op("=");
 }
 
-fn if_not_exists(p: &mut P) -> Res<bool> {
+pub(crate) fn if_not_exists(p: &mut P) -> Res<bool> {
     if p.eat_kw("IF") {
         p.expect_kw("NOT")?;
         p.expect_kw("EXISTS")?;
@@ -67,7 +67,7 @@ fn if_not_exists(p: &mut P) -> Res<bool> {
     Ok(false)
 }
 
-fn if_exists(p: &mut P) -> Res<bool> {
+pub(crate) fn if_exists(p: &mut P) -> Res<bool> {
     if p.eat_kw("IF") {
         p.expect_kw("EXISTS")?;
         return Ok(true);
@@ -79,6 +79,8 @@ pub(crate) fn create(p: &mut P) -> Res<Statement> {
     p.bump();
     let w = word(p).unwrap_or_default();
     match w.as_str() {
+        "USER" => super::acl::create(p, false),
+        "ROLE" => super::acl::create(p, true),
         "DATABASE" | "SCHEMA" => {
             p.bump();
             let if_not_exists = if_not_exists(p)?;
@@ -840,6 +842,8 @@ pub(crate) fn drop(p: &mut P) -> Res<Statement> {
             p.bump();
             Ok(Statement::Deallocate(name(p)?))
         }
+        "USER" => super::acl::drop(p, false),
+        "ROLE" => super::acl::drop(p, true),
         "DATABASE" | "SCHEMA" => {
             p.bump();
             let if_exists = if_exists(p)?;
@@ -886,6 +890,9 @@ pub(crate) fn drop(p: &mut P) -> Res<Statement> {
 
 pub(crate) fn alter(p: &mut P) -> Res<Statement> {
     p.bump();
+    if p.is_kw("USER") {
+        return super::acl::alter(p);
+    }
     if !p.eat_kw("TABLE") {
         let w = word(p).unwrap_or_default();
         return Err(unsupported(p, &format!("ALTER {w}")));

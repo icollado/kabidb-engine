@@ -108,6 +108,13 @@ de `kabi-env`.
   recibida reserva memoria antes de comprobar que sus bytes están. Cada mensaje tiene
   `encode` y `decode`, y entra en `wire_sim`. Un cambio en el códec:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-wire --test wire_sim`.
+- Permisos (`exec/auth.rs`): una tabla solo se abre con `bind::table_of`, que pide el
+  permiso que la sentencia necesita; código nuevo que llegue a una tabla por otro camino
+  (el DDL lo hace por nombre) tiene que llamar antes a `auth::need_table` o
+  `auth::need_schema`. Sin ningún permiso sobre una tabla el error es el de tabla
+  inexistente (1146), nunca uno que revele que existe. Una contraseña no se guarda, no
+  se imprime (`ast::Secret`) ni se registra; se compara en tiempo constante, y un usuario
+  que no existe cuesta lo mismo que uno que sí.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

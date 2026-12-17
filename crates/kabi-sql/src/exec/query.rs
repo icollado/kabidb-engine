@@ -22,7 +22,7 @@ use crate::ast::{
     AggFunc, Expr, Ext, JoinKind, JoinOn, Lock, LockWait, OrderItem, PlainExpr, Query, Select,
     SelectItem, SetExpr, TableRef,
 };
-use kabi_catalog::{Database, DbError, Rows, TableDef, TableStats};
+use kabi_catalog::{Database, DbError, Rows, TableDef, TableStats, privs};
 use kabi_env::Disk;
 use kabi_expr::{BinOp, CastType, Ctx, Func, Lit, Schema, Ty, Typed, UnOp};
 use kabi_txn::TxnId;
@@ -869,7 +869,8 @@ impl<D: Disk> Q<'_, '_, D> {
 
     /// Tabla de `information_schema`: sus filas salen del catálogo al planificar.
     fn catalog(&mut self, name: &crate::ast::ObjectName, alias: &Option<String>) -> Run<Plan> {
-        let Some((cols, rows)) = super::show::info_table(self.db, self.txn, &name.name)? else {
+        let Some((cols, rows)) = super::show::info_table(self.db, self.cx, self.txn, &name.name)?
+        else {
             // `ER_UNKNOWN_TABLE`.
             return Err(fail(
                 1109,
@@ -905,7 +906,7 @@ impl<D: Disk> Q<'_, '_, D> {
         {
             return self.catalog(name, alias);
         }
-        let (schema, d) = bind::table_of(self.db, self.cx, self.txn, name)?;
+        let (schema, d) = bind::table_of(self.db, self.cx, self.txn, name, privs::SELECT)?;
         let stats = self.db.table_stats(self.txn, &d)?;
         let scope = Scope::new(&schema, &d, alias);
         let label = alias.clone().unwrap_or_else(|| d.name.clone());

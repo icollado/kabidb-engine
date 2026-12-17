@@ -88,7 +88,13 @@ struct State {
     indexes: Vec<Idx>,
     /// Segunda tabla, `u (k, r, g)`: `r` apunta a un `id` de `t`, o es `NULL`.
     other: BTreeMap<i64, (Option<i64>, i64)>,
+    /// Permisos de la cuenta `otra` sobre `t`: un bit por cada uno de [`PRIVS`].
+    acl: u8,
 }
+
+/// Permisos de tabla que la simulación concede y quita.
+const PRIVS: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
+const OTHER_PASSWORD: &str = "la de la otra cuenta";
 
 impl State {
     /// Fila que choca con `row` en la clave primaria o en un índice único, mirados en
@@ -298,6 +304,9 @@ struct Totals {
     plans: u64,
     prepared: u64,
     catalog: u64,
+    grants: u64,
+    allowed: u64,
+    denied: u64,
 }
 
 impl Totals {
@@ -314,6 +323,9 @@ impl Totals {
         self.plans += o.plans;
         self.prepared += o.prepared;
         self.catalog += o.catalog;
+        self.grants += o.grants;
+        self.allowed += o.allowed;
+        self.denied += o.denied;
     }
 }
 
@@ -351,6 +363,8 @@ impl Sim {
         .unwrap();
         let mut engine = Engine::new(Database::create(store).unwrap());
         engine.set_now(1_797_502_830_123);
+        engine.set_password_iterations(1);
+        engine.set_entropy(Entropy::seeded(store_rng.fork()));
         let session = engine.session();
         let auto = rng.chance(0.5).then_some(Auto {
             next: 1,
@@ -387,6 +401,10 @@ impl Sim {
         let key = if sim.rng.chance(0.5) { ", key (r)" } else { "" };
         sim.expect_done(
             &format!("create table u (k int primary key, r int, g int not null{key})"),
+            0,
+        );
+        sim.expect_done(
+            &format!("create user otra identified by '{OTHER_PASSWORD}'"),
             0,
         );
         sim
@@ -844,6 +862,7 @@ impl Sim {
             rows: BTreeMap::new(),
             indexes: vec![idx.clone()],
             other: BTreeMap::new(),
+            acl: 0,
         };
         let mut dup = false;
         for r in self.cur.rows.values() {
@@ -913,6 +932,8 @@ impl Sim {
         let store = Store::open(cfg(), data, dw, wal, control, rng.fork(), enc(&mut rng)).unwrap();
         let mut engine = Engine::new(Database::open(store).unwrap());
         engine.set_now(1_797_502_830_123);
+        engine.set_password_iterations(1);
+        engine.set_entropy(Entropy::seeded(rng.fork()));
         self.session = engine.session();
         self.engine = Some(engine);
         self.in_txn = false;
@@ -1020,6 +1041,104 @@ impl Sim {
         self.expect_done(&format!("set foreign_key_checks = {on}"), 0);
         self.expect_ints("select @@foreign_key_checks", vec![vec![Some(on as i64)]]);
         self.totals.catalog += 1;
+    }
+
+    /// Concede o quita permisos sobre `t` a la otra cuenta. Dentro de una transacción
+    /// se deshacen con ella.
+    fn grant(&mut self) {
+        let bits = self.rng.range(1, 16) as u8;
+        let list: Vec<&str> = (0..4)
+            .filter(|i| bits & (1 << i) != 0)
+            .map(|i| PRIVS[i])
+            .collect();
+        let list = list.join(", ");
+        if self.rng.chance(0.6) {
+            self.expect_done(&format!("grant {list} on app.t to otra"), 0);
+            self.cur.acl |= bits;
+        } else if self.cur.acl == 0 {
+            // No tiene nada en ese nivel.
+            self.expect_error(&format!("revoke {list} on app.t from otra"), 1141);
+        } else {
+            self.expect_done(&format!("revoke {list} on app.t from otra"), 0);
+            self.cur.acl &= !bits;
+        }
+        self.totals.grants += 1;
+        self.settle();
+    }
+
+    /// La otra cuenta entra y prueba cada cosa: tiene que poder exactamente lo que el
+    /// modelo dice. Sin ningún permiso, la tabla no existe para ella (1146); con alguno
+    /// pero no el que hace falta, es un error de permiso (1142).
+    fn as_other(&mut self) {
+        // Ve lo confirmado; con una transacción abierta podría tener que esperarla.
+        if self.in_txn {
+            return;
+        }
+        let acl = self.committed.acl;
+        let rows = self.committed.rows.len() as i64;
+        let engine = self.engine.as_mut().expect("motor");
+        let mut other = match engine.authenticate("otra", "localhost", OTHER_PASSWORD) {
+            Ok(s) => s,
+            Err(e) => self.fail(format!("la otra cuenta no entra: {e}")),
+        };
+        let has = |bit: usize| acl & (1 << bit) != 0;
+        let refused = if acl == 0 { 1146 } else { 1142 };
+        // Cada sentencia, con los permisos que necesita y lo que da si los tiene.
+        let checks: [(&str, bool, Option<i64>); 6] = [
+            ("select count(*) from app.t", has(0), Some(rows)),
+            (
+                "delete from app.t where id < -1000000",
+                has(3) && has(0),
+                None,
+            ),
+            (
+                "update app.t set a = a where id < -1000000",
+                has(2) && has(0),
+                None,
+            ),
+            (
+                "insert into app.t (id, a) select id, a from app.t where id < -1000000",
+                has(1) && has(0),
+                None,
+            ),
+            (
+                "select count(*) from app.t x join app.t y on y.id = x.id",
+                has(0),
+                Some(rows),
+            ),
+            ("explain select * from app.t", has(0), None),
+        ];
+        for (sql, allowed, count) in checks {
+            self.log.push(format!("-- otra: {sql}"));
+            let engine = self.engine.as_mut().expect("motor");
+            let got = engine.execute(&mut other, sql, &[]);
+            let ok = match (&got, allowed) {
+                (Ok(Outcome::Rows { rows, .. }), true) => match count {
+                    Some(n) => rows.len() == 1 && rows[0][0] == Value::Int(n),
+                    None => true,
+                },
+                (Ok(Outcome::Done { affected: 0 }), true) => count.is_none(),
+                (Err(Failure::Error(e)), false) => e.code == refused,
+                _ => false,
+            };
+            if !ok {
+                self.fail(format!(
+                    "la otra cuenta, con permisos {acl:04b}: {sql} da {got:?}"
+                ));
+            }
+            if allowed {
+                self.totals.allowed += 1;
+            } else {
+                self.totals.denied += 1;
+            }
+        }
+        // La otra tabla nunca existe para ella.
+        let engine = self.engine.as_mut().expect("motor");
+        match engine.execute(&mut other, "select * from app.u", &[]) {
+            Err(Failure::Error(e)) if e.code == 1146 => {}
+            got => self.fail(format!("la otra cuenta ve `u`: {got:?}")),
+        }
+        self.engine.as_mut().expect("motor").close(other);
     }
 
     /// `ANALYZE TABLE`: desde aquí el optimizador decide con estadísticas, que se
@@ -1266,7 +1385,9 @@ impl Sim {
 
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
-            match self.rng.below(126) {
+            match self.rng.below(132) {
+                126..=128 => self.grant(),
+                129..=131 => self.as_other(),
                 124..=125 => self.catalog(),
                 120..=123 => self.analyze(),
                 100..=107 => self.write_other(),
@@ -1370,6 +1491,7 @@ fn exec_sim() {
         assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
         assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
         assert!(total.queries > 0 && total.analyzes > 0 && total.plans > 0);
+        assert!(total.grants > 0 && total.allowed > 0 && total.denied > 0);
         assert!(total.prepared > 0 && total.catalog > 0);
     }
 }

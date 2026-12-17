@@ -12,7 +12,8 @@ mod parse;
 mod print;
 
 pub use exec::{
-    Engine, ExecError, ExecStats, Failure, MAX_PREPARED, Notice, Outcome, ResultColumn, Session,
+    DEFAULT_LOCK_MINUTES, DEFAULT_MAX_FAILURES, Engine, ExecError, ExecStats, Failure,
+    KDF_ITERATIONS, MAX_PREPARED, MIN_PASSWORD, Notice, Outcome, ResultColumn, Session,
 };
 pub use kabi_expr as expr;
 pub use parse::{

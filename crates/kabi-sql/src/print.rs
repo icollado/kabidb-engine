@@ -580,6 +580,8 @@ impl Display for Show {
             }
             Show::Warnings => f.write_str("SHOW WARNINGS"),
             Show::RecycleBin => f.write_str("SHOW RECYCLEBIN"),
+            Show::Grants(None) => f.write_str("SHOW GRANTS"),
+            Show::Grants(Some(a)) => write!(f, "SHOW GRANTS FOR {a}"),
         }
     }
 }
@@ -778,6 +780,82 @@ impl Display for Statement {
                     write!(f, "{t} {}", if *write { "WRITE" } else { "READ" })
                 })
             }
+            Statement::CreateUser {
+                role,
+                if_not_exists,
+                users,
+                options,
+            } => {
+                f.write_str(if *role {
+                    "CREATE ROLE "
+                } else {
+                    "CREATE USER "
+                })?;
+                if *if_not_exists {
+                    f.write_str("IF NOT EXISTS ")?;
+                }
+                join(f, users, ", ", |f, u| write!(f, "{u}"))?;
+                write!(f, "{options}")
+            }
+            Statement::AlterUser {
+                if_exists,
+                users,
+                options,
+            } => {
+                f.write_str("ALTER USER ")?;
+                if *if_exists {
+                    f.write_str("IF EXISTS ")?;
+                }
+                join(f, users, ", ", |f, u| write!(f, "{u}"))?;
+                write!(f, "{options}")
+            }
+            Statement::DropUser {
+                role,
+                if_exists,
+                users,
+            } => {
+                f.write_str(if *role { "DROP ROLE " } else { "DROP USER " })?;
+                if *if_exists {
+                    f.write_str("IF EXISTS ")?;
+                }
+                join(f, users, ", ", |f, u| write!(f, "{u}"))
+            }
+            Statement::SetPassword { user, .. } => {
+                f.write_str("SET PASSWORD ")?;
+                if let Some(u) = user {
+                    write!(f, "FOR {u} ")?;
+                }
+                f.write_str("= '***'")
+            }
+            Statement::Grant { privs, level, to } => {
+                f.write_str("GRANT ")?;
+                join(f, privs, ", ", |f, x| write!(f, "{x}"))?;
+                write!(f, " ON {level} TO ")?;
+                join(f, to, ", ", |f, u| write!(f, "{u}"))
+            }
+            Statement::Revoke { privs, level, from } => {
+                f.write_str("REVOKE ")?;
+                join(f, privs, ", ", |f, x| write!(f, "{x}"))?;
+                write!(f, " ON {level} FROM ")?;
+                join(f, from, ", ", |f, u| write!(f, "{u}"))
+            }
+            Statement::GrantRole { roles, to } => {
+                f.write_str("GRANT ")?;
+                join(f, roles, ", ", |f, u| write!(f, "{u}"))?;
+                f.write_str(" TO ")?;
+                join(f, to, ", ", |f, u| write!(f, "{u}"))
+            }
+            Statement::RevokeRole { roles, from } => {
+                f.write_str("REVOKE ")?;
+                join(f, roles, ", ", |f, u| write!(f, "{u}"))?;
+                f.write_str(" FROM ")?;
+                join(f, from, ", ", |f, u| write!(f, "{u}"))
+            }
+            Statement::SetRole(roles) => write!(f, "SET ROLE {roles}"),
+            Statement::SetDefaultRole { roles, to } => {
+                write!(f, "SET DEFAULT ROLE {roles} TO ")?;
+                join(f, to, ", ", |f, u| write!(f, "{u}"))
+            }
             Statement::Prepare { name, from } => {
                 named(f, "PREPARE ", name)?;
                 f.write_str(" FROM ")?;
@@ -861,4 +939,90 @@ pub fn digest_text(s: &Statement) -> String {
 pub fn digest(s: &Statement) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, digest_text(s).as_bytes());
     d.as_ref().try_into().expect("SHA-256 da 32 bytes")
+}
+
+impl Display for AccountName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        quote(f, &self.user)?;
+        f.write_char('@')?;
+        quote(f, &self.host)
+    }
+}
+
+/// La contraseña nunca sale en el texto normalizado.
+impl Display for UserSpec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)?;
+        if self.password.is_some() {
+            f.write_str(" IDENTIFIED BY '***'")?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for UserOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.lock {
+            Some(true) => f.write_str(" ACCOUNT LOCK")?,
+            Some(false) => f.write_str(" ACCOUNT UNLOCK")?,
+            None => {}
+        }
+        if let Some(n) = self.max_failures {
+            write!(f, " FAILED_LOGIN_ATTEMPTS {n}")?;
+        }
+        match self.lock_days {
+            Some(Some(n)) => write!(f, " PASSWORD_LOCK_TIME {n}")?,
+            Some(None) => f.write_str(" PASSWORD_LOCK_TIME UNBOUNDED")?,
+            None => {}
+        }
+        if self.expire {
+            f.write_str(" PASSWORD EXPIRE")?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for Privilege {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Privilege::All => "ALL",
+            Privilege::Select => "SELECT",
+            Privilege::Insert => "INSERT",
+            Privilege::Update => "UPDATE",
+            Privilege::Delete => "DELETE",
+            Privilege::Create => "CREATE",
+            Privilege::Drop => "DROP",
+            Privilege::Alter => "ALTER",
+            Privilege::Index => "INDEX",
+            Privilege::References => "REFERENCES",
+            Privilege::CreateUser => "CREATE USER",
+            Privilege::GrantOption => "GRANT OPTION",
+            Privilege::Usage => "USAGE",
+        })
+    }
+}
+
+impl Display for GrantLevel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            GrantLevel::Global => f.write_str("*.*"),
+            GrantLevel::CurrentSchema => f.write_str("*"),
+            GrantLevel::Schema(s) => {
+                ident(f, s)?;
+                f.write_str(".*")
+            }
+            GrantLevel::Table(t) => write!(f, "{t}"),
+        }
+    }
+}
+
+impl Display for RoleSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            RoleSet::Default => f.write_str("DEFAULT"),
+            RoleSet::None => f.write_str("NONE"),
+            RoleSet::All => f.write_str("ALL"),
+            RoleSet::Roles(roles) => join(f, roles, ", ", |f, u| write!(f, "{u}")),
+        }
+    }
 }

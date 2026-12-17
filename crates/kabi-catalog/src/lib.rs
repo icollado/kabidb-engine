@@ -38,6 +38,7 @@ pub use db::{
     PurgeState, PurgeStatus, Result, Rows, STATS_BUCKETS, STATS_PREFIX, TableSpec, TableStats,
     Validate, VerifyReport, stats_key,
 };
+pub use db::{Account, Level, LoginState, MAX_HOST, MAX_USER, Password, Who, privs};
 pub use def::{Check, Column, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef};
 pub use export::{
     Edition, Engine, Export, ExportOptions, Pack, Target, export_table, export_tables,

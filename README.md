@@ -70,6 +70,12 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - `foreign_key_checks = 0` no comprueba las claves foráneas, pero marca como no
 >   fiables las de la tabla escrita y las que apuntan a ella, hasta que se validan
 >   (`ALTER TABLE ... VALIDATE CONSTRAINT`). MySQL no deja rastro.
+> - Cuentas, roles y permisos: `CREATE USER`, `ALTER USER`, `DROP USER`, `SET PASSWORD`,
+>   `GRANT` y `REVOKE` en tres niveles (global, esquema y tabla), roles con
+>   `SET ROLE` y `SET DEFAULT ROLE`, y `SHOW GRANTS`. Una cuenta nueva no puede nada, y
+>   sin ningún permiso sobre una tabla el error es el de tabla inexistente. La
+>   contraseña se guarda derivada (PBKDF2-HMAC-SHA-512 con sal), y cinco fallos
+>   seguidos bloquean la cuenta quince minutos.
 > - Mensajes del protocolo de cliente de MySQL (`kabi-wire`): paquetes, saludo,
 >   respuestas `OK`, `ERR` y `EOF`, definiciones de columna, filas de texto y binarias, y
 >   las órdenes (`COM_QUERY`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`...). Aún sin
@@ -309,6 +315,8 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
   con y sin estadísticas, y con estadísticas viejas: el orden de las tablas, el índice
   o el hash join que elija el optimizador no pueden cambiar el resultado. `EXPLAIN` y
   `EXPLAIN ANALYZE` de esas consultas tampoco;
+- una segunda cuenta recibe y pierde permisos al azar, y entra a probarlos: puede
+  exactamente lo que el modelo dice, y lo demás da el error de permiso que toca;
 - las consultas se repiten preparadas (`PREPARE` y `EXECUTE`) y dan las mismas filas;
   `information_schema` cuenta los mismos índices y columnas que el modelo;
 - el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.

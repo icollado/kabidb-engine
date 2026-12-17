@@ -17,7 +17,7 @@ kabi-env.workspace = true
 kabi-txn.workspace = true
 kabi-catalog.workspace = true
 kabi-expr.workspace = true
+kabi-storage.workspace = true
 
 [dev-dependencies]
-kabi-storage.workspace = true
 kabi-sim.workspace = true

@@ -110,7 +110,11 @@ pub(crate) fn session_func(cx: &Cx<'_>, func: Func, args: Vec<PlainExpr>) -> Run
             Some(s) => PlainExpr::Lit(Lit::Str(s.clone())),
             None => PlainExpr::Lit(Lit::Null),
         },
-        Func::User | Func::CurrentUser => PlainExpr::Lit(Lit::Str(cx.s.user.clone())),
+        Func::User => PlainExpr::Lit(Lit::Str(cx.s.user.clone())),
+        Func::CurrentUser => {
+            let (user, host) = &cx.s.account;
+            PlainExpr::Lit(Lit::Str(format!("{user}@{host}")))
+        }
         Func::ConnectionId => lit(&Value::UInt(cx.s.id))?,
         Func::LastInsertId if args.is_empty() => lit(&Value::UInt(cx.s.last_insert_id))?,
         f if !f.is_deterministic() => return Err(pending(f.name())),
@@ -158,19 +162,23 @@ pub(crate) fn typed(cx: &Cx<'_>, e: &Expr, scope: Option<&Scope>) -> Run<Typed> 
     bind_plain(&lower(cx, e, scope)?, scope)
 }
 
-/// Tabla con ese nombre y su esquema. Como MySQL: si falta el esquema, el error es el
+/// Tabla con ese nombre y su esquema, si la sesión tiene los permisos `need` sobre
+/// ella (cero: alguno). Es la única puerta a una tabla. Como MySQL: si falta el esquema, el error es el
 /// del esquema (1049), no el de la tabla.
 pub(crate) fn table_of<D: Disk>(
     db: &mut Database<D>,
     cx: &Cx<'_>,
     txn: TxnId,
     name: &ObjectName,
+    need: u16,
 ) -> Run<(String, Arc<TableDef>)> {
     let schema = cx.schema_of(&name.schema)?;
     if schema.eq_ignore_ascii_case(super::show::INFO) {
         // `ER_DBACCESS_DENIED_ERROR`: solo se puede consultar.
         return Err(fail(1044, "information_schema es de solo lectura"));
     }
+    // Antes de mirar si existe: sin permisos sobre ella, no se sabe.
+    super::auth::need_table(db, cx, txn, &schema, &name.name, need)?;
     let d = match db.table(txn, &schema, &name.name) {
         Err(DbError::NoSuchTable)
             if !db

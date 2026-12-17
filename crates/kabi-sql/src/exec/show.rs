@@ -1,11 +1,11 @@
 //! `SHOW` e `information_schema`: el catálogo visto desde SQL. Ver "Diseño del hito
 //! 6e". Todo sale del catálogo que ve la transacción.
 
-use super::{Cx, ResultColumn, Run, bind, fail, vars};
+use super::{Cx, ResultColumn, Run, auth, bind, fail, vars};
 use crate::ast::{Show, VarScope};
 use kabi_catalog::{
     Database, Engine, ExportOptions, FkAction, Index, TableDef, TableStats, Target,
-    export_with_parents,
+    export_with_parents, privs,
 };
 use kabi_env::Disk;
 use kabi_expr::{Coercibility, Ty};
@@ -53,11 +53,24 @@ fn matches(pattern: &Option<String>, text: &str) -> bool {
     pattern.as_deref().is_none_or(|p| like(p, text))
 }
 
-/// Todas las tablas que ve `txn`, por esquema y nombre.
-fn defs<D: Disk>(db: &mut Database<D>, txn: TxnId) -> Run<Vec<Arc<TableDef>>> {
+/// Las tablas sobre las que la sesión tiene algún permiso, por esquema y nombre.
+fn defs<D: Disk>(db: &mut Database<D>, cx: &Cx<'_>, txn: TxnId) -> Run<Vec<Arc<TableDef>>> {
     let mut out = Vec::new();
     for (schema, name) in db.tables(txn)? {
-        out.push(db.table(txn, &schema, &name)?);
+        if auth::have(db, cx, txn, Some(&schema), Some(&name))? & privs::ALL != 0 {
+            out.push(db.table(txn, &schema, &name)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Los esquemas en los que la sesión tiene algún permiso.
+fn schemas<D: Disk>(db: &mut Database<D>, cx: &Cx<'_>, txn: TxnId) -> Run<Vec<String>> {
+    let mut out = Vec::new();
+    for schema in db.schemas(txn)? {
+        if auth::sees_schema(db, cx, txn, &schema)? {
+            out.push(schema);
+        }
     }
     Ok(out)
 }
@@ -312,6 +325,7 @@ pub(crate) type InfoTable = (Vec<(String, ColumnType)>, Vec<Row>);
 /// Columnas y filas de la tabla `name` de `information_schema`; `None` si no existe.
 pub(crate) fn info_table<D: Disk>(
     db: &mut Database<D>,
+    cx: &Cx<'_>,
     txn: TxnId,
     name: &str,
 ) -> Run<Option<InfoTable>> {
@@ -320,7 +334,7 @@ pub(crate) fn info_table<D: Disk>(
     let mut rows: Vec<Row> = Vec::new();
     let shape = match name.to_ascii_uppercase().as_str() {
         "SCHEMATA" => {
-            let mut names = db.schemas(txn)?;
+            let mut names = schemas(db, cx, txn)?;
             names.push(INFO.to_string());
             names.sort();
             for schema in names {
@@ -334,7 +348,7 @@ pub(crate) fn info_table<D: Disk>(
             SCHEMATA
         }
         "TABLES" => {
-            for d in defs(db, txn)? {
+            for d in defs(db, cx, txn)? {
                 let stats = db.table_stats(txn, &d)?;
                 rows.push(vec![
                     def(),
@@ -349,7 +363,7 @@ pub(crate) fn info_table<D: Disk>(
             TABLES
         }
         "COLUMNS" => {
-            for d in defs(db, txn)? {
+            for d in defs(db, cx, txn)? {
                 for (i, c) in columns(&d).into_iter().enumerate() {
                     use ColumnType::*;
                     let (data, full) = type_name(c.ty);
@@ -398,7 +412,7 @@ pub(crate) fn info_table<D: Disk>(
             COLUMNS
         }
         "STATISTICS" => {
-            for d in defs(db, txn)? {
+            for d in defs(db, cx, txn)? {
                 let stats = db.table_stats(txn, &d)?;
                 for (idx, primary) in indexes(&d) {
                     for (seq, (phys, desc)) in idx.columns.iter().enumerate() {
@@ -423,7 +437,7 @@ pub(crate) fn info_table<D: Disk>(
             STATISTICS
         }
         "TABLE_CONSTRAINTS" => {
-            for d in defs(db, txn)? {
+            for d in defs(db, cx, txn)? {
                 let mut add = |name: &str, kind: &str, enforced: bool| {
                     rows.push(vec![
                         def(),
@@ -452,7 +466,7 @@ pub(crate) fn info_table<D: Disk>(
             TABLE_CONSTRAINTS
         }
         "KEY_COLUMN_USAGE" => {
-            let all = defs(db, txn)?;
+            let all = defs(db, cx, txn)?;
             for d in &all {
                 for (idx, primary) in indexes(d) {
                     if !(primary || idx.unique) {
@@ -503,7 +517,7 @@ pub(crate) fn info_table<D: Disk>(
             KEY_COLUMN_USAGE
         }
         "REFERENTIAL_CONSTRAINTS" => {
-            let all = defs(db, txn)?;
+            let all = defs(db, cx, txn)?;
             for d in &all {
                 for f in &d.foreign_keys {
                     let Some(p) = all.iter().find(|p| p.id == f.parent) else {
@@ -527,7 +541,7 @@ pub(crate) fn info_table<D: Disk>(
             REFERENTIAL_CONSTRAINTS
         }
         "CHECK_CONSTRAINTS" => {
-            for d in defs(db, txn)? {
+            for d in defs(db, cx, txn)? {
                 for c in &d.checks {
                     rows.push(vec![
                         def(),
@@ -588,7 +602,7 @@ pub(crate) fn show<D: Disk>(
 ) -> Run<(Vec<ResultColumn>, Vec<Row>)> {
     Ok(match what {
         Show::Databases { like: pattern } => {
-            let mut names = db.schemas(txn)?;
+            let mut names = schemas(db, cx, txn)?;
             names.push(INFO.to_string());
             names.sort();
             let rows = names
@@ -603,21 +617,21 @@ pub(crate) fn show<D: Disk>(
             like: pattern,
         } => {
             let schema = cx.schema_of(schema)?;
-            if !db.schemas(txn)?.contains(&schema) {
+            // Un esquema que no se ve es un esquema que no existe.
+            if !schemas(db, cx, txn)?.contains(&schema) {
                 // `ER_BAD_DB_ERROR`.
                 return Err(fail(1049, format!("esquema desconocido '{schema}'")));
             }
-            let rows = db
-                .tables(txn)?
+            let rows = defs(db, cx, txn)?
                 .into_iter()
-                .filter(|(sch, name)| *sch == schema && matches(pattern, name))
-                .map(|(_, name)| vec![s(name)])
+                .filter(|d| d.schema == schema && matches(pattern, &d.name))
+                .map(|d| vec![s(d.name.clone())])
                 .collect();
             let title = format!("Tables_in_{schema}");
             result(&[title.as_str()], rows)
         }
         Show::Columns(t) => {
-            let (_, d) = bind::table_of(db, cx, txn, t)?;
+            let (_, d) = bind::table_of(db, cx, txn, t, 0)?;
             let rows = columns(&d)
                 .into_iter()
                 .map(|c| {
@@ -634,7 +648,7 @@ pub(crate) fn show<D: Disk>(
             result(&["Field", "Type", "Null", "Key", "Default", "Extra"], rows)
         }
         Show::Index(t) => {
-            let (_, d) = bind::table_of(db, cx, txn, t)?;
+            let (_, d) = bind::table_of(db, cx, txn, t, 0)?;
             let stats = db.table_stats(txn, &d)?;
             let mut rows = Vec::new();
             for (idx, primary) in indexes(&d) {
@@ -681,8 +695,8 @@ pub(crate) fn show<D: Disk>(
             )
         }
         Show::CreateTable(t) => {
-            let (_, d) = bind::table_of(db, cx, txn, t)?;
-            let all = defs(db, txn)?;
+            let (_, d) = bind::table_of(db, cx, txn, t, 0)?;
+            let all = defs(db, cx, txn)?;
             let opts = ExportOptions {
                 qualify: false,
                 ..ExportOptions::default()
@@ -717,12 +731,15 @@ pub(crate) fn show<D: Disk>(
                     .collect();
             result(&["Level", "Code#", "Message"], rows)
         }
+        Show::Grants(whom) => auth::show_grants(db, cx, txn, whom)?,
         Show::RecycleBin => {
-            let rows = db
-                .recycle_bin(txn)?
-                .into_iter()
-                .map(|e| vec![s(e.schema), s(e.name), Value::Int(e.seq as i64)])
-                .collect();
+            // Lo que se puede recuperar o purgar: hace falta `DROP` en su esquema.
+            let mut rows = Vec::new();
+            for e in db.recycle_bin(txn)? {
+                if auth::have(db, cx, txn, Some(&e.schema), None)? & privs::DROP != 0 {
+                    rows.push(vec![s(e.schema), s(e.name), Value::Int(e.seq as i64)]);
+                }
+            }
             result(&["Schema", "Table", "Dropped#"], rows)
         }
     })

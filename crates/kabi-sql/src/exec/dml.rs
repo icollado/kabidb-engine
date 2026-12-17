@@ -5,10 +5,10 @@ use super::bind::{Scope, bind_plain, lower, typed};
 use super::query::{count, query};
 use super::{Cx, Outcome, Run, fail};
 use crate::ast::{
-    Assigned, Assignment, Delete, Expr, Insert, InsertSource, ObjectName, OrderItem, PlainExpr,
-    Update,
+    Assigned, Assignment, Delete, Expr, Ext, Insert, InsertSource, ObjectName, OrderItem,
+    PlainExpr, Update,
 };
-use kabi_catalog::{Column, Database, DbError, Index, Rows, TableDef};
+use kabi_catalog::{Column, Database, DbError, Index, Rows, TableDef, privs};
 use kabi_env::Disk;
 use kabi_expr::{Ctx, Ty, Typed};
 use kabi_txn::TxnId;
@@ -27,8 +27,9 @@ fn target<D: Disk>(
     txn: TxnId,
     name: &ObjectName,
     alias: &Option<String>,
+    need: u16,
 ) -> Run<Target> {
-    let (schema, d) = super::bind::table_of(db, cx, txn, name)?;
+    let (schema, d) = super::bind::table_of(db, cx, txn, name, need)?;
     let scope = Scope::new(&schema, &d, alias);
     Ok(Target { d, scope })
 }
@@ -283,7 +284,15 @@ pub(crate) fn insert<D: Disk>(
     txn: TxnId,
     i: &Insert,
 ) -> Run<Outcome> {
-    let t = target(db, cx, txn, &i.table, &None)?;
+    // `REPLACE` borra y `ON DUPLICATE KEY UPDATE` cambia.
+    let mut need = privs::INSERT;
+    if i.replace {
+        need |= privs::DELETE;
+    }
+    if !i.on_duplicate.is_empty() {
+        need |= privs::UPDATE;
+    }
+    let t = target(db, cx, txn, &i.table, &None, need)?;
     let d = &t.d;
     let cols: Vec<&Column> = d.visible().map(|(_, c)| c).collect();
     // Posición visible de cada columna de la lista.
@@ -474,7 +483,15 @@ pub(crate) fn update<D: Disk>(
     txn: TxnId,
     u: &Update,
 ) -> Run<Outcome> {
-    let t = target(db, cx, txn, &u.table, &u.alias)?;
+    // Leer columnas (en el `WHERE`, el orden o los valores) pide además `SELECT`.
+    let reads = u.filter.is_some()
+        || !u.order_by.is_empty()
+        || u.set.iter().any(|a| match &a.value {
+            Assigned::Default => false,
+            Assigned::Expr(e) => !matches!(e, Expr::Lit(_) | Expr::Ext(Ext::Param(_))),
+        });
+    let need = privs::UPDATE | if reads { privs::SELECT } else { 0 };
+    let t = target(db, cx, txn, &u.table, &u.alias, need)?;
     let f = filter(cx, &u.filter, Some(&t.scope))?;
     let sets = bind_sets(cx, &t.scope, &u.set)?;
     let mut ev = cx.eval(true);
@@ -519,7 +536,9 @@ pub(crate) fn delete<D: Disk>(
     txn: TxnId,
     del: &Delete,
 ) -> Run<Outcome> {
-    let t = target(db, cx, txn, &del.table, &del.alias)?;
+    let reads = del.filter.is_some() || !del.order_by.is_empty();
+    let need = privs::DELETE | if reads { privs::SELECT } else { 0 };
+    let t = target(db, cx, txn, &del.table, &del.alias, need)?;
     let f = filter(cx, &del.filter, Some(&t.scope))?;
     let mut ev = cx.eval(true);
     let pks = victims(db, cx, txn, &t, &f, (&del.order_by, &del.limit), &mut ev)?;

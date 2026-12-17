@@ -340,13 +340,14 @@ fn json(l: &Line, out: &mut String) {
 fn dml<D: Disk>(
     q: &mut Q<'_, '_, D>,
     verb: &str,
+    need: u16,
     table: &ObjectName,
     alias: &Option<String>,
     filter: &Option<Expr>,
     order_by: &[OrderItem],
     limit: &Option<Expr>,
 ) -> Run<Line> {
-    let (schema, d) = bind::table_of(q.db, q.cx, q.txn, table)?;
+    let (schema, d) = bind::table_of(q.db, q.cx, q.txn, table, need)?;
     // Los mismos límites que la sentencia: su `WHERE` no admite subconsultas.
     if let Some(f) = filter {
         bind::lower(q.cx, f, Some(&Scope::new(&schema, &d, alias)))?;
@@ -410,7 +411,7 @@ pub(crate) fn explain<D: Disk>(
             // Ejecutarla escribiría.
             _ if analyze => return Err(pending("EXPLAIN ANALYZE de una sentencia que escribe")),
             Statement::Insert(i) => {
-                let (_, d) = bind::table_of(q.db, q.cx, q.txn, &i.table)?;
+                let (_, d) = bind::table_of(q.db, q.cx, q.txn, &i.table, privs::INSERT)?;
                 let kid = match &i.source {
                     InsertSource::Query(query) => of_query(&q.plan_query(query)?, false),
                     InsertSource::Values(rows) => {
@@ -428,6 +429,7 @@ pub(crate) fn explain<D: Disk>(
             Statement::Update(u) => dml(
                 &mut q,
                 "Update",
+                privs::UPDATE,
                 &u.table,
                 &u.alias,
                 &u.filter,
@@ -437,6 +439,7 @@ pub(crate) fn explain<D: Disk>(
             Statement::Delete(d) => dml(
                 &mut q,
                 "Delete from",
+                privs::DELETE,
                 &d.table,
                 &d.alias,
                 &d.filter,

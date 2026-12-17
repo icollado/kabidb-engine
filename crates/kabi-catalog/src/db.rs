@@ -30,8 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+mod acl;
 mod fk;
 mod stats;
+pub use acl::{Account, Level, LoginState, MAX_HOST, MAX_USER, Password, Who, privs};
 use fk::child_index;
 pub use stats::{Bucket, ColumnStats, STATS_BUCKETS, STATS_PREFIX, TableStats, stats_key};
 
@@ -355,6 +357,12 @@ pub enum DbError {
     /// `DEFAULT (expr)` no válido: usa columnas, anida demasiado o no enlaza
     /// (`ER_INVALID_DEFAULT`, 1067).
     InvalidDefault(String),
+    /// La cuenta o el rol ya existe (`ER_CANNOT_USER`, 1396).
+    AccountExists(String),
+    /// La cuenta o el rol no existe (`ER_CANNOT_USER`, 1396).
+    NoSuchAccount(String),
+    /// La cuenta no tiene permisos en ese nivel (`ER_NONEXISTING_GRANT`, 1141).
+    NoSuchGrant(String),
     /// Datos o catálogo corruptos.
     Corrupt(String),
 }
@@ -370,6 +378,8 @@ impl DbError {
             DbError::Txn(TxnError::NotActive(_)) => 1180,
             DbError::Txn(TxnError::SnapshotTooOld { .. }) => 1412,
             DbError::Txn(TxnError::Storage(_)) | DbError::Corrupt(_) => 1030,
+            DbError::AccountExists(_) | DbError::NoSuchAccount(_) => 1396,
+            DbError::NoSuchGrant(_) => 1141,
             DbError::Type { error, .. } => match error {
                 TypeError::OutOfRange => 1264,
                 TypeError::TooLong => 1406,
@@ -576,6 +586,9 @@ impl fmt::Display for DbError {
                 write!(f, "valor por defecto no válido para '{c}'")
             }
             DbError::Corrupt(what) => write!(f, "corrupción: {what}"),
+            DbError::AccountExists(a) => write!(f, "la cuenta {a} ya existe"),
+            DbError::NoSuchAccount(a) => write!(f, "la cuenta {a} no existe"),
+            DbError::NoSuchGrant(a) => write!(f, "{a} no tiene permisos en ese nivel"),
         }
     }
 }
@@ -899,7 +912,28 @@ impl<D: Disk> Database<D> {
         let mut tm = TxnManager::create(store)?;
         let root = tm.create_table()?;
         assert_eq!(root, CATALOG_ROOT);
-        Ok(Self::with(tm))
+        let mut db = Self::with(tm);
+        // La primera cuenta: sin contraseña, solo desde la propia máquina y con todo.
+        let txn = db.tm.begin()?;
+        db.create_account(
+            txn,
+            &Account {
+                user: "root".to_string(),
+                host: "localhost".to_string(),
+                password: None,
+                role: false,
+                locked: false,
+                expired: false,
+                max_failures: 0,
+                lock_minutes: 0,
+                roles: Vec::new(),
+                default_roles: Vec::new(),
+            },
+        )?;
+        let all = privs::ALL | privs::GRANT_OPTION;
+        db.grant(txn, "root", "localhost", &Level::Global, all)?;
+        db.tm.commit(txn)?;
+        Ok(db)
     }
 
     /// Abre un almacén preparado (por ejemplo, tras una caída) y registra los árboles de

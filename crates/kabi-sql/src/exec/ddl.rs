@@ -1,14 +1,14 @@
 //! DDL: del árbol de la sentencia a las operaciones del catálogo.
 
 use super::bind::{bind_plain, lower};
-use super::{Cx, Outcome, Run, fail, pending};
+use super::{Cx, Failure, Outcome, Run, auth, fail, pending};
 use crate::ast::{
     AlterAction, ColumnDef, CreateTable, Expr, ObjectName, PlainExpr, Statement, TableConstraint,
     TableOption,
 };
 use kabi_catalog::{
     CheckSpec, ColumnSpec, Database, DbError, ForeignKeySpec, IndexSpec, TableDef, TableSpec,
-    Validate,
+    Validate, privs,
 };
 use kabi_env::Disk;
 use kabi_expr::CONNECTION_COLLATION;
@@ -342,12 +342,91 @@ fn alter<D: Disk>(
     Ok(())
 }
 
+/// `REFERENCES` sobre la madre de cada clave foránea nueva.
+fn check_parents<D: Disk>(
+    db: &mut Database<D>,
+    cx: &Cx<'_>,
+    txn: TxnId,
+    schema: &str,
+    constraints: &[&TableConstraint],
+) -> Run<()> {
+    for c in constraints {
+        if let TableConstraint::ForeignKey { .. } = c {
+            let fk = fk_spec(cx, c, schema)?;
+            auth::need_table(
+                db,
+                cx,
+                txn,
+                &fk.parent_schema,
+                &fk.parent_table,
+                privs::REFERENCES,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Permisos del DDL, antes de tocar nada.
+fn check<D: Disk>(db: &mut Database<D>, cx: &Cx<'_>, txn: TxnId, statement: &Statement) -> Run<()> {
+    match statement {
+        Statement::CreateSchema { name, .. } => auth::need_schema(db, cx, txn, name, privs::CREATE),
+        Statement::DropSchema { name, .. } => auth::need_schema(db, cx, txn, name, privs::DROP),
+        Statement::Use(name) if !name.eq_ignore_ascii_case(super::show::INFO) => {
+            let known = db.schemas(txn)?;
+            let found = known.iter().find(|s| s.eq_ignore_ascii_case(name));
+            match found {
+                Some(s) if !auth::sees_schema(db, cx, txn, s)? => {
+                    Err(fail(1044, format!("acceso denegado al esquema '{name}'")))
+                }
+                _ => Ok(()),
+            }
+        }
+        Statement::CreateTable(t) => {
+            let schema = cx.schema_of(&t.name.schema)?;
+            let have = auth::have(db, cx, txn, Some(&schema), Some(&t.name.name))?;
+            if have & privs::CREATE == 0 {
+                return Err(fail(
+                    1142,
+                    format!(
+                        "permiso denegado para crear la tabla '{schema}.{}'",
+                        t.name.name
+                    ),
+                ));
+            }
+            let all: Vec<&TableConstraint> = t.constraints.iter().collect();
+            check_parents(db, cx, txn, &schema, &all)
+        }
+        Statement::AlterTable { table, actions } => {
+            let schema = cx.schema_of(&table.schema)?;
+            auth::need_table(db, cx, txn, &schema, &table.name, privs::ALTER)?;
+            let added: Vec<&TableConstraint> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    AlterAction::Add { constraint, .. } => Some(constraint),
+                    _ => None,
+                })
+                .collect();
+            check_parents(db, cx, txn, &schema, &added)
+        }
+        Statement::CreateIndex { table, .. } | Statement::DropIndex { table, .. } => {
+            let schema = cx.schema_of(&table.schema)?;
+            auth::need_table(db, cx, txn, &schema, &table.name, privs::INDEX)
+        }
+        Statement::Flashback { table, .. } => {
+            let schema = cx.schema_of(&table.schema)?;
+            auth::need_schema(db, cx, txn, &schema, privs::CREATE)
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run<D: Disk>(
     db: &mut Database<D>,
     cx: &mut Cx<'_>,
     txn: TxnId,
     statement: &Statement,
 ) -> Run<Outcome> {
+    check(db, cx, txn, statement)?;
     match statement {
         Statement::CreateSchema {
             name,
@@ -400,7 +479,16 @@ pub(crate) fn run<D: Disk>(
         } => {
             for t in tables {
                 let schema = cx.schema_of(&t.schema)?;
-                match db.drop_table(txn, &schema, &t.name, *purge) {
+                // El permiso, tabla a tabla. Sin ninguno sobre ella no se sabe si
+                // existe: el error es el de tabla inexistente, y con `IF EXISTS` se da
+                // por ausente sin tocarla.
+                let allowed = auth::need_table(db, cx, txn, &schema, &t.name, privs::DROP);
+                let dropped = match allowed {
+                    Ok(()) => db.drop_table(txn, &schema, &t.name, *purge),
+                    Err(Failure::Error(e)) if e.code == 1146 => Err(DbError::NoSuchTable),
+                    Err(e) => return Err(e),
+                };
+                match dropped {
                     Err(DbError::NoSuchTable) if *if_exists => {
                         cx.s.warn(1051, format!("la tabla '{}' no existe", t.name));
                     }

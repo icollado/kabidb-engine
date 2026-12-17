@@ -316,6 +316,15 @@ fn are_kws_at(p: &P, at: usize, kw: &str) -> bool {
 
 pub(crate) fn set(p: &mut P) -> Res<Statement> {
     p.bump();
+    if p.is_kw("PASSWORD") {
+        return super::acl::set_password(p);
+    }
+    if p.is_kw("ROLE") {
+        return super::acl::set_role(p);
+    }
+    if p.is_kw("DEFAULT") && matches!(p.peek2(), Tok::Word(w) if w.eq_ignore_ascii_case("ROLE")) {
+        return super::acl::set_default_role(p);
+    }
     let mut items = Vec::new();
     loop {
         items.push(set_item(p)?);
@@ -499,6 +508,10 @@ pub(crate) fn show(p: &mut P) -> Res<Statement> {
         "RECYCLEBIN" => {
             p.bump();
             Show::RecycleBin
+        }
+        "GRANTS" => {
+            p.bump();
+            Show::Grants(super::acl::show_grants(p)?)
         }
         "" => return Err(p.syntax("se esperaba qué mostrar")),
         _ => return Err(unsupported(p, &format!("SHOW {w}"))),

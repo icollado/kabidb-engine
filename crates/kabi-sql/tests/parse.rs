@@ -399,6 +399,60 @@ fn session_statements_normalize() {
         ),
         ("deallocate prepare q", "DEALLOCATE PREPARE `q`"),
         ("drop prepare q", "DEALLOCATE PREPARE `q`"),
+        (
+            "create user if not exists ana@localhost identified by '***', 'b c' account lock",
+            "CREATE USER IF NOT EXISTS 'ana'@'localhost' IDENTIFIED BY '***', 'b c'@'%' ACCOUNT LOCK",
+        ),
+        (
+            "alter user ana failed_login_attempts 3 password_lock_time unbounded password expire",
+            "ALTER USER 'ana'@'%' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED PASSWORD EXPIRE",
+        ),
+        (
+            "drop user if exists ana, `b`@'%'",
+            "DROP USER IF EXISTS 'ana'@'%', 'b'@'%'",
+        ),
+        ("create role lector", "CREATE ROLE 'lector'@'%'"),
+        ("drop role lector", "DROP ROLE 'lector'@'%'"),
+        ("set password = '***'", "SET PASSWORD = '***'"),
+        (
+            "grant select, insert on app.* to ana with grant option",
+            "GRANT SELECT, INSERT, GRANT OPTION ON `app`.* TO 'ana'@'%'",
+        ),
+        (
+            "grant all privileges on *.* to ana, bea@localhost",
+            "GRANT ALL ON *.* TO 'ana'@'%', 'bea'@'localhost'",
+        ),
+        (
+            "grant create user on * to ana",
+            "GRANT CREATE USER ON * TO 'ana'@'%'",
+        ),
+        (
+            "revoke grant option, delete on table app.t from ana",
+            "REVOKE GRANT OPTION, DELETE ON `app`.`t` FROM 'ana'@'%'",
+        ),
+        ("grant usage on t to ana", "GRANT USAGE ON `t` TO 'ana'@'%'"),
+        (
+            "grant lector, 'select' to ana",
+            "GRANT 'lector'@'%', 'select'@'%' TO 'ana'@'%'",
+        ),
+        (
+            "revoke lector from ana",
+            "REVOKE 'lector'@'%' FROM 'ana'@'%'",
+        ),
+        ("set role default", "SET ROLE DEFAULT"),
+        ("set role none", "SET ROLE NONE"),
+        ("set role all", "SET ROLE ALL"),
+        ("set role a, b@h", "SET ROLE 'a'@'%', 'b'@'h'"),
+        (
+            "set default role all to ana",
+            "SET DEFAULT ROLE ALL TO 'ana'@'%'",
+        ),
+        (
+            "set default role a to ana",
+            "SET DEFAULT ROLE 'a'@'%' TO 'ana'@'%'",
+        ),
+        ("show grants", "SHOW GRANTS"),
+        ("show grants for ana@'%'", "SHOW GRANTS FOR 'ana'@'%'"),
     ];
     for (sql, want) in cases {
         assert_eq!(norm(sql), want, "{sql}");

@@ -392,3 +392,102 @@ fn statistics_live_in_the_catalog() {
     let txn = db.begin().unwrap();
     db.verify(txn).unwrap();
 }
+
+/// Cuentas y permisos en el catálogo, sin la capa SQL por encima.
+#[test]
+fn accounts_and_grants_in_the_catalog() {
+    use kabi_catalog::{Account, Level, LoginState, privs};
+    let mut db = db();
+    let account = |user: &str| Account {
+        user: user.to_string(),
+        host: "%".to_string(),
+        password: None,
+        role: false,
+        locked: false,
+        expired: false,
+        max_failures: 5,
+        lock_minutes: 15,
+        roles: Vec::new(),
+        default_roles: Vec::new(),
+    };
+    let txn = db.begin().unwrap();
+    // La primera cuenta ya existe, con todo.
+    let all = privs::ALL | privs::GRANT_OPTION;
+    assert_eq!(
+        db.grants(txn, "root", "localhost").unwrap(),
+        [(Level::Global, all)]
+    );
+    assert_eq!(db.accounts(txn).unwrap().len(), 1);
+    db.create_account(txn, &account("ana")).unwrap();
+    assert!(matches!(
+        db.create_account(txn, &account("ana")),
+        Err(DbError::AccountExists(_))
+    ));
+    assert!(matches!(
+        db.alter_account(txn, &account("bea")),
+        Err(DbError::NoSuchAccount(_))
+    ));
+    assert!(matches!(
+        db.drop_account(txn, "bea", "%"),
+        Err(DbError::NoSuchAccount(_))
+    ));
+    // Los permisos son de una cuenta que existe.
+    let table = Level::Table("app".into(), "t".into());
+    assert!(matches!(
+        db.grant(txn, "bea", "%", &table, privs::SELECT),
+        Err(DbError::NoSuchAccount(_))
+    ));
+    assert_eq!(db.grants(txn, "bea", "%").unwrap(), []);
+    assert!(matches!(
+        db.revoke(txn, "ana", "%", &table, privs::SELECT),
+        Err(DbError::NoSuchGrant(_))
+    ));
+    db.grant(txn, "ana", "%", &table, privs::SELECT).unwrap();
+    db.grant(txn, "ana", "%", &table, privs::INSERT).unwrap();
+    db.grant(txn, "ana", "%", &Level::Schema("app".into()), privs::CREATE)
+        .unwrap();
+    db.grant(txn, "ana", "%", &Level::Global, privs::CREATE_USER)
+        .unwrap();
+    assert_eq!(
+        db.grants(txn, "ana", "%").unwrap(),
+        [
+            (Level::Global, privs::CREATE_USER),
+            (Level::Schema("app".into()), privs::CREATE),
+            (table.clone(), privs::SELECT | privs::INSERT),
+        ]
+    );
+    db.revoke(txn, "ana", "%", &table, privs::SELECT | privs::DELETE)
+        .unwrap();
+    assert_eq!(
+        db.grants(txn, "ana", "%").unwrap()[2],
+        (table.clone(), privs::INSERT)
+    );
+    db.revoke(txn, "ana", "%", &table, privs::INSERT).unwrap();
+    assert_eq!(db.grants(txn, "ana", "%").unwrap().len(), 2);
+    // Una cuenta cuyo nombre es prefijo de otra no comparte sus permisos.
+    db.create_account(txn, &account("an")).unwrap();
+    assert_eq!(db.grants(txn, "an", "%").unwrap(), []);
+    // Otra transacción no ve nada hasta que se confirma.
+    let other = db.begin().unwrap();
+    assert_eq!(db.accounts(other).unwrap().len(), 1);
+    db.rollback(other).unwrap();
+    db.commit(txn).unwrap();
+    // Los fallos de acceso no son de ninguna transacción, y sobreviven a reabrir.
+    let state = LoginState {
+        failures: 3,
+        locked_until: 99,
+    };
+    assert_eq!(db.login_state("ana", "%").unwrap(), LoginState::default());
+    db.set_login_state("ana", "%", state).unwrap();
+    let mut db = Database::open(db.into_store()).unwrap();
+    assert_eq!(db.login_state("ana", "%").unwrap(), state);
+    assert_eq!(db.login_state("an", "%").unwrap(), LoginState::default());
+    db.set_login_state("ana", "%", LoginState::default())
+        .unwrap();
+    assert_eq!(db.login_state("ana", "%").unwrap(), LoginState::default());
+    let txn = db.begin().unwrap();
+    assert_eq!(db.accounts(txn).unwrap().len(), 3);
+    db.drop_account(txn, "ana", "%").unwrap();
+    assert_eq!(db.grants(txn, "ana", "%").unwrap(), []);
+    db.verify(txn).unwrap();
+}

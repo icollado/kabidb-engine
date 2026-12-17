@@ -593,6 +593,92 @@ pub enum Show {
     Warnings,
     /// `SHOW RECYCLEBIN`: tablas borradas que aún se pueden recuperar.
     RecycleBin,
+    /// `SHOW GRANTS [FOR cuenta]`.
+    Grants(Option<AccountName>),
+}
+
+/// Una contraseña en claro. No se enseña al depurar ni en el texto normalizado.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+/// Cuenta o rol: `'usuario'@'host'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountName {
+    /// Usuario.
+    pub user: String,
+    /// Host; `%` si no se dio.
+    pub host: String,
+}
+
+/// Cuenta de un `CREATE USER` o un `ALTER USER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSpec {
+    /// Cuenta.
+    pub name: AccountName,
+    /// `IDENTIFIED BY`.
+    pub password: Option<Secret>,
+}
+
+/// Opciones de una cuenta.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserOptions {
+    /// `ACCOUNT LOCK` (`true`) o `ACCOUNT UNLOCK`.
+    pub lock: Option<bool>,
+    /// `PASSWORD EXPIRE`.
+    pub expire: bool,
+    /// `FAILED_LOGIN_ATTEMPTS n`.
+    pub max_failures: Option<u8>,
+    /// `PASSWORD_LOCK_TIME n` (días) o `UNBOUNDED` (`Some(None)`).
+    pub lock_days: Option<Option<u32>>,
+}
+
+/// Permiso de un `GRANT` o un `REVOKE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Privilege {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Create,
+    Drop,
+    Alter,
+    Index,
+    References,
+    CreateUser,
+    GrantOption,
+    /// Ningún permiso.
+    Usage,
+}
+
+/// Nivel de un `GRANT` o un `REVOKE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantLevel {
+    /// `*.*`.
+    Global,
+    /// `*`: el esquema actual.
+    CurrentSchema,
+    /// `esquema.*`.
+    Schema(String),
+    /// `[esquema.]tabla`.
+    Table(ObjectName),
+}
+
+/// Roles de un `SET ROLE` o un `SET DEFAULT ROLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleSet {
+    /// Los que la cuenta tiene por defecto.
+    Default,
+    None,
+    /// Todos los concedidos.
+    All,
+    Roles(Vec<AccountName>),
 }
 
 /// Texto de un `PREPARE`.
@@ -734,6 +820,83 @@ pub enum Statement {
     PurgeRecycleBin,
     /// `EXPORT SCHEMA`.
     Export(Export),
+    /// `CREATE USER` o `CREATE ROLE`.
+    CreateUser {
+        /// Es un rol.
+        role: bool,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+        /// Cuentas.
+        users: Vec<UserSpec>,
+        /// Opciones, para todas.
+        options: UserOptions,
+    },
+    /// `ALTER USER`.
+    AlterUser {
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// Cuentas, con su contraseña nueva si cambia.
+        users: Vec<UserSpec>,
+        /// Opciones, para todas.
+        options: UserOptions,
+    },
+    /// `DROP USER` o `DROP ROLE`.
+    DropUser {
+        /// Se escribió `ROLE`.
+        role: bool,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// Cuentas.
+        users: Vec<AccountName>,
+    },
+    /// `SET PASSWORD [FOR cuenta] = 'contraseña'`.
+    SetPassword {
+        /// Cuenta; `None` es la propia.
+        user: Option<AccountName>,
+        /// Contraseña nueva.
+        password: Secret,
+    },
+    /// `GRANT permisos ON nivel TO cuentas`.
+    Grant {
+        /// Permisos.
+        privs: Vec<Privilege>,
+        /// Nivel.
+        level: GrantLevel,
+        /// A quién.
+        to: Vec<AccountName>,
+    },
+    /// `REVOKE permisos ON nivel FROM cuentas`.
+    Revoke {
+        /// Permisos.
+        privs: Vec<Privilege>,
+        /// Nivel.
+        level: GrantLevel,
+        /// A quién.
+        from: Vec<AccountName>,
+    },
+    /// `GRANT roles TO cuentas`.
+    GrantRole {
+        /// Roles.
+        roles: Vec<AccountName>,
+        /// A quién.
+        to: Vec<AccountName>,
+    },
+    /// `REVOKE roles FROM cuentas`.
+    RevokeRole {
+        /// Roles.
+        roles: Vec<AccountName>,
+        /// A quién.
+        from: Vec<AccountName>,
+    },
+    /// `SET ROLE`.
+    SetRole(RoleSet),
+    /// `SET DEFAULT ROLE ... TO cuentas`.
+    SetDefaultRole {
+        /// Roles.
+        roles: RoleSet,
+        /// De quién.
+        to: Vec<AccountName>,
+    },
     /// `PREPARE nombre FROM 'texto' | @variable`.
     Prepare {
         /// Nombre de la sentencia preparada.

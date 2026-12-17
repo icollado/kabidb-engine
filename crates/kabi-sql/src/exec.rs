@@ -9,6 +9,7 @@
 //! avisar; PostgreSQL y SQL Server, no).
 
 mod access;
+mod auth;
 mod bind;
 mod ddl;
 mod dml;
@@ -20,14 +21,18 @@ use crate::ast::{
     Assigned, Export, Expr, Isolation, ObjectName, PrepareFrom, SetItem, Show, Statement, VarScope,
 };
 use crate::parse::{SqlError, parse};
-use kabi_catalog::{Database, DbError, ExportOptions, Target, export_tables};
+use kabi_catalog::{Database, DbError, ExportOptions, Level, Target, Who, export_tables, privs};
 use kabi_env::Disk;
 use kabi_expr::{BindError, Coercibility, Ctx, EvalError, Ty};
+use kabi_storage::Entropy;
 use kabi_txn::{TxnError, TxnId};
 use kabi_types::{DateTime, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+
+pub use auth::{DEFAULT_LOCK_MINUTES, DEFAULT_MAX_FAILURES, KDF_ITERATIONS, MIN_PASSWORD};
 
 /// Error de una sentencia, con el código de MySQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +165,14 @@ pub struct Session {
     autocommit: bool,
     vars: HashMap<String, Value>,
     warnings: Vec<Notice>,
-    user: String,
+    /// Quién se conectó y desde dónde (`USER()`).
+    pub(crate) user: String,
+    /// Cuenta con la que entró: sus permisos son los de la sesión.
+    pub(crate) account: Who,
+    /// Roles activos.
+    pub(crate) roles: Vec<Who>,
+    /// Contraseña caducada: solo puede cambiarla.
+    pub(crate) must_change: bool,
     pub(crate) last_insert_id: u64,
     /// Variables de sistema cambiadas en la sesión.
     pub(crate) sys: HashMap<&'static str, Value>,
@@ -235,6 +247,10 @@ pub(crate) struct Cx<'a> {
     pub now: DateTime,
     /// Lecturas de esta sentencia.
     pub stats: std::cell::Cell<ExecStats>,
+    /// Permisos de la sesión, leídos del catálogo la primera vez que hacen falta.
+    pub acl: std::cell::OnceCell<Vec<(Level, u16)>>,
+    /// Con qué se derivan las contraseñas nuevas.
+    pub kdf: Option<&'a RefCell<auth::Kdf>>,
 }
 
 impl Cx<'_> {
@@ -248,6 +264,14 @@ impl Cx<'_> {
             s.full_scans += 1;
         }
         self.stats.set(s);
+    }
+
+    /// Derivación de contraseñas.
+    pub fn kdf(&self) -> Run<std::cell::RefMut<'_, auth::Kdf>> {
+        match self.kdf {
+            Some(k) => Ok(k.borrow_mut()),
+            None => Err(pending("esta sentencia aquí")),
+        }
     }
 
     /// Contexto de evaluación; `strict` en las sentencias que escriben.
@@ -278,6 +302,7 @@ pub struct Engine<D> {
     now_ms: u64,
     sessions: u64,
     stats: ExecStats,
+    kdf: RefCell<auth::Kdf>,
 }
 
 impl<D: Disk> Engine<D> {
@@ -288,7 +313,31 @@ impl<D: Disk> Engine<D> {
             now_ms: 0,
             sessions: 0,
             stats: ExecStats::default(),
+            kdf: RefCell::new(auth::Kdf {
+                entropy: Entropy::System,
+                iterations: auth::KDF_ITERATIONS,
+            }),
         }
+    }
+
+    /// Fuente de aleatoriedad para las sales de las contraseñas (en producción, la del
+    /// sistema; en la simulación, una con semilla).
+    pub fn set_entropy(&mut self, entropy: Entropy) {
+        self.kdf.get_mut().entropy = entropy;
+    }
+
+    /// Vueltas de la derivación de las contraseñas nuevas. Las ya guardadas conservan
+    /// las suyas. Menos de [`KDF_ITERATIONS`] solo tiene sentido en pruebas.
+    pub fn set_password_iterations(&mut self, iterations: u32) {
+        self.kdf.get_mut().iterations = iterations.max(1);
+    }
+
+    /// Abre la sesión de `user`, que se conecta desde `host`, si su contraseña es esa.
+    /// Los fallos se cuentan y bloquean la cuenta al pasar de su máximo.
+    pub fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session> {
+        let s = self.session();
+        let kdf = self.kdf.get_mut();
+        auth::authenticate(&mut self.db, kdf, self.now_ms, s, host, user, password)
     }
 
     /// La base de datos.
@@ -324,6 +373,9 @@ impl<D: Disk> Engine<D> {
             vars: HashMap::new(),
             warnings: Vec::new(),
             user: "root@localhost".to_string(),
+            account: ("root".to_string(), "localhost".to_string()),
+            roles: Vec::new(),
+            must_change: false,
             last_insert_id: 0,
             sys: HashMap::new(),
             prepared: HashMap::new(),
@@ -337,6 +389,12 @@ impl<D: Disk> Engine<D> {
         if let Some(t) = s.txn.take() {
             let _ = self.db.rollback(t);
         }
+    }
+
+    /// El reloj como fecha y hora; `None` si no cabe.
+    fn now(&self) -> Option<DateTime> {
+        let micros = i64::try_from(self.now_ms).ok()?.checked_mul(1000)?;
+        DateTime::from_epoch_micros(micros)
     }
 
     fn commit(&mut self, s: &mut Session) -> Run<()> {
@@ -422,6 +480,7 @@ impl<D: Disk> Engine<D> {
         for w in warnings {
             s.warn(1105, w);
         }
+        auth::check_expired(s, statement)?;
         let done = Ok(Outcome::Done { affected: 0 });
         match statement {
             Statement::Prepare { name, from } => {
@@ -524,7 +583,8 @@ impl<D: Disk> Engine<D> {
             Some(t) => (t, false),
             None => (self.db.begin()?, true),
         };
-        let now = DateTime::from_epoch_micros(self.now_ms as i64 * 1000)
+        let now = self
+            .now()
             .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         let sp = self.db.txn_manager().savepoint(txn).map_err(DbError::Txn)?;
         let mut cx = Cx {
@@ -532,8 +592,10 @@ impl<D: Disk> Engine<D> {
             params,
             now,
             stats: Default::default(),
+            acl: Default::default(),
+            kdf: Some(&self.kdf),
         };
-        let r = self.run(&mut cx, txn, statement);
+        let r = Self::run(&mut self.db, &mut cx, txn, statement);
         let read = cx.stats.get();
         self.stats.rows_read += read.rows_read;
         self.stats.full_scans += read.full_scans;
@@ -566,8 +628,15 @@ impl<D: Disk> Engine<D> {
         }
     }
 
-    fn run(&mut self, cx: &mut Cx<'_>, txn: TxnId, statement: &Statement) -> Run<Outcome> {
-        let db = &mut self.db;
+    fn run(
+        db: &mut Database<D>,
+        cx: &mut Cx<'_>,
+        txn: TxnId,
+        statement: &Statement,
+    ) -> Run<Outcome> {
+        if let Some(r) = auth::run(db, cx, txn, statement) {
+            return r;
+        }
         match statement {
             Statement::Select(q) => {
                 let (columns, rows) = query::query(db, cx, txn, q)?;
@@ -599,7 +668,8 @@ impl<D: Disk> Engine<D> {
                 let text = |s: String| Value::Bytes(s.into_bytes());
                 let mut rows = Vec::new();
                 for t in tables {
-                    let (schema, d) = bind::table_of(db, cx, txn, t)?;
+                    let need = privs::SELECT | privs::INSERT;
+                    let (schema, d) = bind::table_of(db, cx, txn, t, need)?;
                     db.analyze(txn, &d)?;
                     rows.push(vec![
                         text(format!("{schema}.{}", d.name)),
@@ -621,10 +691,12 @@ impl<D: Disk> Engine<D> {
             Statement::Export(e) => export(db, cx, txn, e),
             Statement::PurgeTable(t) => {
                 let schema = cx.schema_of(&t.schema)?;
+                auth::need_schema(db, cx, txn, &schema, privs::DROP)?;
                 db.purge_table(txn, &schema, &t.name)?;
                 Ok(Outcome::Done { affected: 0 })
             }
             Statement::PurgeRecycleBin => {
+                auth::need_global(db, cx, txn, privs::DROP, "DROP en *.*")?;
                 let n = db.purge_recycle_bin(txn)?;
                 Ok(Outcome::Done { affected: n as u64 })
             }
@@ -633,7 +705,8 @@ impl<D: Disk> Engine<D> {
     }
 
     fn set(&mut self, s: &mut Session, items: &[SetItem], params: &[Value]) -> Run<()> {
-        let now = DateTime::from_epoch_micros(self.now_ms as i64 * 1000)
+        let now = self
+            .now()
             .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         for item in items {
             match item {
@@ -643,6 +716,8 @@ impl<D: Disk> Engine<D> {
                         params,
                         now,
                         stats: Default::default(),
+                        acl: Default::default(),
+                        kdf: None,
                     };
                     let t = bind::typed(&cx, value, None)?;
                     let mut ev = cx.eval(false);
@@ -668,6 +743,8 @@ impl<D: Disk> Engine<D> {
                                 params,
                                 now,
                                 stats: Default::default(),
+                                acl: Default::default(),
+                                kdf: None,
                             };
                             let t = bind::typed(&cx, e, None)?;
                             Some(t.eval(&[], &mut cx.eval(false))?)
@@ -786,6 +863,7 @@ fn export<D: Disk>(db: &mut Database<D>, cx: &mut Cx<'_>, txn: TxnId, e: &Export
         if !known.contains(schema) {
             return Err(DbError::NoSuchSchema(schema.clone()).into());
         }
+        auth::need_schema(db, cx, txn, schema, privs::SELECT)?;
     }
     let mut defs = Vec::new();
     for (schema, name) in db.tables(txn)? {

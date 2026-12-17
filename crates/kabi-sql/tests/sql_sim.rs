@@ -452,6 +452,73 @@ impl Sim {
             .collect()
     }
 
+    fn account(&mut self) -> AccountName {
+        AccountName {
+            user: self.name(),
+            host: self
+                .pick(&["%", "localhost", "10.0.%", "Host_1"])
+                .to_string(),
+        }
+    }
+
+    fn accounts(&mut self) -> Vec<AccountName> {
+        (0..self.rng.range(1, 3)).map(|_| self.account()).collect()
+    }
+
+    /// El texto normalizado nunca lleva la contraseña: siempre vuelve como `***`.
+    fn secret() -> Secret {
+        Secret("***".to_string())
+    }
+
+    fn user_options(&mut self) -> UserOptions {
+        UserOptions {
+            lock: self.opt(0.3, |s| s.rng.chance(0.5)),
+            expire: self.rng.chance(0.2),
+            max_failures: self.opt(0.3, |s| s.rng.below(256) as u8),
+            lock_days: self.opt(0.3, |s| s.opt(0.7, |s| s.rng.below(400) as u32)),
+        }
+    }
+
+    fn privileges(&mut self) -> Vec<Privilege> {
+        (0..self.rng.range(1, 4))
+            .map(|_| {
+                self.pick(&[
+                    Privilege::All,
+                    Privilege::Select,
+                    Privilege::Insert,
+                    Privilege::Update,
+                    Privilege::Delete,
+                    Privilege::Create,
+                    Privilege::Drop,
+                    Privilege::Alter,
+                    Privilege::Index,
+                    Privilege::References,
+                    Privilege::CreateUser,
+                    Privilege::GrantOption,
+                    Privilege::Usage,
+                ])
+            })
+            .collect()
+    }
+
+    fn grant_level(&mut self) -> GrantLevel {
+        match self.rng.below(4) {
+            0 => GrantLevel::Global,
+            1 => GrantLevel::CurrentSchema,
+            2 => GrantLevel::Schema(self.name()),
+            _ => GrantLevel::Table(self.object()),
+        }
+    }
+
+    fn role_set(&mut self, default: bool) -> RoleSet {
+        match self.rng.below(4) {
+            0 if default => RoleSet::Default,
+            1 => RoleSet::None,
+            2 => RoleSet::All,
+            _ => RoleSet::Roles(self.accounts()),
+        }
+    }
+
     fn statement(&mut self) -> Statement {
         match self.rng.below(22) {
             0..=5 => Statement::Select(self.query(3)),
@@ -608,7 +675,68 @@ impl Sim {
                 4 => Statement::RollbackTo(self.name()),
                 _ => Statement::Release(self.name()),
             },
-            20 => match self.rng.below(11) {
+            20 => match self.rng.below(22) {
+                11 => {
+                    let role = self.rng.chance(0.3);
+                    Statement::CreateUser {
+                        role,
+                        if_not_exists: self.rng.chance(0.3),
+                        users: (0..self.rng.range(1, 3))
+                            .map(|_| UserSpec {
+                                name: self.account(),
+                                password: (!role && self.rng.chance(0.6)).then(Self::secret),
+                            })
+                            .collect(),
+                        options: if role {
+                            UserOptions::default()
+                        } else {
+                            self.user_options()
+                        },
+                    }
+                }
+                12 => Statement::AlterUser {
+                    if_exists: self.rng.chance(0.3),
+                    users: (0..self.rng.range(1, 3))
+                        .map(|_| UserSpec {
+                            name: self.account(),
+                            password: self.rng.chance(0.5).then(Self::secret),
+                        })
+                        .collect(),
+                    options: self.user_options(),
+                },
+                13 => Statement::DropUser {
+                    role: self.rng.chance(0.3),
+                    if_exists: self.rng.chance(0.3),
+                    users: self.accounts(),
+                },
+                14 => Statement::SetPassword {
+                    user: self.opt(0.5, Self::account),
+                    password: Self::secret(),
+                },
+                15 => Statement::Grant {
+                    privs: self.privileges(),
+                    level: self.grant_level(),
+                    to: self.accounts(),
+                },
+                16 => Statement::Revoke {
+                    privs: self.privileges(),
+                    level: self.grant_level(),
+                    from: self.accounts(),
+                },
+                17 => Statement::GrantRole {
+                    roles: self.accounts(),
+                    to: self.accounts(),
+                },
+                18 => Statement::RevokeRole {
+                    roles: self.accounts(),
+                    from: self.accounts(),
+                },
+                19 => Statement::SetRole(self.role_set(true)),
+                20 => Statement::SetDefaultRole {
+                    roles: self.role_set(false),
+                    to: self.accounts(),
+                },
+                21 => Statement::Show(Show::Grants(self.opt(0.5, Self::account))),
                 5 => Statement::Analyze((0..self.rng.range(1, 3)).map(|_| self.object()).collect()),
                 6 => Statement::Prepare {
                     name: self.name(),
