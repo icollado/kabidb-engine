@@ -1,8 +1,18 @@
 //! Parser de MySQL 8.4, binder, optimizador por costes y ejecución vectorizada distribuida.
 //!
-//! Por ahora reexporta las expresiones ([`expr`], el crate `kabi-expr`): árbol, parser,
-//! texto normalizado, forma serializada, enlace con tipos y evaluador con la semántica de
-//! MySQL. Viven en su propio crate porque el catálogo las necesita para imponer los
-//! `CHECK`, y `kabi-sql` depende del catálogo.
+//! Por ahora tiene el analizador de sentencias ([`parse`], [`ast`]) y reexporta las
+//! expresiones ([`expr`], el crate `kabi-expr`): árbol, parser, texto normalizado, forma
+//! serializada, enlace con tipos y evaluador con la semántica de MySQL. Las expresiones
+//! viven en su propio crate porque el catálogo las necesita para imponer los `CHECK`, y
+//! `kabi-sql` depende del catálogo.
+
+pub mod ast;
+mod parse;
+mod print;
 
 pub use kabi_expr as expr;
+pub use parse::{
+    MAX_NESTING, MAX_STATEMENT, MAX_TABLES, MAX_UNION, Parsed1 as Parsed, SqlError, parse,
+    parse_all,
+};
+pub use print::{digest, digest_text};

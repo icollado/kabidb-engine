@@ -36,7 +36,7 @@ impl BinOp {
 }
 
 /// Escribe `s` como literal de cadena.
-pub(crate) fn quote(f: &mut impl Write, s: &str) -> fmt::Result {
+pub fn quote(f: &mut impl Write, s: &str) -> fmt::Result {
     f.write_char('\'')?;
     for c in s.chars() {
         match c {
@@ -107,7 +107,7 @@ impl fmt::Display for CastType {
 }
 
 /// Escribe un nombre entre comillas invertidas.
-pub(crate) fn ident(f: &mut impl Write, name: &str) -> fmt::Result {
+pub fn ident(f: &mut impl Write, name: &str) -> fmt::Result {
     f.write_char('`')?;
     for c in name.chars() {
         if c == '`' {
@@ -118,7 +118,7 @@ pub(crate) fn ident(f: &mut impl Write, name: &str) -> fmt::Result {
     f.write_char('`')
 }
 
-fn list(f: &mut fmt::Formatter<'_>, items: &[Expr]) -> fmt::Result {
+fn list<X: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[Expr<X>]) -> fmt::Result {
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
             f.write_str(", ")?;
@@ -132,7 +132,7 @@ fn not(negated: bool) -> &'static str {
     if negated { "NOT " } else { "" }
 }
 
-impl fmt::Display for Expr {
+impl<X: fmt::Display> fmt::Display for Expr<X> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expr::Lit(l) => write!(f, "{l}"),
@@ -217,6 +217,7 @@ impl fmt::Display for Expr {
             }
             Expr::Cast(a, t) => write!(f, "CAST({a} AS {t})"),
             Expr::Collate(a, c) => write!(f, "({a} COLLATE {})", c.name()),
+            Expr::Ext(x) => write!(f, "{x}"),
         }
     }
 }

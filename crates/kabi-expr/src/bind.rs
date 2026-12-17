@@ -472,6 +472,7 @@ fn const_int(e: &Expr) -> Option<i128> {
 impl<S: Schema + ?Sized> B<'_, S> {
     fn bind(&self, e: &Expr) -> Result<Typed, BindError> {
         Ok(match e {
+            Expr::Ext(x) => match *x {},
             Expr::Lit(l) => {
                 let (ty, v) = lit_value(l);
                 t(ty, Node::Const(v))

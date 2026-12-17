@@ -64,6 +64,14 @@ de `kabi-env`.
   la `expr_sim`, y su traducción en `kabi-catalog/src/dialect.rs` (o un motivo para no
   traducirla); un cambio en el formato serializado sube `FORMAT_VERSION`. Un cambio en
   expresiones: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-expr --test expr_sim`.
+- Las sentencias se analizan con `kabi_sql::parse` (una sola; `parse_all` solo si el
+  cliente pidió varias). El analizador de expresiones es el de `kabi-expr`, compartido
+  por el dialecto `Sql`: lo que solo vale en una sentencia (subconsultas, agregados,
+  variables, marcadores, nombres calificados) es un nodo `Ext` y nunca llega al
+  catálogo. Sintaxis de MySQL que aún no se implementa: error 1235, nunca aceptarla e
+  ignorarla. Toda forma nueva del árbol entra en `print.rs` (el texto normalizado tiene
+  que volver al mismo árbol) y en el generador de `sql_sim`. Un cambio en el
+  analizador: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test sql_sim`.
 - Un `CHECK` fiable (`trusted`) se cumple en todas las filas: `verify` trata lo
   contrario como corrupción. Solo lo marca fiable una validación que vea todas las filas
   (`Validate::Now` con el bloqueo exclusivo, o `validate_check` con una instantánea que

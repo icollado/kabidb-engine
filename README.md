@@ -37,6 +37,13 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   desbordamientos y modo estricto. Se guardan como texto normalizado y como árbol
 >   serializado y validado; las funciones no deterministas quedan marcadas. Límites de
 >   tamaño, anidamiento y longitud de resultados frente a entradas hostiles.
+> - Analizador de sentencias de MySQL 8.4 (`kabi-sql`): `SELECT` con `JOIN`, subconsultas
+>   y `UNION`, `INSERT`, `UPDATE`, `DELETE`, DDL, transacciones, `SET`, `SHOW` y
+>   `EXPLAIN`, más `FLASHBACK TABLE`, `PURGE` y `EXPORT SCHEMA`. Errores con el código de
+>   MySQL, la línea y el texto cercano. Lo que MySQL admite y aquí aún no existe se
+>   rechaza con 1235 en vez de ignorarse: `MATCH FULL` o un `REFERENCES` de columna, que
+>   MySQL acepta sin hacer nada, aquí fallan o crean la clave. Una sola sentencia por
+>   texto salvo que se pidan varias, y huella (*digest*) de cada sentencia.
 > - Catálogo transaccional:
 >   - esquemas, tablas en clúster e índices secundarios;
 >   - `ADD`/`DROP COLUMN` instantáneos y DDL transaccional;
@@ -69,7 +76,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
 | `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
-| `kabi-sql` | Parser, optimizador y ejecución vectorizada |
+| `kabi-sql` | Analizador de sentencias (hoy); optimizador y ejecución vectorizada |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
@@ -236,6 +243,20 @@ usan todos los operadores, funciones, literales y colaciones. De cada expresión
 ```bash
 cargo test -p kabi-expr --test expr_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-expr --test expr_sim
+```
+
+El analizador de sentencias (`kabi-sql`) se prueba con sentencias generadas al azar
+directamente como árbol:
+
+- el texto normalizado de cada una se analiza al mismo árbol y al mismo texto;
+- la huella no contiene literales;
+- el texto con piezas borradas, repetidas, movidas, cortadas o sustituidas por ruido da
+  un error con código o una sentencia cuyo texto normalizado es estable, nunca un
+  pánico.
+
+```bash
+cargo test -p kabi-sql --test sql_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test sql_sim
 ```
 
 ## Licencia

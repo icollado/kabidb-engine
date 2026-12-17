@@ -26,7 +26,12 @@ mod print;
 pub use bind::{BindError, Coercibility, Schema, Ty, Typed, bind};
 pub use codec::{CodecError, FORMAT_VERSION, decode, encode};
 pub use eval::{Ctx, EvalError, Warning};
-pub use parse::{ParseError, ParseErrorKind, parse};
+pub use lex::{Tok, VERSION, valid_name};
+pub use parse::{
+    Args, Deep, Dialect, LEVEL_UNARY, ParseError, ParseErrorKind, Parsed, Parser, Plain,
+    is_reserved, node, parse,
+};
+pub use print::{ident, quote};
 
 use kabi_types::{Collation, Date, DateTime, Decimal};
 
@@ -467,68 +472,80 @@ impl Func {
     }
 }
 
+/// Extensión de las expresiones sin dialecto: no existe ningún valor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Never {}
+
+impl std::fmt::Display for Never {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {}
+    }
+}
+
 /// Expresión sin enlazar: los nombres de columna aún son texto.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum Expr<X = Never> {
     /// Literal.
     Lit(Lit),
     /// Columna por su nombre.
     Col(String),
     /// Operador unario.
-    Unary(UnOp, Box<Expr>),
+    Unary(UnOp, Box<Expr<X>>),
     /// Operador binario.
-    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Binary(BinOp, Box<Expr<X>>, Box<Expr<X>>),
     /// `x IS [NOT] ...`; el `bool` es `NOT`.
-    Is(Box<Expr>, IsWhat, bool),
+    Is(Box<Expr<X>>, IsWhat, bool),
     /// `x [NOT] BETWEEN lo AND hi`.
     Between {
         /// Valor.
-        e: Box<Expr>,
+        e: Box<Expr<X>>,
         /// Extremo inferior.
-        lo: Box<Expr>,
+        lo: Box<Expr<X>>,
         /// Extremo superior.
-        hi: Box<Expr>,
+        hi: Box<Expr<X>>,
         /// `NOT BETWEEN`.
         negated: bool,
     },
     /// `x [NOT] IN (a, b, ...)`.
     In {
         /// Valor.
-        e: Box<Expr>,
+        e: Box<Expr<X>>,
         /// Lista (no vacía).
-        list: Vec<Expr>,
+        list: Vec<Expr<X>>,
         /// `NOT IN`.
         negated: bool,
     },
     /// `x [NOT] LIKE p [ESCAPE c]`.
     Like {
         /// Valor.
-        e: Box<Expr>,
+        e: Box<Expr<X>>,
         /// Patrón.
-        pat: Box<Expr>,
+        pat: Box<Expr<X>>,
         /// Carácter de escape (por defecto `\`).
-        escape: Option<Box<Expr>>,
+        escape: Option<Box<Expr<X>>>,
         /// `NOT LIKE`.
         negated: bool,
     },
     /// `CASE [x] WHEN a THEN b ... [ELSE c] END`.
     Case {
         /// Valor que se compara con cada `WHEN` (`CASE` simple), o `None`.
-        operand: Option<Box<Expr>>,
+        operand: Option<Box<Expr<X>>>,
         /// Pares `WHEN ... THEN ...` (al menos uno).
-        whens: Vec<(Expr, Expr)>,
+        whens: Vec<(Expr<X>, Expr<X>)>,
         /// `ELSE`.
-        otherwise: Option<Box<Expr>>,
+        otherwise: Option<Box<Expr<X>>>,
     },
     /// Función.
-    Func(Func, Vec<Expr>),
+    Func(Func, Vec<Expr<X>>),
     /// `CAST(x AS tipo)`.
-    Cast(Box<Expr>, CastType),
+    Cast(Box<Expr<X>>, CastType),
     /// `x COLLATE colación`.
-    Collate(Box<Expr>, Collation),
+    Collate(Box<Expr<X>>, Collation),
+    /// Nodo propio de un dialecto (ver [`Dialect`]); el catálogo no guarda ninguno.
+    Ext(X),
 }
 
-impl Expr {
+impl<X> Expr<X> {
     /// Funciones no deterministas que usa (para rechazarla en un `CHECK`).
     pub fn nondeterministic(&self) -> Vec<Func> {
         let mut out = Vec::new();
@@ -572,11 +589,84 @@ impl Expr {
         out
     }
 
+    /// Cambia de dialecto: `f` convierte cada nodo [`Expr::Ext`] en una expresión del
+    /// otro; el resto del árbol se copia igual.
+    pub fn try_map_ext<Y, E>(
+        self,
+        f: &mut impl FnMut(X) -> Result<Expr<Y>, E>,
+    ) -> Result<Expr<Y>, E> {
+        let b = |e: Box<Expr<X>>, f: &mut _| -> Result<Box<Expr<Y>>, E> {
+            Ok(Box::new((*e).try_map_ext(f)?))
+        };
+        Ok(match self {
+            Expr::Lit(l) => Expr::Lit(l),
+            Expr::Col(c) => Expr::Col(c),
+            Expr::Ext(x) => f(x)?,
+            Expr::Unary(op, a) => Expr::Unary(op, b(a, f)?),
+            Expr::Binary(op, x, y) => Expr::Binary(op, b(x, f)?, b(y, f)?),
+            Expr::Is(a, w, n) => Expr::Is(b(a, f)?, w, n),
+            Expr::Between { e, lo, hi, negated } => Expr::Between {
+                e: b(e, f)?,
+                lo: b(lo, f)?,
+                hi: b(hi, f)?,
+                negated,
+            },
+            Expr::In { e, list, negated } => Expr::In {
+                e: b(e, f)?,
+                list: list
+                    .into_iter()
+                    .map(|x| x.try_map_ext(f))
+                    .collect::<Result<_, E>>()?,
+                negated,
+            },
+            Expr::Like {
+                e,
+                pat,
+                escape,
+                negated,
+            } => Expr::Like {
+                e: b(e, f)?,
+                pat: b(pat, f)?,
+                escape: match escape {
+                    Some(x) => Some(b(x, f)?),
+                    None => None,
+                },
+                negated,
+            },
+            Expr::Case {
+                operand,
+                whens,
+                otherwise,
+            } => Expr::Case {
+                operand: match operand {
+                    Some(x) => Some(b(x, f)?),
+                    None => None,
+                },
+                whens: whens
+                    .into_iter()
+                    .map(|(w, t)| Ok((w.try_map_ext(f)?, t.try_map_ext(f)?)))
+                    .collect::<Result<_, E>>()?,
+                otherwise: match otherwise {
+                    Some(x) => Some(b(x, f)?),
+                    None => None,
+                },
+            },
+            Expr::Func(func, args) => Expr::Func(
+                func,
+                args.into_iter()
+                    .map(|x| x.try_map_ext(f))
+                    .collect::<Result<_, E>>()?,
+            ),
+            Expr::Cast(a, t) => Expr::Cast(b(a, f)?, t),
+            Expr::Collate(a, c) => Expr::Collate(b(a, f)?, c),
+        })
+    }
+
     /// Recorre la expresión en preorden.
-    pub fn walk(&self, f: &mut impl FnMut(&Expr)) {
+    pub fn walk(&self, f: &mut impl FnMut(&Expr<X>)) {
         f(self);
         match self {
-            Expr::Lit(_) | Expr::Col(_) => {}
+            Expr::Lit(_) | Expr::Col(_) | Expr::Ext(_) => {}
             Expr::Unary(_, a) | Expr::Is(a, _, _) | Expr::Cast(a, _) | Expr::Collate(a, _) => {
                 a.walk(f)
             }
@@ -637,9 +727,9 @@ impl Expr {
         max + 1
     }
 
-    fn children<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+    fn children<'a>(&'a self, out: &mut Vec<&'a Expr<X>>) {
         match self {
-            Expr::Lit(_) | Expr::Col(_) => {}
+            Expr::Lit(_) | Expr::Col(_) | Expr::Ext(_) => {}
             Expr::Unary(_, a) | Expr::Is(a, _, _) | Expr::Cast(a, _) | Expr::Collate(a, _) => {
                 out.push(a)
             }

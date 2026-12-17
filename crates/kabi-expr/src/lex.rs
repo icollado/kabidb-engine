@@ -7,7 +7,7 @@ use kabi_types::Decimal;
 
 /// Pieza del texto.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Tok {
+pub enum Tok {
     /// Literal numérico, de cadena o hexadecimal.
     Lit(Lit),
     /// Palabra sin comillas (nombre, palabra clave o función).
@@ -19,6 +19,9 @@ pub(crate) enum Tok {
     /// Fin del texto.
     End,
 }
+
+/// Versión de MySQL que se emula en los comentarios con versión (8.4.0).
+pub const VERSION: u32 = 80400;
 
 const OPS: [&str; 22] = [
     "<=>", "<>", "!=", "<=", ">=", "<<", ">>", "&&", "||", "=", "<", ">", "+", "-", "*", "/", "%",
@@ -33,11 +36,22 @@ fn word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
 }
 
+/// Piezas con su posición en bytes.
+pub(crate) type Toks = Vec<(Tok, usize)>;
+
 /// Divide `s` en piezas, cada una con su posición en bytes.
-pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
+///
+/// Con `statements`, admite además la puntuación de las sentencias (`.`, `;`, `?`, `@`,
+/// `:=`), ejecuta los comentarios con versión (`/*!80000 ... */`, si la versión no pasa
+/// de [`VERSION`]) e ignora las pistas (`/*+ ... */`), que cuenta en el segundo
+/// resultado.
+pub(crate) fn lex(s: &str, statements: bool) -> Result<(Toks, usize), ParseError> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut hints = 0;
+    // Dentro de un comentario con versión que se ejecuta.
+    let mut versioned = false;
     while i < b.len() {
         let c = b[i];
         let start = i;
@@ -57,9 +71,35 @@ pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
             continue;
         }
         if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            // `/*!` y `/*+` tienen significado en MySQL (código condicional y pistas):
-            // se rechazan en vez de ignorarlos.
-            if matches!(b.get(i + 2), Some(b'!' | b'+')) {
+            if statements && b.get(i + 2) == Some(&b'!') && !versioned {
+                // `/*!NNNNN código */`: el código vale si la versión es la nuestra o
+                // anterior; sin número, siempre.
+                let mut j = i + 3;
+                while j < b.len() && j < i + 9 && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let digits = &s[i + 3..j];
+                let ours = match digits.len() {
+                    0 => true,
+                    5 | 6 => digits.parse::<u32>().is_ok_and(|v| v <= VERSION),
+                    _ => {
+                        return Err(err(
+                            i,
+                            ParseErrorKind::Syntax("comentario con versión".into()),
+                        ));
+                    }
+                };
+                if ours {
+                    versioned = true;
+                    i = j;
+                    continue;
+                }
+            } else if statements && b.get(i + 2) == Some(&b'+') {
+                hints += 1;
+            } else if matches!(b.get(i + 2), Some(b'!' | b'+')) {
+                // `/*!` y `/*+` tienen significado en MySQL (código condicional y
+                // pistas): en una expresión del catálogo se rechazan en vez de
+                // ignorarlos.
                 return Err(err(
                     i,
                     ParseErrorKind::Syntax("comentario ejecutable".into()),
@@ -74,6 +114,11 @@ pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
                     ));
                 }
             }
+            continue;
+        }
+        if versioned && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            versioned = false;
+            i += 2;
             continue;
         }
         // Cadenas.
@@ -146,8 +191,12 @@ pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
             // rechazan como cualquier palabra que empieza por dígito.
             return Err(err(i, ParseErrorKind::Syntax(format!("'{}'", &s[i..j]))));
         }
-        // Números.
-        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        // Números. Tras un nombre, un punto separa (`t.1`), no empieza un número.
+        let after_name =
+            statements && matches!(out.last(), Some((Tok::Word(_) | Tok::Quoted(_), _)));
+        if c.is_ascii_digit()
+            || (c == b'.' && !after_name && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
             let (lit, next) = number(s, i)?;
             if s[next..].chars().next().is_some_and(word_char) {
                 return Err(err(
@@ -212,6 +261,11 @@ pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
             b'(' => "(",
             b')' => ")",
             b',' => ",",
+            b':' if statements && b.get(i + 1) == Some(&b'=') => ":=",
+            b'.' if statements => ".",
+            b';' if statements => ";",
+            b'?' if statements => "?",
+            b'@' if statements => "@",
             _ => {
                 return Err(err(
                     i,
@@ -220,15 +274,21 @@ pub(crate) fn lex(s: &str) -> Result<Vec<(Tok, usize)>, ParseError> {
             }
         };
         out.push((Tok::Op(p), start));
-        i += 1;
+        i += p.len();
+    }
+    if versioned {
+        return Err(err(
+            s.len(),
+            ParseErrorKind::Syntax("comentario sin cerrar".into()),
+        ));
     }
     out.push((Tok::End, s.len()));
-    Ok(out)
+    Ok((out, hints))
 }
 
 /// Un nombre de columna de MySQL: de 1 a 64 caracteres, sin `NUL` y sin espacio final
 /// (`ER_WRONG_COLUMN_NAME`).
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     let n = name.chars().count();
     (1..=64).contains(&n) && !name.contains('\0') && !name.ends_with(' ')
 }

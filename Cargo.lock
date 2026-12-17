@@ -173,8 +173,10 @@ dependencies = [
 name = "kabi-sql"
 version = "0.0.1"
 dependencies = [
+ "aws-lc-rs",
  "kabi-catalog",
  "kabi-expr",
+ "kabi-sim",
  "kabi-txn",
  "kabi-types",
 ]

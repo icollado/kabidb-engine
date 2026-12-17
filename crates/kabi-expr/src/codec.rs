@@ -206,6 +206,7 @@ fn put_cast(t: &CastType, out: &mut Vec<u8>) {
 
 fn put(e: &Expr, out: &mut Vec<u8>) {
     match e {
+        Expr::Ext(x) => match *x {},
         Expr::Lit(l) => {
             out.push(0);
             put_lit(l, out);

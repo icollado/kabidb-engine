@@ -36,6 +36,8 @@ pub enum ParseErrorKind {
     WrongArgCount(&'static str),
     /// Precisión o escala no válidas en un tipo (`ER_TOO_BIG_PRECISION`, 1426).
     BadType(String),
+    /// Error de un dialecto, con su código de MySQL.
+    Coded(u16, String),
 }
 
 impl ParseError {
@@ -49,6 +51,7 @@ impl ParseError {
             ParseErrorKind::UnknownFunction(_) => 1305,
             ParseErrorKind::WrongArgCount(_) => 1582,
             ParseErrorKind::BadType(_) => 1426,
+            ParseErrorKind::Coded(code, _) => code,
         }
     }
 }
@@ -68,6 +71,7 @@ impl fmt::Display for ParseError {
                 write!(f, "número de argumentos incorrecto para {s}")
             }
             ParseErrorKind::BadType(s) => write!(f, "tipo no válido: {s}"),
+            ParseErrorKind::Coded(_, s) => f.write_str(s),
         }
     }
 }
@@ -82,11 +86,7 @@ pub fn parse(text: &str) -> Result<Expr, ParseError> {
             kind: ParseErrorKind::TooLong,
         });
     }
-    let mut p = P {
-        toks: lex(text)?,
-        i: 0,
-        calls: 0,
-    };
+    let mut p = Parser::<Plain>::new(text, ())?;
     let (e, _) = p.expr()?;
     if p.peek() != &Tok::End {
         return Err(p.syntax("texto sobrante"));
@@ -95,8 +95,58 @@ pub fn parse(text: &str) -> Result<Expr, ParseError> {
 }
 
 /// Expresión con su profundidad.
-type D = (Expr, usize);
-type R = Result<D, ParseError>;
+pub type Deep<X> = (Expr<X>, usize);
+/// Resultado de analizar una expresión, con su profundidad.
+pub type Parsed<X> = Result<Deep<X>, ParseError>;
+/// Lista de expresiones con su profundidad máxima.
+pub type Args<X> = (Vec<Expr<X>>, usize);
+type D<X> = Deep<X>;
+type R<X> = Parsed<X>;
+
+/// Dialecto: qué admite el analizador además de las expresiones que el catálogo puede
+/// guardar. `kabi-sql` lo usa para las sentencias (subconsultas, agregados, nombres
+/// calificados, marcadores); [`Plain`] no añade nada.
+pub trait Dialect: Sized {
+    /// Nodos propios del dialecto ([`Expr::Ext`]).
+    type Ext: Clone + fmt::Debug + PartialEq;
+    /// Estado que el dialecto guarda en el analizador.
+    type State;
+    /// `true` si el léxico es el de las sentencias: `.`, `;`, `?`, `@`, `:=` y los
+    /// comentarios con versión (`/*!80000 ... */`), que se ejecutan como en MySQL.
+    const STATEMENTS: bool;
+
+    /// Palabra reservada además de las de las expresiones (en mayúsculas).
+    fn reserved(_up: &str) -> bool {
+        false
+    }
+
+    /// Expresión primaria propia, con el cursor al principio de ella. `None` deja que
+    /// siga el analizador normal, sin haber consumido nada.
+    fn primary(_p: &mut Parser<Self>) -> Option<Parsed<Self::Ext>> {
+        None
+    }
+
+    /// `true` si tras `IN (` empieza una subconsulta.
+    fn starts_subquery(_p: &Parser<Self>) -> bool {
+        false
+    }
+
+    /// `e [NOT] IN (subconsulta)`, con el cursor tras el paréntesis que abre; consume
+    /// el que cierra.
+    fn in_subquery(p: &mut Parser<Self>, _e: Deep<Self::Ext>, _negated: bool) -> Parsed<Self::Ext> {
+        Err(p.syntax("subconsulta"))
+    }
+}
+
+/// Dialecto de las expresiones que guarda el catálogo: sin extensiones.
+#[derive(Debug, Clone, Copy)]
+pub struct Plain;
+
+impl Dialect for Plain {
+    type Ext = super::Never;
+    type State = ();
+    const STATEMENTS: bool = false;
+}
 
 /// Llamadas recursivas anidadas como mucho: el texto normalizado de un árbol de
 /// profundidad `MAX_DEPTH` pone un paréntesis por nivel, y cada nivel cuesta como mucho
@@ -107,7 +157,9 @@ const MAX_CALLS: usize = 2 * MAX_DEPTH + 2;
 const LEVEL_NOT: u8 = 4;
 const LEVEL_CMP: u8 = 5;
 const LEVEL_PREDICATE: u8 = 6;
-const LEVEL_UNARY: u8 = 13;
+/// Nivel de precedencia de los operadores unarios: [`Parser::climb`] con él analiza un
+/// literal con signo, una llamada o una expresión entre paréntesis.
+pub const LEVEL_UNARY: u8 = 13;
 
 /// Palabras reservadas que no pueden ser nombres de columna sin comillas.
 const RESERVED: [&str; 26] = [
@@ -139,6 +191,11 @@ const RESERVED: [&str; 26] = [
     "CURRENT_USER",
 ];
 
+/// `true` si `up` (en mayúsculas) es una palabra reservada de las expresiones.
+pub fn is_reserved(up: &str) -> bool {
+    RESERVED.contains(&up)
+}
+
 /// Funciones que se escriben sin paréntesis.
 const NILADIC: [&str; 6] = [
     "CURRENT_DATE",
@@ -149,14 +206,22 @@ const NILADIC: [&str; 6] = [
     "CURRENT_USER",
 ];
 
-struct P {
+/// Cursor sobre las piezas de un texto, con el analizador de expresiones. Las
+/// sentencias de `kabi-sql` se analizan con sus métodos.
+#[derive(Debug)]
+pub struct Parser<L: Dialect> {
     toks: Vec<(Tok, usize)>,
     i: usize,
     /// Llamadas anidadas a `expr`, para no agotar la pila con paréntesis anidados.
     calls: usize,
+    /// Comentarios `/*+ ... */` que se ignoraron.
+    pub hints: usize,
+    /// Estado del dialecto.
+    pub state: L::State,
 }
 
-fn node(e: Expr, depth: usize, pos: usize) -> R {
+/// Comprueba la profundidad de un nodo nuevo.
+pub fn node<X>(e: Expr<X>, depth: usize, pos: usize) -> R<X> {
     if depth > MAX_DEPTH {
         return Err(ParseError {
             pos,
@@ -166,20 +231,56 @@ fn node(e: Expr, depth: usize, pos: usize) -> R {
     Ok((e, depth))
 }
 
-impl P {
-    fn peek(&self) -> &Tok {
+impl<L: Dialect> Parser<L> {
+    /// Divide `text` en piezas. No comprueba su longitud: es cosa de quien llama.
+    pub fn new(text: &str, state: L::State) -> Result<Self, ParseError> {
+        let (toks, hints) = lex(text, L::STATEMENTS)?;
+        Ok(Parser {
+            toks,
+            i: 0,
+            calls: 0,
+            hints,
+            state,
+        })
+    }
+
+    /// Posición del cursor, en piezas (para volver atrás con [`Parser::rewind`]).
+    pub fn mark(&self) -> usize {
+        self.i
+    }
+
+    /// Vuelve a una posición que dio [`Parser::mark`].
+    pub fn rewind(&mut self, mark: usize) {
+        self.i = mark.min(self.toks.len() - 1);
+    }
+
+    /// Pieza `n` posiciones más allá del cursor.
+    pub fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)].0
+    }
+
+    /// Sale de un nivel de [`Parser::enter`].
+    pub fn leave(&mut self) {
+        self.calls -= 1;
+    }
+
+    /// Pieza bajo el cursor.
+    pub fn peek(&self) -> &Tok {
         &self.toks[self.i].0
     }
 
-    fn peek2(&self) -> &Tok {
+    /// Pieza siguiente a la del cursor.
+    pub fn peek2(&self) -> &Tok {
         &self.toks[(self.i + 1).min(self.toks.len() - 1)].0
     }
 
-    fn pos(&self) -> usize {
+    /// Posición en el texto, en bytes, de la pieza bajo el cursor.
+    pub fn pos(&self) -> usize {
         self.toks[self.i].1
     }
 
-    fn bump(&mut self) -> Tok {
+    /// Consume una pieza (la última, `End`, no se pasa).
+    pub fn bump(&mut self) -> Tok {
         let t = self.toks[self.i].0.clone();
         if self.i + 1 < self.toks.len() {
             self.i += 1;
@@ -187,7 +288,8 @@ impl P {
         t
     }
 
-    fn syntax(&self, what: &str) -> ParseError {
+    /// Error de sintaxis en el cursor.
+    pub fn syntax(&self, what: &str) -> ParseError {
         let near = match self.peek() {
             Tok::End => "el final".to_string(),
             Tok::Word(w) | Tok::Quoted(w) => {
@@ -202,11 +304,13 @@ impl P {
         }
     }
 
-    fn is_kw(&self, kw: &str) -> bool {
+    /// `true` si el cursor está en esa palabra (sin distinguir mayúsculas).
+    pub fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
     }
 
-    fn eat_kw(&mut self, kw: &str) -> bool {
+    /// Consume esa palabra si está en el cursor.
+    pub fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.bump();
             true
@@ -215,7 +319,8 @@ impl P {
         }
     }
 
-    fn expect_kw(&mut self, kw: &str) -> Result<(), ParseError> {
+    /// Consume esa palabra o da un error de sintaxis.
+    pub fn expect_kw(&mut self, kw: &str) -> Result<(), ParseError> {
         if self.eat_kw(kw) {
             Ok(())
         } else {
@@ -223,11 +328,13 @@ impl P {
         }
     }
 
-    fn is_op(&self, op: &str) -> bool {
+    /// `true` si el cursor está en ese operador o signo.
+    pub fn is_op(&self, op: &str) -> bool {
         matches!(self.peek(), Tok::Op(o) if *o == op)
     }
 
-    fn eat_op(&mut self, op: &str) -> bool {
+    /// Consume ese operador o signo si está en el cursor.
+    pub fn eat_op(&mut self, op: &str) -> bool {
         if self.is_op(op) {
             self.bump();
             true
@@ -236,7 +343,8 @@ impl P {
         }
     }
 
-    fn expect_op(&mut self, op: &str) -> Result<(), ParseError> {
+    /// Consume ese operador o signo, o da un error de sintaxis.
+    pub fn expect_op(&mut self, op: &str) -> Result<(), ParseError> {
         if self.eat_op(op) {
             Ok(())
         } else {
@@ -244,12 +352,13 @@ impl P {
         }
     }
 
-    fn binary(&self, op: BinOp, a: D, b: D, pos: usize) -> R {
+    fn binary(&self, op: BinOp, a: D<L::Ext>, b: D<L::Ext>, pos: usize) -> R<L::Ext> {
         let d = a.1.max(b.1) + 1;
         node(Expr::Binary(op, Box::new(a.0), Box::new(b.0)), d, pos)
     }
 
-    fn enter(&mut self) -> Result<(), ParseError> {
+    /// Entra en un nivel de recursión; falla si hay demasiados. Se sale con [`Parser::leave`].
+    pub fn enter(&mut self) -> Result<(), ParseError> {
         self.calls += 1;
         if self.calls > MAX_CALLS {
             return Err(ParseError {
@@ -260,7 +369,8 @@ impl P {
         Ok(())
     }
 
-    fn expr(&mut self) -> R {
+    /// Analiza una expresión.
+    pub fn expr(&mut self) -> R<L::Ext> {
         self.climb(0)
     }
 
@@ -311,16 +421,15 @@ impl P {
         Some((op, level))
     }
 
-    /// Precedencia por escalada: analiza una expresión cuyos operadores tienen nivel
-    /// `min` o mayor. Cada paréntesis anidado cuesta dos marcos de pila.
-    fn climb(&mut self, min: u8) -> R {
+    /// Analiza una expresión cuyos operadores tienen nivel de precedencia `min` o mayor.
+    pub fn climb(&mut self, min: u8) -> R<L::Ext> {
         self.enter()?;
         let r = self.climb_inner(min);
         self.calls -= 1;
         r
     }
 
-    fn climb_inner(&mut self, min: u8) -> R {
+    fn climb_inner(&mut self, min: u8) -> R<L::Ext> {
         let pos = self.pos();
         let mut a = self.prefix(min, pos)?;
         loop {
@@ -362,7 +471,7 @@ impl P {
 
     /// Operador prefijo (`NOT`, `-`, `~`, `!`, `+`) o expresión primaria.
     #[inline(never)]
-    fn prefix(&mut self, min: u8, pos: usize) -> R {
+    fn prefix(&mut self, min: u8, pos: usize) -> R<L::Ext> {
         if self.is_kw("NOT") {
             if min > LEVEL_NOT {
                 return Err(self.syntax("NOT no puede ir aquí"));
@@ -390,7 +499,7 @@ impl P {
 
     /// `IS [NOT] NULL|TRUE|FALSE|UNKNOWN` aplicado a `a`.
     #[inline(never)]
-    fn is_suffix(&mut self, a: D, pos: usize) -> R {
+    fn is_suffix(&mut self, a: D<L::Ext>, pos: usize) -> R<L::Ext> {
         self.bump();
         let negated = self.eat_kw("NOT");
         let what = if self.eat_kw("NULL") {
@@ -409,9 +518,12 @@ impl P {
 
     /// `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...` o `[NOT] LIKE ... [ESCAPE ...]`
     /// aplicado a `e`.
-    fn predicate(&mut self, e: D, negated: bool, pos: usize) -> R {
+    fn predicate(&mut self, e: D<L::Ext>, negated: bool, pos: usize) -> R<L::Ext> {
         if self.eat_kw("IN") {
             self.expect_op("(")?;
+            if L::starts_subquery(self) {
+                return L::in_subquery(self, e, negated);
+            }
             let mut list = Vec::new();
             let mut d = e.1;
             loop {
@@ -471,7 +583,7 @@ impl P {
         )
     }
 
-    fn collate(&mut self) -> R {
+    fn collate(&mut self) -> R<L::Ext> {
         let mut a = self.primary()?;
         loop {
             let pos = self.pos();
@@ -494,7 +606,9 @@ impl P {
         }
     }
 
-    fn args(&mut self) -> Result<(Vec<Expr>, usize), ParseError> {
+    /// Argumentos de una llamada, con el cursor tras el paréntesis que abre: la lista y
+    /// su profundidad máxima.
+    pub fn args(&mut self) -> Result<Args<L::Ext>, ParseError> {
         let mut out = Vec::new();
         let mut d = 0;
         if self.eat_op(")") {
@@ -511,7 +625,7 @@ impl P {
         }
     }
 
-    fn func(&self, f: Func, args: Vec<Expr>, d: usize, pos: usize) -> R {
+    fn func(&self, f: Func, args: Vec<Expr<L::Ext>>, d: usize, pos: usize) -> R<L::Ext> {
         let (min, max) = f.arity();
         if args.len() < min || max.is_some_and(|m| args.len() > m) {
             return Err(ParseError {
@@ -524,7 +638,10 @@ impl P {
 
     /// Literal, paréntesis, columna o función. Las formas especiales van en funciones
     /// aparte para que el camino recursivo use marcos de pila pequeños.
-    fn primary(&mut self) -> R {
+    fn primary(&mut self) -> R<L::Ext> {
+        if let Some(r) = L::primary(self) {
+            return r;
+        }
         let pos = self.pos();
         let w = match self.bump() {
             Tok::Lit(l) => return Ok((Expr::Lit(l), 1)),
@@ -582,7 +699,7 @@ impl P {
     }
 
     #[inline(never)]
-    fn paren(&mut self) -> R {
+    fn paren(&mut self) -> R<L::Ext> {
         let e = self.expr()?;
         if self.is_op(",") {
             return Err(self.syntax("las filas (a, b) no se admiten aquí"));
@@ -593,7 +710,7 @@ impl P {
 
     /// Palabras con sintaxis propia: `NULL`, `CASE`, `CAST`, `DATE '...'`, `TRIM(...)`...
     #[inline(never)]
-    fn special(&mut self, up: &str, pos: usize) -> Option<R> {
+    fn special(&mut self, up: &str, pos: usize) -> Option<R<L::Ext>> {
         Some(match up {
             "NULL" => Ok((Expr::Lit(Lit::Null), 1)),
             "TRUE" => Ok((Expr::Lit(Lit::Bool(true)), 1)),
@@ -609,12 +726,12 @@ impl P {
     }
 
     #[inline(never)]
-    fn bare_word(&mut self, w: String, up: &str, pos: usize) -> R {
+    fn bare_word(&mut self, w: String, up: &str, pos: usize) -> R<L::Ext> {
         if NILADIC.contains(&up) {
             let f = Func::by_name(up).expect("niládica conocida");
             return Ok((Expr::Func(f, Vec::new()), 1));
         }
-        if RESERVED.contains(&up) {
+        if RESERVED.contains(&up) || L::reserved(up) {
             return Err(ParseError {
                 pos,
                 kind: ParseErrorKind::Syntax(format!("palabra reservada {up}")),
@@ -624,7 +741,7 @@ impl P {
     }
 
     #[inline(never)]
-    fn cast_expr(&mut self, cast: bool, pos: usize) -> R {
+    fn cast_expr(&mut self, cast: bool, pos: usize) -> R<L::Ext> {
         self.expect_op("(")?;
         let e = self.expr()?;
         if cast {
@@ -638,7 +755,7 @@ impl P {
     }
 
     #[inline(never)]
-    fn call_mod(&mut self, pos: usize) -> R {
+    fn call_mod(&mut self, pos: usize) -> R<L::Ext> {
         self.expect_op("(")?;
         let (mut args, d) = self.args()?;
         if args.len() != 2 {
@@ -657,7 +774,7 @@ impl P {
     }
 
     #[inline(never)]
-    fn call_trim(&mut self, pos: usize) -> R {
+    fn call_trim(&mut self, pos: usize) -> R<L::Ext> {
         self.expect_op("(")?;
         let side = if self.eat_kw("BOTH") {
             Some(TrimSide::Both)
@@ -695,7 +812,7 @@ impl P {
     }
 
     #[inline(never)]
-    fn call_substring(&mut self, pos: usize) -> R {
+    fn call_substring(&mut self, pos: usize) -> R<L::Ext> {
         self.expect_op("(")?;
         let s = self.expr()?;
         if self.eat_kw("FROM") {
@@ -721,7 +838,7 @@ impl P {
         self.func(Func::Substring, args, d.max(s.1), pos)
     }
 
-    fn case(&mut self, pos: usize) -> R {
+    fn case(&mut self, pos: usize) -> R<L::Ext> {
         let mut d = 0;
         let operand = if self.is_kw("WHEN") {
             None
@@ -760,8 +877,8 @@ impl P {
         )
     }
 
-    /// Entero sin signo entre paréntesis, como en `CHAR(10)`.
-    fn paren_int(&mut self) -> Result<Option<u64>, ParseError> {
+    /// Entero sin signo entre paréntesis, como en `CHAR(10)`, si lo hay.
+    pub fn paren_int(&mut self) -> Result<Option<u64>, ParseError> {
         if !self.eat_op("(") {
             return Ok(None);
         }
@@ -770,7 +887,8 @@ impl P {
         Ok(Some(n))
     }
 
-    fn uint(&mut self) -> Result<u64, ParseError> {
+    /// Consume un entero sin signo.
+    pub fn uint(&mut self) -> Result<u64, ParseError> {
         match self.bump() {
             Tok::Lit(Lit::Int(n)) => Ok(n as u64),
             Tok::Lit(Lit::UInt(n)) => Ok(n),
@@ -793,7 +911,8 @@ impl P {
         }
     }
 
-    fn cast_type(&mut self) -> Result<CastType, ParseError> {
+    /// Tipo destino de un `CAST`.
+    pub fn cast_type(&mut self) -> Result<CastType, ParseError> {
         let Tok::Word(w) = self.bump() else {
             return Err(self.syntax("se esperaba un tipo"));
         };
