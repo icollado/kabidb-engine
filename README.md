@@ -70,6 +70,10 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - `foreign_key_checks = 0` no comprueba las claves foráneas, pero marca como no
 >   fiables las de la tabla escrita y las que apuntan a ella, hasta que se validan
 >   (`ALTER TABLE ... VALIDATE CONSTRAINT`). MySQL no deja rastro.
+> - Mensajes del protocolo de cliente de MySQL (`kabi-wire`): paquetes, saludo,
+>   respuestas `OK`, `ERR` y `EOF`, definiciones de columna, filas de texto y binarias, y
+>   las órdenes (`COM_QUERY`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`...). Aún sin
+>   conexión ni autenticación: son los bytes, en los dos sentidos.
 > - `AUTO_INCREMENT` con un contador por tabla que no retrocede con un `ROLLBACK` ni se
 >   repite tras una caída, y `DEFAULT (expr)` (`DEFAULT CURRENT_TIMESTAMP`) evaluado en
 >   cada sentencia. Los dos se exportan a los seis motores.
@@ -312,6 +316,19 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
 ```bash
 cargo test -p kabi-sql --test exec_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test exec_sim
+```
+
+El códec del protocolo (`kabi-wire`) se prueba con mensajes al azar de todas las
+clases y con capacidades al azar:
+
+- lo que se escribe y se lee vuelve igual, también partido en paquetes que llegan en
+  trozos de cualquier tamaño;
+- con bytes cambiados, cortados o añadidos, cada lector da un error o un mensaje, nunca
+  un pánico ni una lectura fuera del mensaje.
+
+```bash
+cargo test -p kabi-wire --test wire_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-wire --test wire_sim
 ```
 
 ## Licencia

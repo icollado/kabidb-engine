@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 kabi-types.workspace = true
+
+[dev-dependencies]
+kabi-sim.workspace = true

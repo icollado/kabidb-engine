@@ -760,7 +760,8 @@ impl Sim {
         let reference = match op {
             BinOp::Add => Some(p + q),
             BinOp::Sub => Some(p - q),
-            BinOp::Mul => Some(p * q),
+            // Si no cabe ni en 128 bits, tampoco cabe en el resultado.
+            BinOp::Mul => Some(p.checked_mul(q).unwrap_or(i128::MAX)),
             _ if q == 0 => None,
             BinOp::IntDiv => Some(p / q),
             _ => Some(p % q),

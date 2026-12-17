@@ -221,6 +221,7 @@ version = "0.0.1"
 name = "kabi-wire"
 version = "0.0.1"
 dependencies = [
+ "kabi-sim",
  "kabi-types",
 ]
 

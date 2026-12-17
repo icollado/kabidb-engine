@@ -100,6 +100,14 @@ de `kabi-env`.
   tabla y las que apuntan a ella (`Database::distrust_foreign_keys`). Las tablas de
   `information_schema` (`exec/show.rs`) se calculan del catálogo al planificar y son de
   solo lectura.
+- Los desbordamientos aritméticos son pánicos también en release
+  (`overflow-checks = true`): donde un valor puede dar la vuelta se usa aritmética
+  comprobada o se acota antes.
+- En `kabi-wire`, lo que llega es de un cliente que puede no estar autenticado: se lee
+  solo con `codec::Reader`, que nunca pasa del final del mensaje, y ninguna longitud
+  recibida reserva memoria antes de comprobar que sus bytes están. Cada mensaje tiene
+  `encode` y `decode`, y entra en `wire_sim`. Un cambio en el códec:
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-wire --test wire_sim`.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

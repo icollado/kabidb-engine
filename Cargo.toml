@@ -52,6 +52,9 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 
 [profile.release]
+# Un desbordamiento aritmético es un pánico también en producción: mejor parar que
+# seguir con un valor que ha dado la vuelta.
+overflow-checks = true
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
