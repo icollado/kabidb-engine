@@ -42,7 +42,7 @@ pub fn order(a: &Value, b: &Value, ty: Ty) -> Ordering {
 fn fsp_of(micros: u64) -> u8 {
     let mut fsp = 6;
     let mut m = micros % 1_000_000;
-    while fsp > 0 && m % 10 == 0 {
+    while fsp > 0 && m.is_multiple_of(10) {
         m /= 10;
         fsp -= 1;
     }

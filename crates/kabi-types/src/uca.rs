@@ -157,14 +157,14 @@ pub fn sort_key(s: &str, out: &mut Vec<u8>) {
     let mut i = 0;
     while i < cps.len() {
         let cp = cps[i];
-        if let Some(list) = t.contractions.get(&cp) {
-            if let Some((seq, w)) = list.iter().find(|(seq, _)| cps[i..].starts_with(seq)) {
-                for &w in w {
-                    out.extend_from_slice(&w.to_be_bytes());
-                }
-                i += seq.len();
-                continue;
+        if let Some(list) = t.contractions.get(&cp)
+            && let Some((seq, w)) = list.iter().find(|(seq, _)| cps[i..].starts_with(seq))
+        {
+            for &w in w {
+                out.extend_from_slice(&w.to_be_bytes());
             }
+            i += seq.len();
+            continue;
         }
         push_char(t, cp, out);
         i += 1;

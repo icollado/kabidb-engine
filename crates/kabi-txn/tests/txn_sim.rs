@@ -785,10 +785,10 @@ impl Sim {
         }
         // Cierre: se abortan las transacciones vivas y todo lo confirmado debe sobrevivir.
         for i in 0..self.sessions.len() {
-            if let Some(txn) = self.sessions[i].txn {
-                if self.m().rollback(txn).is_err() {
-                    break;
-                }
+            if let Some(txn) = self.sessions[i].txn
+                && self.m().rollback(txn).is_err()
+            {
+                break;
             }
         }
         self.crash();

@@ -67,17 +67,18 @@ impl SimDisk {
             apply(&mut self.durable, op);
         }
         // La primera operación que no sobrevive entera puede quedar rota a medias.
-        if let Some(Op::Write { offset, data }) = pending.get(keep) {
-            if !data.is_empty() && rng.chance(0.5) {
-                let torn = rng.below(data.len() as u64) as usize;
-                apply(
-                    &mut self.durable,
-                    &Op::Write {
-                        offset: *offset,
-                        data: data[..torn].to_vec(),
-                    },
-                );
-            }
+        if let Some(Op::Write { offset, data }) = pending.get(keep)
+            && !data.is_empty()
+            && rng.chance(0.5)
+        {
+            let torn = rng.below(data.len() as u64) as usize;
+            apply(
+                &mut self.durable,
+                &Op::Write {
+                    offset: *offset,
+                    data: data[..torn].to_vec(),
+                },
+            );
         }
         self.current = self.durable.clone();
         self.fail_next_sync = false;

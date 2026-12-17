@@ -55,10 +55,12 @@ pub(crate) fn query(p: &mut P) -> Res<Query> {
         return Err(unsupported(p, "SELECT ... INTO"));
     }
     // Una consulta entre paréntesis sin nada detrás es ella misma.
-    if order_by.is_empty() && limit.is_none() && lock.is_none() {
-        if let SetExpr::Query(q) = body {
-            return Ok(*q);
-        }
+    if order_by.is_empty()
+        && limit.is_none()
+        && lock.is_none()
+        && let SetExpr::Query(q) = body
+    {
+        return Ok(*q);
     }
     Ok(Query {
         body,

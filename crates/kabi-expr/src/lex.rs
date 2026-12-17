@@ -142,7 +142,7 @@ pub(crate) fn lex(s: &str, statements: bool) -> Result<(Toks, usize), ParseError
                 )
             })?;
             let digits = &s[i + 2..i + 2 + end];
-            if digits.len() % 2 != 0 {
+            if !digits.len().is_multiple_of(2) {
                 return Err(err(i, ParseErrorKind::BadLiteral(format!("X'{digits}'"))));
             }
             out.push((Tok::Lit(Lit::Hex(hex(digits, i)?)), start));
@@ -431,20 +431,19 @@ fn number(s: &str, start: usize) -> Result<(Lit, usize), ParseError> {
     }
     if !point {
         let digits = text.trim_start_matches('0');
-        if digits.len() <= 20 {
-            if let Ok(n) = digits
+        if digits.len() <= 20
+            && let Ok(n) = digits
                 .parse::<u64>()
                 .or_else(|e| if digits.is_empty() { Ok(0) } else { Err(e) })
-            {
-                return Ok((
-                    if n <= i64::MAX as u64 {
-                        Lit::Int(n as i64)
-                    } else {
-                        Lit::UInt(n)
-                    },
-                    i,
-                ));
-            }
+        {
+            return Ok((
+                if n <= i64::MAX as u64 {
+                    Lit::Int(n as i64)
+                } else {
+                    Lit::UInt(n)
+                },
+                i,
+            ));
         }
     }
     let (int, frac) = text.split_once('.').unwrap_or((text, ""));

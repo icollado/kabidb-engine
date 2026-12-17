@@ -186,16 +186,15 @@ impl<D: Disk> Database<D> {
             }
             columns.push(cols[j] as u16);
         }
-        if spec.on_delete == FkAction::SetNull || spec.on_update == FkAction::SetNull {
-            if let Some(&c) = columns
+        if (spec.on_delete == FkAction::SetNull || spec.on_update == FkAction::SetNull)
+            && let Some(&c) = columns
                 .iter()
                 .find(|&&c| !child.columns[c as usize].nullable)
-            {
-                return Err(DbError::FkSetNullNotNull {
-                    fk: name,
-                    column: child.columns[c as usize].name.clone(),
-                });
-            }
+        {
+            return Err(DbError::FkSetNullNotNull {
+                fk: name,
+                column: child.columns[c as usize].name.clone(),
+            });
         }
         Ok(ForeignKey {
             name,

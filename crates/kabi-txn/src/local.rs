@@ -1247,11 +1247,11 @@ impl<D: Disk> TxnManager<D> {
             match e {
                 Entry::Row { table, key, before } => {
                     let tree = self.tree(*table);
-                    if let Some(rec) = tree.get(&mut self.store, key)? {
-                        if decode_header(&rec).writer == Writer::Txn(txn) {
-                            self.restore(*table, key, before.as_deref())?;
-                            self.stats.reverted_by_purge += 1;
-                        }
+                    if let Some(rec) = tree.get(&mut self.store, key)?
+                        && decode_header(&rec).writer == Writer::Txn(txn)
+                    {
+                        self.restore(*table, key, before.as_deref())?;
+                        self.stats.reverted_by_purge += 1;
                     }
                     self.versions.delete(&mut self.store, vk)?;
                 }

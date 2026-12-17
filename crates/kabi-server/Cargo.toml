@@ -29,7 +29,7 @@ kabi-agent.workspace = true
 kabi-wire.workspace = true
 kabi-types.workspace = true
 kabi-env.workspace = true
+kabi-catalog.workspace = true
 
 [dev-dependencies]
 kabi-sim.workspace = true
-kabi-catalog.workspace = true

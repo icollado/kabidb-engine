@@ -122,6 +122,11 @@ de `kabi-env`.
   caché de la autenticación rápida se valida contra la derivación guardada de la cuenta.
   Un cambio en la conexión:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim`.
+- El nodo en disco (`kabi-server/src/node.rs`): nunca se inicializa sobre un directorio
+  con algo dentro, la clave maestra se crea ya con permisos de solo su dueño y no se
+  abre si otros la pueden leer, y el directorio se bloquea mientras hay un servidor. La
+  contraseña de `root` no se escribe en ningún fichero ni registro: solo se enseña, una
+  vez, la que se genera.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

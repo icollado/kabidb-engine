@@ -103,12 +103,10 @@ impl Checker {
             ),
             None => {
                 self.committed.insert(index, entry.clone());
-                if !entry.data.is_empty() {
-                    if let Some(prev) = self.values.insert(entry.data.clone(), index) {
-                        panic!(
-                            "semilla {seed}: la misma propuesta se confirmó en {prev} y {index}"
-                        );
-                    }
+                if !entry.data.is_empty()
+                    && let Some(prev) = self.values.insert(entry.data.clone(), index)
+                {
+                    panic!("semilla {seed}: la misma propuesta se confirmó en {prev} y {index}");
                 }
             }
         }

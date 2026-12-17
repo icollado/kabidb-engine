@@ -76,6 +76,9 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   sin ningún permiso sobre una tabla el error es el de tabla inexistente. La
 >   contraseña se guarda derivada (PBKDF2-HMAC-SHA-512 con sal), y cinco fallos
 >   seguidos bloquean la cuenta quince minutos.
+> - Nodo en disco (`kabid init`): un directorio con los datos cifrados y, aparte, la
+>   clave maestra, solo legible por su dueño. `root` sale de la inicialización con
+>   contraseña. Dos servidores no abren el mismo directorio, y sin la clave no arranca.
 > - Conexión de un cliente de MySQL (`kabi-server`): saludo, autenticación
 >   `caching_sha2_password` (la contraseña solo viaja por un canal seguro; después basta
 >   la respuesta a un reto) y las órdenes `COM_QUERY`, `COM_STMT_PREPARE`,
@@ -125,14 +128,14 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
 | `kabi-client` | Driver Rust y API de administración del clúster |
-| `kabi-server` | Binario del nodo (`kabid`) |
+| `kabi-server` | El nodo en disco, la conexión de un cliente y el binario `kabid` |
 | `kabi-tests` | Compatibilidad, Jepsen/Elle y benchmarks |
 
 ## Compilar
 
 ```bash
 cargo build                 # todo el workspace
-cargo run -p kabi-server    # arranca el nodo (kabid)
+cargo run -p kabi-server -- init --dir ./nodo   # inicializa un nodo (kabid)
 cargo test                  # pruebas
 cargo clippy --all-targets  # lints
 ```

@@ -85,7 +85,7 @@ impl Lit {
     pub fn is_canonical(&self) -> bool {
         use kabi_types::temporal::{DAY_MICROS, TIME_MAX};
         let frac_ok =
-            |micros: u64, fsp: u8| fsp <= 6 && micros % 10u64.pow(6 - u32::from(fsp)) == 0;
+            |micros: u64, fsp: u8| fsp <= 6 && micros.is_multiple_of(10u64.pow(6 - u32::from(fsp)));
         match self {
             Lit::Int(n) => *n >= 0,
             Lit::UInt(u) => *u > i64::MAX as u64,

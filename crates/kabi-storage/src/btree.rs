@@ -635,11 +635,11 @@ impl BTree {
     ) -> Result<Option<Vec<u8>>> {
         let need = k.len() + v.len() + SLOT;
         let mut f = store.bm.fix_root(self.root)?;
-        if !self.has_room(&store.bm, f, need) {
-            if let Err(e) = self.split_root(store, f) {
-                store.bm.unfix(f);
-                return Err(e);
-            }
+        if !self.has_room(&store.bm, f, need)
+            && let Err(e) = self.split_root(store, f)
+        {
+            store.bm.unfix(f);
+            return Err(e);
         }
         for depth in 0.. {
             assert!(depth < 64, "árbol con ciclo o demasiado profundo");

@@ -457,7 +457,7 @@ fn keyed(store: &mut Store<SimDisk>, schema: KeyId) -> BTree {
 
 fn all_pages(disks: &Disks) -> Vec<Vec<u8>> {
     let mut pages: Vec<Vec<u8>> = bytes(&disks.0[0])
-        .chunks_exact(PAGE)
+        .chunks(PAGE)
         .map(<[u8]>::to_vec)
         .collect();
     let dw = bytes(&disks.1);
@@ -558,7 +558,7 @@ fn a_live_page_cannot_pass_for_a_shredded_one() {
     let (mut data, dw, wal, control) = store.into_disks();
     let disk = bytes(&data[0]);
     let mut changed = 0;
-    for (n, chunk) in disk.chunks_exact(PAGE).enumerate() {
+    for (n, chunk) in disk.chunks(PAGE).enumerate() {
         if page_key(chunk) != 1 {
             continue;
         }
