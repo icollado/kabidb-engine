@@ -725,6 +725,8 @@ pub enum Statement {
     PurgeRecycleBin,
     /// `EXPORT SCHEMA`.
     Export(Export),
+    /// `ANALYZE TABLE t, ...`: calcula las estadísticas del optimizador.
+    Analyze(Vec<ObjectName>),
     /// `LOCK TABLES t READ|WRITE, ...`; el `bool` es `WRITE`.
     LockTables(Vec<(ObjectName, bool)>),
     /// `UNLOCK TABLES`.

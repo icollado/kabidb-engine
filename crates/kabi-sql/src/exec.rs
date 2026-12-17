@@ -18,7 +18,7 @@ use crate::ast::{Assigned, Isolation, SetItem, Statement, VarScope};
 use crate::parse::{SqlError, parse};
 use kabi_catalog::{Database, DbError};
 use kabi_env::Disk;
-use kabi_expr::{BindError, Ctx, EvalError, Ty};
+use kabi_expr::{BindError, Coercibility, Ctx, EvalError, Ty};
 use kabi_txn::{TxnError, TxnId};
 use kabi_types::{DateTime, Value};
 use std::collections::HashMap;
@@ -455,7 +455,38 @@ impl<D: Disk> Engine<D> {
             Statement::Update(u) => dml::update(db, cx, txn, u),
             Statement::Delete(d) => dml::delete(db, cx, txn, d),
             Statement::Show(_) => Err(pending("SHOW")),
-            Statement::Explain { .. } => Err(pending("EXPLAIN")),
+            Statement::Explain {
+                analyze,
+                format,
+                statement,
+            } => {
+                let (columns, rows) = query::explain(db, cx, txn, statement, *analyze, *format)?;
+                Ok(Outcome::Rows { columns, rows })
+            }
+            Statement::Analyze(tables) => {
+                // Como MySQL: una fila por tabla con el resultado.
+                let text = |s: String| Value::Bytes(s.into_bytes());
+                let mut rows = Vec::new();
+                for t in tables {
+                    let (schema, d) = bind::table_of(db, cx, txn, t)?;
+                    db.analyze(txn, &d)?;
+                    rows.push(vec![
+                        text(format!("{schema}.{}", d.name)),
+                        text("analyze".to_string()),
+                        text("status".to_string()),
+                        text("OK".to_string()),
+                    ]);
+                }
+                let ty = Ty::Str(kabi_types::Collation::Utf8mb4AiCi, Coercibility::Coercible);
+                let columns = ["Table", "Op", "Msg_type", "Msg_text"]
+                    .iter()
+                    .map(|n| ResultColumn {
+                        name: n.to_string(),
+                        ty,
+                    })
+                    .collect();
+                Ok(Outcome::Rows { columns, rows })
+            }
             Statement::Export(_) => Err(pending("EXPORT SCHEMA")),
             Statement::PurgeTable(_) | Statement::PurgeRecycleBin => Err(pending("PURGE")),
             other => ddl::run(db, cx, txn, other),

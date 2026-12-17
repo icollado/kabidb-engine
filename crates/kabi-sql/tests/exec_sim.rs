@@ -294,6 +294,8 @@ struct Totals {
     reopens: u64,
     indexes: u64,
     queries: u64,
+    analyzes: u64,
+    plans: u64,
 }
 
 impl Totals {
@@ -306,6 +308,8 @@ impl Totals {
         self.reopens += o.reopens;
         self.indexes += o.indexes;
         self.queries += o.queries;
+        self.analyzes += o.analyzes;
+        self.plans += o.plans;
     }
 }
 
@@ -961,6 +965,44 @@ impl Sim {
             ));
         }
         self.totals.queries += 1;
+        // El plan de la misma consulta, en sus tres formas: no cambia nada.
+        if self.rng.chance(0.1) {
+            for how in ["", "analyze ", "format=json "] {
+                match self.run(&format!("explain {how}{sql}")) {
+                    Ok(Outcome::Rows { rows, .. }) if rows.len() == 1 => {}
+                    other => self.fail(format!("se esperaba un plan: {other:?}")),
+                }
+                self.totals.plans += 1;
+            }
+        }
+    }
+
+    /// `ANALYZE TABLE`: desde aquí el optimizador decide con estadísticas, que se
+    /// quedan viejas con las escrituras siguientes. Los resultados no pueden cambiar.
+    fn analyze(&mut self) {
+        let tables = self.pick(&["t", "u", "t, u", "u, t"]);
+        match self.run(&format!("analyze table {tables}")) {
+            Ok(Outcome::Rows { rows, .. }) if rows.len() == 1 + tables.matches(',').count() => {}
+            other => self.fail(format!("se esperaba el resultado de ANALYZE: {other:?}")),
+        }
+        self.totals.analyzes += 1;
+        // Las estadísticas cuentan las filas que ve la sesión.
+        for (table, n) in [("t", self.cur.rows.len()), ("u", self.cur.other.len())] {
+            if !tables.contains(table) {
+                continue;
+            }
+            let plan = match self.run(&format!("explain select * from {table}")) {
+                Ok(Outcome::Rows { rows, .. }) => match &rows[0][0] {
+                    Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    v => panic!("texto: {v:?}"),
+                },
+                other => self.fail(format!("se esperaba un plan: {other:?}")),
+            };
+            if !plan.ends_with(&format!(" rows={})", n.max(1))) {
+                self.fail(format!("el plan no cuenta {n} filas: {plan}"));
+            }
+        }
+        self.settle();
     }
 
     fn write_other(&mut self) {
@@ -1012,12 +1054,43 @@ impl Sim {
                         }
                     }
                 }
-                let sql = if self.rng.chance(0.5) {
-                    format!("select id, k from t join u on r = id{wh} order by id, k")
-                } else {
-                    format!("select id, k from t, u where r = id{and} order by id, k")
+                let sql = match self.rng.below(4) {
+                    0 => format!("select id, k from t join u on r = id{wh} order by id, k"),
+                    1 => format!("select id, k from t, u where r = id{and} order by id, k"),
+                    // Con la grande escrita al final, y por una tabla derivada.
+                    2 => format!("select id, k from u join t on id = r{wh} order by id, k"),
+                    _ => format!(
+                        "select id, k from t join (select k, r from u) d on d.r = id{wh} \
+                         order by id, k"
+                    ),
                 };
                 self.expect_ints(&sql, want);
+                // Tres tablas: `u` dos veces, enlazada consigo misma por otra columna.
+                if self.rng.chance(0.4) {
+                    let mut want = Vec::new();
+                    for t in &rows {
+                        for (k, r, g) in &other {
+                            for (k2, _, _) in &other {
+                                if *r == Some(t.id) && *k2 == g + 1 {
+                                    want.push(vec![some(t.id), some(*k), some(*k2)]);
+                                }
+                            }
+                        }
+                    }
+                    want.sort();
+                    let sql = if self.rng.chance(0.5) {
+                        format!(
+                            "select id, u.k, y.k from u y, u, t where u.r = id and \
+                             y.k = u.g + 1{and} order by 1, 2, 3"
+                        )
+                    } else {
+                        format!(
+                            "select id, u.k, y.k from t join u on u.r = id join u y \
+                             on y.k = u.g + 1{wh} order by 1, 2, 3"
+                        )
+                    };
+                    self.expect_ints(&sql, want);
+                }
             }
             // LEFT JOIN: la condición sobre `u` va en el ON y no quita filas de `t`.
             2 | 3 => {
@@ -1148,7 +1221,8 @@ impl Sim {
 
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
-            match self.rng.below(120) {
+            match self.rng.below(124) {
+                120..=123 => self.analyze(),
                 100..=107 => self.write_other(),
                 108..=119 => self.query(),
                 0..=34 => self.select(),
@@ -1249,6 +1323,6 @@ fn exec_sim() {
     if seeds.len() >= 32 {
         assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
         assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
-        assert!(total.queries > 0);
+        assert!(total.queries > 0 && total.analyzes > 0 && total.plans > 0);
     }
 }

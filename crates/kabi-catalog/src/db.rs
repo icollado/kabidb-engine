@@ -31,7 +31,9 @@ use std::fmt;
 use std::sync::Arc;
 
 mod fk;
+mod stats;
 use fk::child_index;
+pub use stats::{Bucket, ColumnStats, STATS_BUCKETS, STATS_PREFIX, TableStats, stats_key};
 
 /// Raíz del árbol del catálogo: la tercera página fija, tras las del gestor de
 /// transacciones (como el `bootstrap$` de Oracle o la página de arranque de SQL Server).
@@ -1960,6 +1962,7 @@ impl<D: Disk> Database<D> {
                 self.tm.delete(txn, CATALOG_ROOT, &ak)?;
             }
             self.auto.remove(&e.id);
+            self.drop_stats(txn, e.id)?;
             let keys = self.table_keys(&d)?;
             for i in std::iter::once(&d.primary).chain(&d.secondary) {
                 self.tm.drop_tree(txn, i.root, false)?;

@@ -607,6 +607,7 @@ fn joins_use_the_inner_index() {
         .collect();
     t.run(&format!("insert into big values {}", values.join(", ")))
         .unwrap();
+    t.run("analyze table big").unwrap();
     let read = |t: &mut T, sql: &str, want: &[&str]| {
         let before = t.e.stats();
         assert_eq!(t.rows(sql), want, "{sql}");
@@ -625,24 +626,25 @@ fn joins_use_the_inner_index() {
         ),
         (10, 1)
     );
-    // La condición del JOIN escrita en el WHERE vale igual. El rango de `p.id > 3` es
-    // inclusivo: lee también el 3 y el filtro lo quita.
+    // La condición del JOIN escrita en el WHERE vale igual. `people` no tiene
+    // estadísticas: al entrar en un join se leen sus 5 filas una vez (muestreo) y se
+    // filtran en memoria; de `big` se leen las dos que casan.
     assert_eq!(
         read(
             &mut t,
             "select count(*) from people p, big b where b.id = p.id + 100 and p.id > 3",
             &["2"]
         ),
-        (5, 0)
+        (7, 1)
     );
-    // Por un índice secundario: 12 filas de big por cada una de people.
+    // Por un índice secundario: 12 filas de big por la fila de people que queda.
     assert_eq!(
         read(
             &mut t,
             "select count(*) from people p join big b on b.w = p.id where p.id = 2",
             &["12"]
         ),
-        (13, 0)
+        (17, 1)
     );
     // Subconsulta correlacionada: lo mismo.
     assert_eq!(

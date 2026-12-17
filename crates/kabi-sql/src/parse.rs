@@ -707,6 +707,7 @@ fn statement(p: &mut P) -> Res<Statement> {
         "EXPLAIN" | "DESCRIBE" | "DESC" => dml::explain(p),
         "FLASHBACK" | "UNDROP" | "PURGE" | "EXPORT" => ddl::own(p),
         "LOCK" => dml::lock_tables(p),
+        "ANALYZE" => dml::analyze(p),
         "UNLOCK" => {
             p.bump();
             if !eat_any(p, &["TABLES", "TABLE"]) {
@@ -715,9 +716,9 @@ fn statement(p: &mut P) -> Res<Statement> {
             Ok(Statement::UnlockTables)
         }
         "WITH" => Err(unsupported(p, "WITH (expresiones de tabla comunes)")),
-        "CALL" | "GRANT" | "REVOKE" | "TRUNCATE" | "RENAME" | "ANALYZE" | "OPTIMIZE" | "LOAD"
-        | "PREPARE" | "EXECUTE" | "DEALLOCATE" | "HANDLER" | "DO" | "TABLE" | "VALUES" | "KILL"
-        | "FLUSH" | "RESET" | "CHECK" | "REPAIR" | "XA" | "INSTALL" | "UNINSTALL" => {
+        "CALL" | "GRANT" | "REVOKE" | "TRUNCATE" | "RENAME" | "OPTIMIZE" | "LOAD" | "PREPARE"
+        | "EXECUTE" | "DEALLOCATE" | "HANDLER" | "DO" | "TABLE" | "VALUES" | "KILL" | "FLUSH"
+        | "RESET" | "CHECK" | "REPAIR" | "XA" | "INSTALL" | "UNINSTALL" => {
             Err(unsupported(p, &format!("la sentencia {w}")))
         }
         _ => Err(p.syntax("se esperaba una sentencia")),

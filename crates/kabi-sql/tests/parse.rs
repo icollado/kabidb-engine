@@ -384,6 +384,12 @@ fn session_statements_normalize() {
             "LOCK TABLES `a` WRITE, `b` READ",
         ),
         ("unlock tables", "UNLOCK TABLES"),
+        ("analyze table a", "ANALYZE TABLE `a`"),
+        (
+            "analyze no_write_to_binlog table a, db.b",
+            "ANALYZE TABLE `a`, `db`.`b`",
+        ),
+        ("analyze local table a", "ANALYZE TABLE `a`"),
     ];
     for (sql, want) in cases {
         assert_eq!(norm(sql), want, "{sql}");

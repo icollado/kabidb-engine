@@ -778,6 +778,10 @@ impl Display for Statement {
                     write!(f, "{t} {}", if *write { "WRITE" } else { "READ" })
                 })
             }
+            Statement::Analyze(tables) => {
+                f.write_str("ANALYZE TABLE ")?;
+                join(f, tables, ", ", |f, t| write!(f, "{t}"))
+            }
             Statement::UnlockTables => f.write_str("UNLOCK TABLES"),
         }
     }

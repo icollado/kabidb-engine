@@ -557,6 +557,22 @@ pub(crate) fn explain(p: &mut P) -> Res<Statement> {
     Ok(Statement::Show(Show::Columns(table)))
 }
 
+/// `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t [, t] ...`.
+pub(crate) fn analyze(p: &mut P) -> Res<Statement> {
+    p.bump();
+    eat_any(p, &["NO_WRITE_TO_BINLOG", "LOCAL"]);
+    p.expect_kw("TABLE")?;
+    let mut tables = vec![object_name(p)?];
+    while p.eat_op(",") {
+        tables.push(object_name(p)?);
+    }
+    // Los histogramas se calculan siempre, de todas las columnas.
+    if p.is_kw("UPDATE") || p.is_kw("DROP") {
+        return Err(unsupported(p, "ANALYZE TABLE ... HISTOGRAM"));
+    }
+    Ok(Statement::Analyze(tables))
+}
+
 /// `LOCK TABLES t [AS alias] {READ [LOCAL] | [LOW_PRIORITY] WRITE}, ...`.
 pub(crate) fn lock_tables(p: &mut P) -> Res<Statement> {
     p.bump();

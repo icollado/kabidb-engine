@@ -15,22 +15,28 @@
 //! Ningún nombre de columna puede llevar un byte nulo, así que no chocan con los del
 //! usuario.
 
-use super::access::{self, Access};
+use super::access::{self, Choice, Path, Probe, Source};
 use super::bind::{self, Scope};
 use super::{Cx, ResultColumn, Run, fail, pending};
 use crate::ast::{
     AggFunc, Expr, Ext, JoinKind, JoinOn, Lock, LockWait, OrderItem, PlainExpr, Query, Select,
     SelectItem, SetExpr, TableRef,
 };
-use kabi_catalog::{Database, DbError, Rows, TableDef};
+use kabi_catalog::{Database, DbError, Rows, TableDef, TableStats};
 use kabi_env::Disk;
 use kabi_expr::{BinOp, CastType, Ctx, Func, Lit, Schema, Ty, Typed, UnOp};
 use kabi_txn::TxnId;
-use kabi_types::{Collation, ColumnType, Decimal, Value};
-use std::cell::RefCell;
+use kabi_types::{Collation, ColumnType, Decimal, Value, key};
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+
+mod explain;
+mod order;
+
+pub(crate) use explain::explain;
 
 type Row = Vec<Value>;
 
@@ -174,15 +180,62 @@ struct Sub {
     cache: RefCell<Option<Rc<Vec<Row>>>>,
 }
 
-/// Lectura de una tabla.
+/// De dónde salen las filas de una lectura.
+#[derive(Debug)]
+enum Src {
+    Table {
+        d: Arc<TableDef>,
+        stats: Option<TableStats>,
+    },
+    /// Tabla derivada: no ve nada de fuera y se materializa una vez.
+    Derived(Box<QueryPlan>),
+}
+
+/// Clave de un acceso: el valor con el que se compara una columna.
+#[derive(Debug)]
+struct Seek {
+    /// Columna de la lectura.
+    col: usize,
+    op: BinOp,
+    /// Valor, si es una constante.
+    konst: Option<Value>,
+    /// Expresión sobre el entorno, si no lo es.
+    typed: Option<Typed>,
+    /// La expresión, para `EXPLAIN`.
+    text: PlainExpr,
+}
+
+/// Acceso listo para ejecutar: ver [`Path`].
+#[derive(Debug)]
+enum Exec {
+    Full,
+    Range {
+        index: Option<String>,
+        eq: Vec<Seek>,
+        lo: Option<Box<Seek>>,
+        hi: Option<Box<Seek>>,
+    },
+    Hash {
+        keys: Vec<Seek>,
+    },
+}
+
+/// Tabla hash de una lectura: posiciones de las filas con cada clave.
+type HashTable = HashMap<Vec<u8>, Vec<usize>>;
+
+/// Lectura de una tabla o de una tabla derivada.
 #[derive(Debug)]
 struct Scan {
-    d: Arc<TableDef>,
-    scope: Scope,
+    src: Src,
+    /// Tabla o alias.
+    label: String,
+    /// Columnas, en el orden de sus filas.
+    cols: Vec<(String, ColumnType)>,
     own_ids: Vec<u32>,
     /// Columnas de la misma consulta que están en su entorno (las de su izquierda).
     env_ids: Vec<u32>,
     env_types: Vec<ColumnType>,
+    env_names: Vec<String>,
     /// Condiciones sobre sus filas, con nombres internos.
     conds: Vec<PlainExpr>,
     filter: Option<Typed>,
@@ -192,6 +245,15 @@ struct Scan {
     where_ok: bool,
     /// `FOR UPDATE`.
     lock: bool,
+    /// Acceso elegido y lo que se espera de él.
+    choice: Choice,
+    exec: Exec,
+    /// Todas sus filas, si se han leído: se leen una vez por sentencia.
+    rows: RefCell<Option<Rc<Rows>>>,
+    /// Su tabla hash; `Some(None)` si no se pudo construir.
+    hash: RefCell<Option<Option<Rc<HashTable>>>>,
+    /// Filas leídas del almacén.
+    reads: Cell<u64>,
 }
 
 #[derive(Debug)]
@@ -199,11 +261,6 @@ enum Node {
     /// Una fila sin columnas (`SELECT 1`).
     One,
     Scan(Box<Scan>),
-    /// Tabla derivada: se materializa una vez.
-    Derived {
-        plan: Box<QueryPlan>,
-        cache: RefCell<Option<Rc<Vec<Row>>>>,
-    },
     /// `JOIN`: por cada fila de `left`, las de `right` con esa fila en su entorno. Con
     /// `outer`, una fila de `left` sin pareja sale con `NULL` a la derecha.
     Apply {
@@ -215,10 +272,11 @@ enum Node {
         input: Box<Plan>,
         cond: Compiled,
     },
-    /// Pasa las `first` primeras columnas al final (un `RIGHT JOIN` se ejecuta al revés).
-    Swap {
+    /// Recoloca las columnas: la `i` del resultado es la `map[i]` de `input`. Un
+    /// `RIGHT JOIN` se ejecuta al revés, y un grupo de tablas, en el orden más barato.
+    Project {
         input: Box<Plan>,
-        first: usize,
+        map: Vec<usize>,
     },
 }
 
@@ -226,17 +284,35 @@ enum Node {
 struct Plan {
     node: Node,
     fields: Vec<Field>,
+    /// Filas que se esperan de cada ejecución.
+    est: f64,
+    /// Coste que se espera de todas sus ejecuciones.
+    cost: f64,
+    /// Ejecuciones y filas que dio.
+    stat: Cell<(u64, u64)>,
+}
+
+impl Plan {
+    fn new(node: Node, fields: Vec<Field>) -> Plan {
+        Plan {
+            node,
+            fields,
+            est: 0.0,
+            cost: 0.0,
+            stat: Cell::new((0, 0)),
+        }
+    }
 }
 
 fn plan_reach(p: &Plan) -> usize {
     match &p.node {
-        Node::One | Node::Derived { .. } => 0,
+        Node::One => 0,
         Node::Scan(s) => s.reach,
         Node::Apply { left, right, .. } => {
             plan_reach(left).max(plan_reach(right).saturating_sub(left.fields.len()))
         }
         Node::Filter { input, cond } => plan_reach(input).max(cond.reach),
-        Node::Swap { input, .. } => plan_reach(input),
+        Node::Project { input, .. } => plan_reach(input),
     }
 }
 
@@ -298,6 +374,11 @@ struct QueryPlan {
     order: Vec<(usize, bool)>,
     limit: Option<(Expr, Option<Expr>)>,
     reach: usize,
+    /// Filas y coste que se esperan de una ejecución.
+    est: f64,
+    cost: f64,
+    /// Ejecuciones y filas que dio.
+    stat: Cell<(u64, u64)>,
 }
 
 /// Lo que planificar y ejecutar una consulta necesitan.
@@ -534,6 +615,50 @@ impl<D: Disk> Q<'_, '_, D> {
             .collect()
     }
 
+    /// Nombres del entorno, para `EXPLAIN`.
+    fn env_names(&self) -> Vec<String> {
+        self.frames
+            .iter()
+            .rev()
+            .flat_map(|f| f.iter().map(Field::display))
+            .collect()
+    }
+
+    /// Lectura de `src`, con lo que hay ahora a la vista como entorno.
+    fn source(
+        &mut self,
+        src: Src,
+        label: String,
+        cols: Vec<(String, ColumnType)>,
+        fields: Vec<Field>,
+    ) -> Plan {
+        let env_ids = self.frames[self.block..]
+            .iter()
+            .rev()
+            .flat_map(|f| f.iter().map(|x| x.id))
+            .collect();
+        let scan = Scan {
+            src,
+            label,
+            cols,
+            own_ids: fields.iter().map(|f| f.id).collect(),
+            env_ids,
+            env_types: self.env_types(),
+            env_names: self.env_names(),
+            conds: Vec::new(),
+            filter: None,
+            reach: 0,
+            where_ok: self.null_side == 0,
+            lock: false,
+            choice: Choice::default(),
+            exec: Exec::Full,
+            rows: RefCell::new(None),
+            hash: RefCell::new(None),
+            reads: Cell::new(0),
+        };
+        Plan::new(Node::Scan(Box::new(scan)), fields)
+    }
+
     /// Nombre interno de una columna por su nombre: en la fila propia o, si no, en el
     /// entorno. Dos candidatas en el mismo nivel son un error (`ER_NON_UNIQ_ERROR`,
     /// 1052).
@@ -742,40 +867,22 @@ impl<D: Disk> Q<'_, '_, D> {
 
     fn scan(&mut self, name: &crate::ast::ObjectName, alias: &Option<String>) -> Run<Plan> {
         let (schema, d) = bind::table_of(self.db, self.cx, self.txn, name)?;
+        let stats = self.db.table_stats(self.txn, &d)?;
         let scope = Scope::new(&schema, &d, alias);
+        let label = alias.clone().unwrap_or_else(|| d.name.clone());
         let mut fields = Vec::with_capacity(scope.cols.len());
         for (n, ty) in &scope.cols {
             let id = self.id();
             fields.push(Field {
                 id,
                 schema: alias.is_none().then(|| schema.clone()),
-                table: Some(alias.clone().unwrap_or_else(|| d.name.clone())),
+                table: Some(label.clone()),
                 name: Some(n.clone()),
                 ty: *ty,
                 hidden: false,
             });
         }
-        let env_ids = self.frames[self.block..]
-            .iter()
-            .rev()
-            .flat_map(|f| f.iter().map(|x| x.id))
-            .collect();
-        let scan = Scan {
-            d,
-            scope,
-            own_ids: fields.iter().map(|f| f.id).collect(),
-            env_ids,
-            env_types: self.env_types(),
-            conds: Vec::new(),
-            filter: None,
-            reach: 0,
-            where_ok: self.null_side == 0,
-            lock: false,
-        };
-        Ok(Plan {
-            node: Node::Scan(Box::new(scan)),
-            fields,
-        })
+        Ok(self.source(Src::Table { d, stats }, label, scope.cols, fields))
     }
 
     /// Añade a `r` una condición sobre sus filas, ya en su contexto: a la lectura de la
@@ -788,13 +895,14 @@ impl<D: Disk> Q<'_, '_, D> {
             return Ok(r);
         }
         let cond = self.finish(p, &r.fields, 0)?;
-        Ok(Plan {
-            fields: r.fields.clone(),
-            node: Node::Filter {
+        let fields = r.fields.clone();
+        Ok(Plan::new(
+            Node::Filter {
                 input: Box::new(r),
                 cond,
             },
-        })
+            fields,
+        ))
     }
 
     fn plan_ref(&mut self, t: &TableRef) -> Run<Plan> {
@@ -830,13 +938,16 @@ impl<D: Disk> Q<'_, '_, D> {
                         hidden: false,
                     });
                 }
-                Ok(Plan {
-                    node: Node::Derived {
-                        plan: Box::new(plan),
-                        cache: RefCell::new(None),
-                    },
-                    fields,
-                })
+                let cols = fields
+                    .iter()
+                    .map(|f| (f.name.clone().unwrap_or_default(), f.ty))
+                    .collect();
+                Ok(self.source(Src::Derived(Box::new(plan)), alias.clone(), cols, fields))
+            }
+            // Un grupo de tablas con `JOIN` interno se une en el orden más barato.
+            t if order::flat(t) => {
+                let g = self.group_open(std::slice::from_ref(t))?;
+                self.group_close(g)
             }
             TableRef::Join {
                 left,
@@ -861,26 +972,27 @@ impl<D: Disk> Q<'_, '_, D> {
                 let nl = l.fields.len();
                 let mut fields = l.fields.clone();
                 fields.extend(r.fields.iter().cloned());
-                let plan = Plan {
-                    node: Node::Apply {
+                let n = fields.len();
+                let plan = Plan::new(
+                    Node::Apply {
                         left: Box::new(l),
                         right: Box::new(r),
                         outer,
                     },
                     fields,
-                };
+                );
                 if *kind != JoinKind::Right {
                     return Ok(plan);
                 }
                 let mut fields = plan.fields[nl..].to_vec();
                 fields.extend(plan.fields[..nl].iter().cloned());
-                Ok(Plan {
-                    node: Node::Swap {
+                Ok(Plan::new(
+                    Node::Project {
                         input: Box::new(plan),
-                        first: nl,
+                        map: (nl..n).chain(0..nl).collect(),
                     },
                     fields,
-                })
+                ))
             }
         }
     }
@@ -937,14 +1049,15 @@ impl<D: Disk> Q<'_, '_, D> {
         Ok(r)
     }
 
-    /// `FROM a, b, c`: joins internos de izquierda a derecha.
-    fn plan_from(&mut self, from: &[TableRef]) -> Run<Plan> {
+    /// `FROM a, b, c`: joins internos. Si todo son tablas y `JOIN` internos, queda un
+    /// grupo abierto, al que el `WHERE` añade sus condiciones antes de elegir el orden.
+    fn plan_from(&mut self, from: &[TableRef]) -> Run<From> {
         let Some((first, rest)) = from.split_first() else {
-            return Ok(Plan {
-                node: Node::One,
-                fields: Vec::new(),
-            });
+            return Ok(From::Plan(Plan::new(Node::One, Vec::new())));
         };
+        if from.iter().all(order::flat) {
+            return Ok(From::Group(self.group_open(from)?));
+        }
         let mut acc = self.plan_ref(first)?;
         for t in rest {
             self.frames.push(acc.fields.clone());
@@ -953,16 +1066,16 @@ impl<D: Disk> Q<'_, '_, D> {
             let r = r?;
             let mut fields = acc.fields.clone();
             fields.extend(r.fields.iter().cloned());
-            acc = Plan {
-                node: Node::Apply {
+            acc = Plan::new(
+                Node::Apply {
                     left: Box::new(acc),
                     right: Box::new(r),
                     outer: false,
                 },
                 fields,
-            };
+            );
         }
-        Ok(acc)
+        Ok(From::Plan(acc))
     }
 
     fn plan_select(
@@ -990,12 +1103,23 @@ impl<D: Disk> Q<'_, '_, D> {
             let mut parts = Vec::new();
             conjuncts(w, &mut parts);
             for c in parts {
-                let p = self.lower(c, &from.fields, None)?;
-                if let Some(p) = push_where(&mut from, p)? {
-                    residual.push(p);
-                }
+                let p = match &mut from {
+                    From::Plan(plan) => {
+                        let p = self.lower(c, &plan.fields, None)?;
+                        push_where(plan, p)?
+                    }
+                    From::Group(g) => {
+                        let p = self.lower(c, &g.fields, None)?;
+                        g.take(p)
+                    }
+                };
+                residual.extend(p);
             }
         }
+        let mut from = match from {
+            From::Plan(plan) => plan,
+            From::Group(g) => self.group_close(g)?,
+        };
         let own = from.fields.clone();
         let mut filters = Vec::with_capacity(residual.len());
         for p in residual {
@@ -1003,12 +1127,12 @@ impl<D: Disk> Q<'_, '_, D> {
         }
 
         // Lista de selección.
-        enum Src<'e> {
+        enum Item<'e> {
             Expr(&'e Expr),
             Field(usize),
         }
-        let mut items: Vec<(String, Option<&str>, Src<'_>)> = Vec::new();
-        let star = |items: &mut Vec<(String, Option<&str>, Src<'_>)>,
+        let mut items: Vec<(String, Option<&str>, Item<'_>)> = Vec::new();
+        let star = |items: &mut Vec<(String, Option<&str>, Item<'_>)>,
                     only: Option<&crate::ast::ObjectName>|
          -> bool {
             let before = items.len();
@@ -1024,7 +1148,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     }
                 };
                 if wanted && let Some(name) = &f.name {
-                    items.push((name.clone(), None, Src::Field(i)));
+                    items.push((name.clone(), None, Item::Field(i)));
                 }
             }
             items.len() > before
@@ -1050,14 +1174,14 @@ impl<D: Disk> Q<'_, '_, D> {
                         (None, Expr::Ext(Ext::Column { column, .. })) => column.clone(),
                         (None, e) => e.to_string(),
                     };
-                    items.push((name, alias.as_deref(), Src::Expr(expr)));
+                    items.push((name, alias.as_deref(), Item::Expr(expr)));
                 }
             }
         }
         let aggs = RefCell::new(Vec::new());
-        let item_expr = |q: &Self, src: &Src<'_>, aggs: Option<&RefCell<Vec<AggAst>>>| match src {
-            Src::Expr(e) => q.lower(e, &own, aggs),
-            Src::Field(i) => Ok(Pending {
+        let item_expr = |q: &Self, src: &Item<'_>, aggs: Option<&RefCell<Vec<AggAst>>>| match src {
+            Item::Expr(e) => q.lower(e, &own, aggs),
+            Item::Field(i) => Ok(Pending {
                 plain: col('o', *i),
                 subs: Vec::new(),
             }),
@@ -1078,7 +1202,7 @@ impl<D: Disk> Q<'_, '_, D> {
             Some(h) => {
                 let h = h.clone().rewrite(&mut |n| match n {
                     Expr::Col(c) if unknown(self, c) => match alias_of(c).map(|i| &items[i].2) {
-                        Some(Src::Expr(e)) => Some((*e).clone()),
+                        Some(Item::Expr(e)) => Some((*e).clone()),
                         _ => None,
                     },
                     _ => None,
@@ -1249,10 +1373,19 @@ impl<D: Disk> Q<'_, '_, D> {
             // seguir cumpliendo el `WHERE`. `FOR SHARE` bloquea igual que `FOR UPDATE`:
             // más fuerte, nunca menos.
             match &mut from.node {
-                Node::Scan(s) if !grouped && !sel.distinct && filters.is_empty() => s.lock = true,
+                Node::Scan(s)
+                    if !grouped
+                        && !sel.distinct
+                        && filters.is_empty()
+                        && matches!(s.src, Src::Table { .. }) =>
+                {
+                    s.lock = true
+                }
                 _ => return Err(pending("FOR UPDATE en una consulta que no es de una tabla")),
             }
         }
+        // Con todas las condiciones en su sitio, cada lectura elige su acceso.
+        seal(&mut from, 1.0)?;
         let columns = items
             .iter()
             .zip(&out_items)
@@ -1380,6 +1513,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     unify.push(t);
                 }
                 let reach = l.reach.max(r.reach);
+                let (l_est, r_est, l_cost, r_cost) = (l.est, r.est, l.cost, r.cost);
                 Ok(QueryPlan {
                     body: Body::Union {
                         left: Box::new(l),
@@ -1391,6 +1525,9 @@ impl<D: Disk> Q<'_, '_, D> {
                     order: Vec::new(),
                     limit: None,
                     reach,
+                    est: l_est + r_est,
+                    cost: l_cost + r_cost + (l_est + r_est) * access::CPU,
+                    stat: Cell::new((0, 0)),
                 })
             }
         }
@@ -1404,7 +1541,7 @@ impl<D: Disk> Q<'_, '_, D> {
         if let SetExpr::Select(sel) = &query.body {
             let (plan, columns) = self.plan_select(sel, &query.order_by, query.lock)?;
             let mut p = select_plan(plan, columns);
-            p.limit = limit;
+            p.set_limit(limit);
             return Ok(p);
         }
         if query.lock.is_some() {
@@ -1437,7 +1574,7 @@ impl<D: Disk> Q<'_, '_, D> {
             };
             p.order.push((i, o.desc));
         }
-        p.limit = limit;
+        p.set_limit(limit);
         Ok(p)
     }
 }
@@ -1459,21 +1596,121 @@ fn select_plan(plan: SelectPlan, columns: Vec<ResultColumn>) -> QueryPlan {
             see(c);
         }
     }
+    // Filas que se esperan: cada filtro deja una parte, y agrupar, un grupo o la décima
+    // parte de las filas.
+    let mut est = plan.from.est * access::SEL_OTHER.powi(plan.filters.len() as i32);
+    let cost = plan.from.cost + est * access::CPU;
+    if let Some((keys, _)) = &plan.agg {
+        est = if keys.is_empty() {
+            1.0
+        } else {
+            (est / 10.0).max(1.0)
+        };
+    }
+    if plan.having.is_some() {
+        est *= access::SEL_OTHER;
+    }
     QueryPlan {
         body: Body::Select(Box::new(plan)),
         columns,
         order: Vec::new(),
         limit: None,
         reach,
+        est,
+        cost,
+        stat: Cell::new((0, 0)),
+    }
+}
+
+impl QueryPlan {
+    /// Pone el `LIMIT`; si es un literal, acota las filas que se esperan.
+    fn set_limit(&mut self, limit: Option<(Expr, Option<Expr>)>) {
+        if let Some((Expr::Lit(Lit::Int(n)), _)) = &limit {
+            self.est = self.est.min(*n as f64);
+        }
+        self.limit = limit;
+    }
+}
+
+/// Un `FROM` planificado, o un grupo de tablas que aún espera las condiciones del
+/// `WHERE` para elegir su orden.
+enum From {
+    Plan(Plan),
+    Group(order::Group),
+}
+
+/// `true` si la expresión usa columnas de la fila propia.
+fn uses_own(e: &PlainExpr) -> bool {
+    let mut own = false;
+    e.walk(&mut |n| {
+        if let PlainExpr::Col(c) = n
+            && let Some((b'o', _)) = parse_syn(c)
+        {
+            own = true;
+        }
+    });
+    own
+}
+
+/// Elige el acceso de cada lectura de `p`, que se va a ejecutar `loops` veces, y apunta
+/// las filas y el coste que se esperan de cada operador.
+fn seal(p: &mut Plan, loops: f64) -> Run<()> {
+    let (est, cost) = match &mut p.node {
+        Node::One => (1.0, 0.0),
+        Node::Scan(s) => {
+            s.seal(loops)?;
+            let inner = match &s.src {
+                Src::Derived(plan) => plan.cost,
+                Src::Table { .. } => 0.0,
+            };
+            (s.choice.out, inner + s.choice.total(loops))
+        }
+        Node::Apply { left, right, outer } => {
+            seal(left, loops)?;
+            seal(right, loops * left.est)?;
+            let mut est = left.est * right.est;
+            if *outer {
+                est = est.max(left.est);
+            }
+            (est, left.cost + right.cost + loops * est * access::CPU)
+        }
+        Node::Filter { input, .. } => {
+            seal(input, loops)?;
+            (
+                input.est * access::SEL_OTHER,
+                input.cost + loops * input.est * access::CPU,
+            )
+        }
+        Node::Project { input, .. } => {
+            seal(input, loops)?;
+            (input.est, input.cost)
+        }
+    };
+    (p.est, p.cost) = (est, cost);
+    Ok(())
+}
+
+impl Field {
+    /// Nombre para `EXPLAIN`.
+    fn display(&self) -> String {
+        match (&self.table, &self.name) {
+            (Some(t), Some(n)) => format!("{t}.{n}"),
+            (None, Some(n)) => n.clone(),
+            _ => "?".to_string(),
+        }
     }
 }
 
 impl Scan {
+    fn types(&self) -> Vec<ColumnType> {
+        self.cols.iter().map(|(_, t)| *t).collect()
+    }
+
     /// Añade una condición sobre sus filas.
     fn push(&mut self, cond: PlainExpr) -> Run<()> {
         self.reach = self.reach.max(reach_of(&cond));
         self.conds.push(cond);
-        let own: Vec<ColumnType> = self.scope.cols.iter().map(|(_, t)| *t).collect();
+        let own = self.types();
         let all = and(&self.conds).expect("al menos una");
         self.filter = Some(kabi_expr::bind(
             &all,
@@ -1486,6 +1723,138 @@ impl Scan {
         )?);
         Ok(())
     }
+
+    /// Lo que el optimizador necesita saber de sus filas.
+    fn source<'a>(&'a self, cols: &'a [ColumnType]) -> Source<'a> {
+        match &self.src {
+            Src::Table { d, stats } => Source {
+                d: Some(d),
+                stats: stats.as_ref(),
+                rows: access::table_rows(stats.as_ref()),
+                cols,
+                cached: self.rows.borrow().is_some(),
+            },
+            Src::Derived(plan) => Source {
+                d: None,
+                stats: None,
+                rows: plan.est.max(1.0),
+                cols,
+                cached: false,
+            },
+        }
+    }
+
+    /// Elige su acceso para `loops` ejecuciones, con las condiciones que tiene.
+    fn seal(&mut self, loops: f64) -> Run<()> {
+        let cols = self.types();
+        let env = &self.env_types;
+        let col_of = |name: &str| match parse_syn(name)? {
+            (b'o', i) => Some((i, *cols.get(i)?)),
+            _ => None,
+        };
+        let names = Names {
+            own: &cols,
+            ngroups: 0,
+            env,
+            subs: &[],
+        };
+        let ty_of = |e: &PlainExpr| kabi_expr::bind(e, &names).ok().map(|t| t.ty());
+        let mut parts = Vec::new();
+        for c in &self.conds {
+            access::conjuncts(c, &mut parts);
+        }
+        let mut sargs = Vec::new();
+        let mut other = 1.0;
+        for c in parts {
+            let before = sargs.len();
+            access::sargs(c, &col_of, &ty_of, &mut sargs);
+            // La clave no puede depender de la fila que se busca.
+            let mut i = before;
+            while i < sargs.len() {
+                if uses_own(&sargs[i].key) {
+                    sargs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if sargs.len() == before {
+                other *= access::default_sel(c);
+            }
+        }
+        let choice = access::choose(&self.source(&cols), &sargs, other, loops);
+        let key = |i: usize| -> Run<Seek> {
+            let s = &sargs[i];
+            let typed = match s.konst {
+                Some(_) => None,
+                // Se evalúa sobre el entorno solo.
+                None => Some(kabi_expr::bind(
+                    &s.key,
+                    &Names {
+                        own: &[],
+                        ngroups: 0,
+                        env,
+                        subs: &[],
+                    },
+                )?),
+            };
+            Ok(Seek {
+                col: s.col,
+                op: s.op,
+                konst: s.konst.clone(),
+                typed,
+                text: s.key.clone(),
+            })
+        };
+        let keys = |list: &[usize]| list.iter().map(|i| key(*i)).collect::<Run<Vec<_>>>();
+        self.exec = match &choice.path {
+            Path::Full => Exec::Full,
+            Path::Range {
+                index, eq, lo, hi, ..
+            } => Exec::Range {
+                index: index.clone(),
+                eq: keys(eq)?,
+                lo: lo.map(key).transpose()?.map(Box::new),
+                hi: hi.map(key).transpose()?.map(Box::new),
+            },
+            Path::Hash { eq } => Exec::Hash { keys: keys(eq)? },
+        };
+        self.choice = choice;
+        Ok(())
+    }
+
+    /// Apunta una lectura del almacén.
+    fn read<D: Disk>(&self, q: &Q<'_, '_, D>, rows: usize, range: bool) {
+        q.cx.read(rows, range);
+        self.reads.set(self.reads.get() + rows as u64);
+    }
+
+    /// Su tabla hash sobre las columnas de `keys`, construida la primera vez. `None` si
+    /// algún valor no cabe en el tipo de su columna: entonces decide el filtro.
+    fn table(&self, rows: &Rows, keys: &[Seek]) -> Option<Rc<HashTable>> {
+        if let Some(t) = self.hash.borrow().as_ref() {
+            return t.clone();
+        }
+        let build = || {
+            let mut t = HashTable::new();
+            'rows: for (i, (_, row)) in rows.iter().enumerate() {
+                let mut k = Vec::new();
+                for key in keys {
+                    let ty = self.cols[key.col].1;
+                    match ty.coerce(&row[key.col]) {
+                        // Un `NULL` no es igual a nada.
+                        Ok(Value::Null) => continue 'rows,
+                        Ok(v) => key::encode(&mut k, ty, &v, false),
+                        Err(_) => return None,
+                    }
+                }
+                t.entry(k).or_default().push(i);
+            }
+            Some(Rc::new(t))
+        };
+        let t = build();
+        *self.hash.borrow_mut() = Some(t.clone());
+        t
+    }
 }
 
 fn visit_scans(p: &mut Plan, f: &mut dyn FnMut(&mut Scan)) {
@@ -1495,8 +1864,8 @@ fn visit_scans(p: &mut Plan, f: &mut dyn FnMut(&mut Scan)) {
             visit_scans(left, f);
             visit_scans(right, f);
         }
-        Node::Filter { input, .. } | Node::Swap { input, .. } => visit_scans(input, f),
-        Node::One | Node::Derived { .. } => {}
+        Node::Filter { input, .. } | Node::Project { input, .. } => visit_scans(input, f),
+        Node::One => {}
     }
 }
 
@@ -1560,54 +1929,88 @@ fn push_where(from: &mut Plan, p: Pending) -> Run<Option<Pending>> {
     }
 }
 
-/// Filas de una tabla que cumplen sus condiciones, con `env` como entorno. El acceso
-/// sale de las condiciones con los valores del entorno puestos como constantes; como
-/// siempre, solo tiene que leer de más: el filtro decide.
-fn scan_rows<D: Disk>(
-    q: &mut Q<'_, '_, D>,
-    s: &Scan,
-    env: &[Value],
-    cache: Option<&mut Option<Rc<Rows>>>,
-) -> Run<Vec<Row>> {
-    let plain = and(&s.conds).map(|p| {
-        p.rewrite(&mut |n| match n {
-            PlainExpr::Col(c) => match parse_syn(c)? {
-                (b'o', i) => Some(PlainExpr::Col(s.scope.cols[i].0.clone())),
-                (b'e', i) => kabi_expr::literal(env.get(i)?),
-                _ => None,
-            },
-            _ => None,
-        })
-    });
-    let Access { index, lo, hi } = access::choose(&s.d, &s.scope, plain.as_ref());
-    // Solo cuentan las lecturas del almacén: la tabla que un `JOIN` guarda en memoria
-    // se lee una vez.
-    let full = |q: &mut Q<'_, '_, D>| -> Run<Rows> {
-        let rows = q.db.scan(q.txn, &s.d, &[], &[], usize::MAX)?;
-        q.cx.read(rows.len(), false);
+/// Filas de una lectura que cumplen sus condiciones, con `env` como entorno. El acceso
+/// solo tiene que leer de más: el filtro decide.
+fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<Row>> {
+    // Todas sus filas: se leen una vez y después se recorren en memoria.
+    let all = |q: &mut Q<'_, '_, D>| -> Run<Rc<Rows>> {
+        if let Some(rows) = s.rows.borrow().clone() {
+            return Ok(rows);
+        }
+        let rows: Rows = match &s.src {
+            Src::Table { d, .. } => {
+                let rows = q.db.scan(q.txn, d, &[], &[], usize::MAX)?;
+                s.read(q, rows.len(), false);
+                rows
+            }
+            Src::Derived(plan) => run_query(q, plan, &[])?
+                .into_iter()
+                .map(|r| (Vec::new(), r))
+                .collect(),
+        };
+        let rows = Rc::new(rows);
+        *s.rows.borrow_mut() = Some(rows.clone());
         Ok(rows)
     };
-    let rows: Rc<Rows> = match &index {
-        // Sin índice que sirva, un `JOIN` lee la tabla una vez y la recorre en memoria.
-        None if lo.is_empty() && hi.is_empty() => match cache {
-            Some(Some(rows)) => rows.clone(),
-            Some(slot) => slot.insert(Rc::new(full(q)?)).clone(),
-            None => Rc::new(full(q)?),
-        },
-        None => {
-            let rows = q.db.scan(q.txn, &s.d, &lo, &hi, usize::MAX)?;
-            q.cx.read(rows.len(), true);
-            Rc::new(rows)
+    // Valores de las claves en esta ejecución. Se evalúan aparte y en modo estricto:
+    // una que falle deja la decisión al filtro.
+    let values = |keys: &mut dyn Iterator<Item = &Seek>| -> Probe {
+        access::probe(keys.map(|k| {
+            let v = match (&k.konst, &k.typed) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(t)) => t.eval(env, &mut Ctx::new(true)).ok(),
+                (None, None) => None,
+            };
+            (v, s.cols[k.col].1)
+        }))
+    };
+    let (rows, pick): (Rc<Rows>, Option<Vec<usize>>) = match (&s.exec, &s.src) {
+        (Exec::Range { index, eq, lo, hi }, Src::Table { d, .. }) => {
+            match values(&mut eq.iter().chain(lo.as_deref()).chain(hi.as_deref())) {
+                Probe::Empty => return Ok(Vec::new()),
+                Probe::All => (all(q)?, None),
+                Probe::Keys(mut vals) => {
+                    let top = hi.as_ref().map(|_| vals.pop().expect("límite"));
+                    let bottom = lo.as_ref().map(|_| vals.pop().expect("límite"));
+                    let mut from = vals.clone();
+                    from.extend(bottom);
+                    let mut to = vals;
+                    to.extend(top);
+                    let r = match index {
+                        None => q.db.scan(q.txn, d, &from, &to, usize::MAX),
+                        Some(name) => q.db.scan_index(q.txn, d, name, &from, &to, usize::MAX),
+                    };
+                    match r {
+                        // La instantánea es anterior al índice: se lee la tabla.
+                        Err(DbError::TableDefChanged) => (all(q)?, None),
+                        r => {
+                            let rows = r?;
+                            s.read(q, rows.len(), true);
+                            (Rc::new(rows), None)
+                        }
+                    }
+                }
+            }
         }
-        Some(name) => match q.db.scan_index(q.txn, &s.d, name, &lo, &hi, usize::MAX) {
-            // La instantánea es anterior al índice: se lee por la clave primaria.
-            Err(DbError::TableDefChanged) => Rc::new(full(q)?),
-            r => {
-                let rows = r?;
-                q.cx.read(rows.len(), true);
-                Rc::new(rows)
+        (Exec::Hash { keys }, _) => match values(&mut keys.iter()) {
+            Probe::Empty => return Ok(Vec::new()),
+            Probe::All => (all(q)?, None),
+            Probe::Keys(vals) => {
+                let rows = all(q)?;
+                match s.table(&rows, keys) {
+                    None => (rows, None),
+                    Some(t) => {
+                        let mut k = Vec::new();
+                        for (v, key) in vals.iter().zip(keys) {
+                            key::encode(&mut k, s.cols[key.col].1, v, false);
+                        }
+                        let pick = t.get(&k).cloned().unwrap_or_default();
+                        (rows, Some(pick))
+                    }
+                }
             }
         },
+        _ => (all(q)?, None),
     };
     let passes = |q: &mut Q<'_, '_, D>, row: &[Value]| -> Run<bool> {
         let Some(t) = &s.filter else { return Ok(true) };
@@ -1619,43 +2022,54 @@ fn scan_rows<D: Disk>(
         Ok(t.truth(&full, &mut q.ev)? == Some(true))
     };
     let mut out = Vec::new();
-    for (pk, row) in rows.iter() {
+    let mut see = |q: &mut Q<'_, '_, D>, (pk, row): &(Vec<u8>, Row)| -> Run<()> {
         if !passes(q, row)? {
-            continue;
+            return Ok(());
         }
+        let Src::Table { d, .. } = &s.src else {
+            out.push(row.clone());
+            return Ok(());
+        };
         if !s.lock {
             out.push(row.clone());
-        } else if let Some(row) = q.db.get_for_update(q.txn, &s.d, pk)?
+        } else if let Some(row) = q.db.get_for_update(q.txn, d, pk)?
             && passes(q, &row)?
         {
             out.push(row);
+        }
+        Ok(())
+    };
+    match pick {
+        None => {
+            for r in rows.iter() {
+                see(q, r)?;
+            }
+        }
+        Some(pick) => {
+            for i in pick {
+                see(q, &rows[i])?;
+            }
         }
     }
     Ok(out)
 }
 
 fn run_plan<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<Row>> {
+    let rows = run_node(q, p, env)?;
+    let (loops, n) = p.stat.get();
+    p.stat.set((loops + 1, n + rows.len() as u64));
+    Ok(rows)
+}
+
+fn run_node<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<Row>> {
     match &p.node {
         Node::One => Ok(vec![Vec::new()]),
-        Node::Scan(s) => scan_rows(q, s, env, None),
-        Node::Derived { plan, cache } => {
-            let cached = cache.borrow().clone();
-            let rows = match cached {
-                Some(rows) => rows,
-                None => {
-                    let rows = Rc::new(run_query(q, plan, &[])?);
-                    *cache.borrow_mut() = Some(rows.clone());
-                    rows
-                }
-            };
-            Ok(rows.as_ref().clone())
-        }
+        Node::Scan(s) => scan_rows(q, s, env),
         Node::Apply { left, right, outer } => {
             let width = right.fields.len();
             // Un lado derecho que no depende del izquierdo se ejecuta una vez.
             let fixed = plan_reach(right) == 0;
             let mut once: Option<Vec<Row>> = None;
-            let mut table = None;
             let mut out = Vec::new();
             for l in run_plan(q, left, env)? {
                 let mut inner = l.clone();
@@ -1665,8 +2079,6 @@ fn run_plan<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<R
                         Some(rows) => rows.clone(),
                         None => once.insert(run_plan(q, right, &inner)?).clone(),
                     }
-                } else if let Node::Scan(s) = &right.node {
-                    scan_rows(q, s, &inner, Some(&mut table))?
                 } else {
                     run_plan(q, right, &inner)?
                 };
@@ -1693,12 +2105,9 @@ fn run_plan<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<R
             }
             Ok(out)
         }
-        Node::Swap { input, first } => Ok(run_plan(q, input, env)?
+        Node::Project { input, map } => Ok(run_plan(q, input, env)?
             .into_iter()
-            .map(|mut row| {
-                row.rotate_left(*first);
-                row
-            })
+            .map(|row| map.iter().map(|i| row[*i].clone()).collect())
             .collect()),
     }
 }
@@ -1937,6 +2346,8 @@ fn run_query<D: Disk>(q: &mut Q<'_, '_, D>, p: &QueryPlan, env: &[Value]) -> Run
         let take = count(q.cx, n)?;
         rows = rows.into_iter().skip(skip).take(take).collect();
     }
+    let (loops, n) = p.stat.get();
+    p.stat.set((loops + 1, n + rows.len() as u64));
     Ok(rows)
 }
 

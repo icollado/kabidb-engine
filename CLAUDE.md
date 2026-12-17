@@ -85,6 +85,14 @@ de `kabi-env`.
   posición. `reach` dice hasta dónde del entorno llega un plan: solo lo que tiene
   `reach == 0` se puede ejecutar una vez y guardar. Una condición del `WHERE` nunca baja
   al lado que un `JOIN` externo rellena con `NULL`.
+- El optimizador (`exec/access.rs`, `exec/query/order.rs`) solo decide cómo se leen las
+  filas, nunca cuáles salen: un índice o una tabla hash dan candidatas y el filtro
+  entero se evalúa sobre cada una. Una clave solo vale si comparar valores equivale a
+  comparar claves de índice (`access::fits`); una que no cabe en el tipo de su columna
+  hace que esa ejecución lea la tabla entera. Las estadísticas (`ANALYZE TABLE`,
+  registro `H` del catálogo) solo cambian el coste estimado: un plan no puede depender
+  de que sean exactas. Los grupos de tablas con `JOIN` interno se reordenan; sus
+  columnas salen siempre en el orden escrito (`Node::Project`).
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

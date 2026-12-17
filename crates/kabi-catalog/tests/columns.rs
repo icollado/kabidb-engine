@@ -289,3 +289,87 @@ fn expression_defaults_are_validated() {
         (&None, true)
     );
 }
+
+fn stats_records(db: &mut Database<SimDisk>) -> usize {
+    let txn = db.begin().unwrap();
+    let n = db
+        .txn_manager()
+        .scan_latest(txn, CATALOG_ROOT, b"H", Some(b"I"), usize::MAX)
+        .unwrap()
+        .len();
+    db.rollback(txn).unwrap();
+    n
+}
+
+/// Las estadísticas se guardan en el catálogo dentro de la transacción, sobreviven a
+/// reabrir la base de datos y se van con la tabla.
+#[test]
+fn statistics_live_in_the_catalog() {
+    let mut db = db();
+    let text = ColumnType::VarChar {
+        len: 100,
+        collation: kabi_types::Collation::Utf8mb4AiCi,
+    };
+    let spec = table(
+        vec![col("id", INT), col("v", INT), col("s", text)],
+        &["id"],
+        &[],
+    );
+    create(&mut db, "t", &spec).unwrap();
+    let txn = db.begin().unwrap();
+    let d = db.table(txn, "app", "t").unwrap();
+    let long = "x".repeat(90);
+    for i in 0..300i64 {
+        let v = if i % 3 == 0 {
+            Value::Null
+        } else {
+            Value::Int(i % 7)
+        };
+        // Mayúsculas y minúsculas son el mismo valor con esta colación.
+        let s = if i % 2 == 0 {
+            format!("{long}a")
+        } else {
+            format!("{long}A")
+        };
+        db.insert(txn, &d, &[Value::Int(i), v, Value::Bytes(s.into_bytes())])
+            .unwrap();
+    }
+    assert_eq!(db.table_stats(txn, &d).unwrap(), None);
+    let stats = db.analyze(txn, &d).unwrap();
+    assert_eq!(stats.rows, 300);
+    let (id, v, s) = (&stats.columns[0], &stats.columns[1], &stats.columns[2]);
+    assert_eq!((id.column, id.nulls, id.distinct), (0, 0, 300));
+    assert_eq!(id.buckets.len(), kabi_catalog::STATS_BUCKETS.min(300 / 5));
+    assert_eq!((v.column, v.nulls, v.distinct), (1, 100, 7));
+    assert_eq!(v.buckets.iter().map(|b| b.rows).sum::<u64>(), 200);
+    // Los límites se recortan: no guardan un valor largo entero.
+    assert_eq!((s.nulls, s.distinct, s.buckets.len()), (0, 1, 1));
+    assert_eq!(s.buckets[0].upper.len(), kabi_catalog::STATS_PREFIX);
+    assert_eq!(db.table_stats(txn, &d).unwrap().as_ref(), Some(&stats));
+    // Otra transacción no las ve hasta que se confirman, y un ROLLBACK las deshace.
+    let other = db.begin().unwrap();
+    assert_eq!(db.table_stats(other, &d).unwrap(), None);
+    db.rollback(other).unwrap();
+    db.rollback(txn).unwrap();
+    assert_eq!(stats_records(&mut db), 0);
+    let txn = db.begin().unwrap();
+    let empty = db.analyze(txn, &d).unwrap();
+    assert_eq!((empty.rows, empty.columns[0].distinct), (0, 0));
+    db.commit(txn).unwrap();
+    assert_eq!(stats_records(&mut db), 1);
+    // Al reabrir siguen ahí, y la definición de la tabla se carga igual.
+    let mut db = Database::open(db.into_store()).unwrap();
+    let txn = db.begin().unwrap();
+    let d = db.table(txn, "app", "t").unwrap();
+    assert_eq!(d.columns.len(), 3);
+    assert_eq!(db.table_stats(txn, &d).unwrap(), Some(empty));
+    db.verify(txn).unwrap();
+    // La purga de la tabla se las lleva.
+    db.drop_table(txn, "app", "t", false).unwrap();
+    db.commit(txn).unwrap();
+    assert_eq!(stats_records(&mut db), 1);
+    assert_eq!(db.purge_to(u64::MAX).unwrap().tables, 1);
+    assert_eq!(stats_records(&mut db), 0);
+    let txn = db.begin().unwrap();
+    db.verify(txn).unwrap();
+}

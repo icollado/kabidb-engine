@@ -781,7 +781,6 @@ fn pending_execution_is_refused() {
         "select p.id from people p join people q on q.id = p.id for update",
         "select count(*) from people for update",
         "show tables",
-        "explain select 1",
         "set global max_connections = 5",
         "set sql_mode = ''",
         "start transaction read only",

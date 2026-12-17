@@ -55,6 +55,12 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   tablas derivadas, subconsultas escalares, `EXISTS` e `IN` (correlacionadas o no), y
 >   `UNION [ALL]`. Un `JOIN` busca en la tabla interior por su índice con los valores de
 >   cada fila exterior; sin índice, la lee una sola vez. Se impone `ONLY_FULL_GROUP_BY`.
+> - Optimizador por coste: `ANALYZE TABLE` guarda en el catálogo las filas de la tabla y
+>   un histograma por columna; con ellos se elige el índice, el orden de las tablas de
+>   un `JOIN` interno y entre buscar por índice o un hash join. De una tabla sin
+>   analizar que entra en un join se leen las primeras filas para saber si es pequeña.
+>   `EXPLAIN` da el plan en árbol o en JSON, y `EXPLAIN ANALYZE` lo ejecuta y añade las
+>   filas reales de cada operador.
 > - `AUTO_INCREMENT` con un contador por tabla que no retrocede con un `ROLLBACK` ni se
 >   repite tras una caída, y `DEFAULT (expr)` (`DEFAULT CURRENT_TIMESTAMP`) evaluado en
 >   cada sentencia. Los dos se exportan a los seis motores.
@@ -90,7 +96,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
 | `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
-| `kabi-sql` | Analizador y ejecución de sentencias; pendiente: optimizador por costes |
+| `kabi-sql` | Analizador, optimizador por coste y ejecución de sentencias |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
@@ -286,6 +292,10 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
 - con una segunda tabla: `JOIN` interno y externo (con y sin índice en la interior),
   `GROUP BY` con agregados, `DISTINCT`, subconsultas escalares, `EXISTS`, `IN` y `NOT IN`
   con sus `NULL`, y `UNION`;
+- `ANALYZE TABLE` se ejecuta en momentos al azar, así que las mismas consultas corren
+  con y sin estadísticas, y con estadísticas viejas: el orden de las tablas, el índice
+  o el hash join que elija el optimizador no pueden cambiar el resultado. `EXPLAIN` y
+  `EXPLAIN ANALYZE` de esas consultas tampoco;
 - el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.
 
 ```bash

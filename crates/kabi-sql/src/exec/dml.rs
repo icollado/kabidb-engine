@@ -1,6 +1,6 @@
 //! `SELECT`, `INSERT`, `UPDATE` y `DELETE` de una tabla.
 
-use super::access::{self, Access};
+use super::access::{self, Path, Source};
 use super::bind::{Scope, bind_plain, lower, typed};
 use super::query::{count, query};
 use super::{Cx, Outcome, Run, fail};
@@ -53,7 +53,7 @@ fn passes(f: &Option<Filter>, row: &[Value], ev: &mut Ctx) -> Run<bool> {
     }
 }
 
-/// Filas de la tabla que cumplen el `WHERE`, por el acceso que elijan las reglas.
+/// Filas de la tabla que cumplen el `WHERE`, por el acceso de menor coste.
 fn read<D: Disk>(
     db: &mut Database<D>,
     cx: &Cx<'_>,
@@ -62,19 +62,61 @@ fn read<D: Disk>(
     f: &Option<Filter>,
     ev: &mut Ctx,
 ) -> Run<Rows> {
-    let Access { index, lo, hi } = access::choose(&t.d, &t.scope, f.as_ref().map(|f| &f.plain));
-    let rows = match &index {
-        None => db.scan(txn, &t.d, &lo, &hi, usize::MAX)?,
-        Some(name) => match db.scan_index(txn, &t.d, name, &lo, &hi, usize::MAX) {
-            // La instantánea es anterior al índice: se lee por la clave primaria.
-            Err(DbError::TableDefChanged) => db.scan(txn, &t.d, &[], &[], usize::MAX)?,
-            r => r?,
-        },
+    let cols: Vec<kabi_types::ColumnType> = t.scope.cols.iter().map(|(_, ty)| *ty).collect();
+    let mut sargs = Vec::new();
+    let mut other = 1.0;
+    if let Some(f) = f {
+        let mut parts = Vec::new();
+        access::conjuncts(&f.plain, &mut parts);
+        let col_of = |name: &str| t.scope.position(name).map(|i| (i, cols[i]));
+        for c in parts {
+            let before = sargs.len();
+            // Solo sirven las claves constantes: no hay otras tablas.
+            access::sargs(c, &col_of, &|_| None, &mut sargs);
+            if sargs.len() == before {
+                other *= access::default_sel(c);
+            }
+        }
+    }
+    let stats = db.table_stats(txn, &t.d)?;
+    let src = Source {
+        d: Some(&t.d),
+        stats: stats.as_ref(),
+        rows: access::table_rows(stats.as_ref()),
+        cols: &cols,
+        cached: false,
     };
-    cx.read(
-        rows.len(),
-        index.is_some() || !lo.is_empty() || !hi.is_empty(),
-    );
+    let choice = access::choose(&src, &sargs, other, 1.0);
+    let konst = |i: usize| sargs[i].konst.clone().expect("clave constante");
+    let full = |db: &mut Database<D>| -> Run<Rows> {
+        let rows = db.scan(txn, &t.d, &[], &[], usize::MAX)?;
+        cx.read(rows.len(), false);
+        Ok(rows)
+    };
+    let rows = match &choice.path {
+        Path::Range {
+            index, eq, lo, hi, ..
+        } => {
+            let mut from: Vec<Value> = eq.iter().map(|i| konst(*i)).collect();
+            let mut to = from.clone();
+            from.extend(lo.map(konst));
+            to.extend(hi.map(konst));
+            let r = match index {
+                None => db.scan(txn, &t.d, &from, &to, usize::MAX),
+                Some(name) => db.scan_index(txn, &t.d, name, &from, &to, usize::MAX),
+            };
+            match r {
+                // La instantánea es anterior al índice: se lee la tabla.
+                Err(DbError::TableDefChanged) => full(db)?,
+                r => {
+                    let rows = r?;
+                    cx.read(rows.len(), true);
+                    rows
+                }
+            }
+        }
+        _ => full(db)?,
+    };
     let mut out = Vec::with_capacity(rows.len());
     for (pk, row) in rows {
         if passes(f, &row, ev)? {
