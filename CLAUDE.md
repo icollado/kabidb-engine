@@ -79,6 +79,12 @@ de `kabi-env`.
   cada una, y un `UPDATE`, un `DELETE` o un `SELECT ... FOR UPDATE` lo evalúan otra vez
   sobre la última versión de la fila ya bloqueada. Un cambio en la ejecución:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-sql --test exec_sim`.
+- Una consulta se planifica una vez (`exec/query.rs`) y cada expresión se evalúa sobre
+  la fila de su operador seguida del entorno: la fila de la consulta de fuera, o la del
+  lado izquierdo de un `JOIN`. Los nombres internos (`\0o3`, `\0e1`...) llevan la
+  posición. `reach` dice hasta dónde del entorno llega un plan: solo lo que tiene
+  `reach == 0` se puede ejecutar una vez y guardar. Una condición del `WHERE` nunca baja
+  al lado que un `JOIN` externo rellena con `NULL`.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

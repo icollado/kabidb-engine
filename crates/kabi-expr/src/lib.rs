@@ -680,6 +680,79 @@ impl<X> Expr<X> {
         })
     }
 
+    /// Reescribe de arriba abajo: donde `f` da una expresión, sustituye el nodo entero
+    /// sin entrar en él; donde no, sigue por sus hijos. No entra en los nodos
+    /// [`Expr::Ext`].
+    pub fn rewrite(self, f: &mut impl FnMut(&Expr<X>) -> Option<Expr<X>>) -> Expr<X> {
+        if let Some(r) = f(&self) {
+            return r;
+        }
+        let b = |e: Box<Expr<X>>, f: &mut _| Box::new((*e).rewrite(f));
+        match self {
+            e @ (Expr::Lit(_) | Expr::Col(_) | Expr::Ext(_)) => e,
+            Expr::Unary(op, a) => Expr::Unary(op, b(a, f)),
+            Expr::Binary(op, x, y) => {
+                let x = b(x, f);
+                Expr::Binary(op, x, b(y, f))
+            }
+            Expr::Is(a, w, n) => Expr::Is(b(a, f), w, n),
+            Expr::Between { e, lo, hi, negated } => {
+                let e = b(e, f);
+                let lo = b(lo, f);
+                Expr::Between {
+                    e,
+                    lo,
+                    hi: b(hi, f),
+                    negated,
+                }
+            }
+            Expr::In { e, list, negated } => Expr::In {
+                e: b(e, f),
+                list: list.into_iter().map(|x| x.rewrite(f)).collect(),
+                negated,
+            },
+            Expr::Like {
+                e,
+                pat,
+                escape,
+                negated,
+            } => {
+                let e = b(e, f);
+                let pat = b(pat, f);
+                Expr::Like {
+                    e,
+                    pat,
+                    escape: escape.map(|x| b(x, f)),
+                    negated,
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                otherwise,
+            } => {
+                let operand = operand.map(|x| b(x, f));
+                let whens = whens
+                    .into_iter()
+                    .map(|(w, t)| {
+                        let w = w.rewrite(f);
+                        (w, t.rewrite(f))
+                    })
+                    .collect();
+                Expr::Case {
+                    operand,
+                    whens,
+                    otherwise: otherwise.map(|x| b(x, f)),
+                }
+            }
+            Expr::Func(func, args) => {
+                Expr::Func(func, args.into_iter().map(|x| x.rewrite(f)).collect())
+            }
+            Expr::Cast(a, t) => Expr::Cast(b(a, f), t),
+            Expr::Collate(a, c) => Expr::Collate(b(a, f), c),
+        }
+    }
+
     /// Recorre la expresión en preorden.
     pub fn walk(&self, f: &mut impl FnMut(&Expr<X>)) {
         f(self);

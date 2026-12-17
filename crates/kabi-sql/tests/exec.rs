@@ -777,19 +777,17 @@ fn schemas() {
 fn pending_execution_is_refused() {
     let mut t = people();
     for sql in [
-        "select count(*) from people",
-        "select distinct city from people",
-        "select city from people group by city",
-        "select * from people a join people b on a.id = b.id",
-        "select (select 1)",
-        "select 1 union select 2",
-        "select * from (select 1 as x) d",
+        "select 1 from people having 1 = 1",
+        "select p.id from people p join people q on q.id = p.id for update",
+        "select count(*) from people for update",
         "show tables",
         "explain select 1",
         "set global max_connections = 5",
         "set sql_mode = ''",
         "start transaction read only",
         "purge recyclebin",
+        "update people set age = 1 where id in (select 1)",
+        "delete from people where exists (select 1)",
     ] {
         assert_eq!(t.err(sql), 1235, "{sql}");
     }

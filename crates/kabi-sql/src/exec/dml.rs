@@ -2,14 +2,15 @@
 
 use super::access::{self, Access};
 use super::bind::{Scope, bind_plain, lower, typed};
-use super::{Cx, Outcome, ResultColumn, Run, fail, pending};
+use super::query::{count, query};
+use super::{Cx, Outcome, Run, fail};
 use crate::ast::{
-    Assigned, Assignment, Delete, Expr, Ext, Insert, InsertSource, LockWait, ObjectName, OrderItem,
-    PlainExpr, Query, Select, SelectItem, SetExpr, TableRef, Update,
+    Assigned, Assignment, Delete, Expr, Insert, InsertSource, ObjectName, OrderItem, PlainExpr,
+    Update,
 };
 use kabi_catalog::{Column, Database, DbError, Index, Rows, TableDef};
 use kabi_env::Disk;
-use kabi_expr::{Ctx, Lit, Ty, Typed};
+use kabi_expr::{Ctx, Ty, Typed};
 use kabi_txn::TxnId;
 use kabi_types::Value;
 use std::sync::Arc;
@@ -27,19 +28,7 @@ fn target<D: Disk>(
     name: &ObjectName,
     alias: &Option<String>,
 ) -> Run<Target> {
-    let schema = cx.schema_of(&name.schema)?;
-    let d = match db.table(txn, &schema, &name.name) {
-        // Como MySQL: si falta el esquema, el error es el del esquema.
-        Err(DbError::NoSuchTable)
-            if !db
-                .schemas(txn)?
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&schema)) =>
-        {
-            return Err(DbError::NoSuchSchema(schema).into());
-        }
-        r => r?,
-    };
+    let (schema, d) = super::bind::table_of(db, cx, txn, name)?;
     let scope = Scope::new(&schema, &d, alias);
     Ok(Target { d, scope })
 }
@@ -67,6 +56,7 @@ fn passes(f: &Option<Filter>, row: &[Value], ev: &mut Ctx) -> Run<bool> {
 /// Filas de la tabla que cumplen el `WHERE`, por el acceso que elijan las reglas.
 fn read<D: Disk>(
     db: &mut Database<D>,
+    cx: &Cx<'_>,
     txn: TxnId,
     t: &Target,
     f: &Option<Filter>,
@@ -81,6 +71,10 @@ fn read<D: Disk>(
             r => r?,
         },
     };
+    cx.read(
+        rows.len(),
+        index.is_some() || !lo.is_empty() || !hi.is_empty(),
+    );
     let mut out = Vec::with_capacity(rows.len());
     for (pk, row) in rows {
         if passes(f, &row, ev)? {
@@ -88,21 +82,6 @@ fn read<D: Disk>(
         }
     }
     Ok(out)
-}
-
-/// Cuenta de un `LIMIT`: un entero no negativo.
-fn count(cx: &Cx<'_>, e: &Expr) -> Run<usize> {
-    let v = match e {
-        Expr::Lit(Lit::Int(n)) => Value::Int(*n),
-        Expr::Lit(Lit::UInt(n)) => Value::UInt(*n),
-        Expr::Ext(Ext::Param(n)) => cx.params[*n as usize].clone(),
-        _ => Value::Null,
-    };
-    match v {
-        Value::Int(n) if n >= 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
-        Value::UInt(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
-        _ => Err(fail(1210, "LIMIT necesita un entero no negativo")),
-    }
 }
 
 /// Ordena `rows` por sus claves, ya evaluadas.
@@ -116,199 +95,6 @@ fn sort<T>(rows: &mut [(Vec<Value>, T)], keys: &[(Ty, bool)]) {
         }
         std::cmp::Ordering::Equal
     });
-}
-
-/// Clave de un `ORDER BY`.
-enum Key {
-    /// Columna del resultado (por posición o por alias).
-    Out(usize),
-    /// Expresión sobre la fila de la tabla.
-    Expr(Typed),
-}
-
-/// Resultado de una consulta: columnas y filas.
-pub(crate) type Table = (Vec<ResultColumn>, Vec<Vec<Value>>);
-
-pub(crate) fn query<D: Disk>(
-    db: &mut Database<D>,
-    cx: &mut Cx<'_>,
-    txn: TxnId,
-    q: &Query,
-) -> Run<Table> {
-    let SetExpr::Select(sel) = &q.body else {
-        return Err(pending("UNION"));
-    };
-    let Select {
-        distinct,
-        items,
-        from,
-        filter: wh,
-        group_by,
-        having,
-    } = &**sel;
-    if *distinct {
-        return Err(pending("DISTINCT"));
-    }
-    if !group_by.is_empty() || having.is_some() {
-        return Err(pending("GROUP BY"));
-    }
-    let t = match from.as_slice() {
-        [] => None,
-        [TableRef::Table { name, alias }] => Some(target(db, cx, txn, name, alias)?),
-        [TableRef::Derived { .. }] => return Err(pending("las tablas derivadas")),
-        _ => return Err(pending("JOIN")),
-    };
-    let scope = t.as_ref().map(|t| &t.scope);
-    let f = filter(cx, wh, scope)?;
-    let mut ev = cx.eval(false);
-
-    // Lista de selección.
-    let mut out: Vec<(String, Typed)> = Vec::new();
-    let all = |out: &mut Vec<(String, Typed)>, s: &Scope| -> Run<()> {
-        for (name, _) in &s.cols {
-            let e = PlainExpr::Col(name.clone());
-            out.push((name.clone(), bind_plain(&e, Some(s))?));
-        }
-        Ok(())
-    };
-    let mut aliases: Vec<Option<&str>> = Vec::new();
-    for item in items {
-        match item {
-            SelectItem::Star => {
-                let Some(s) = scope else {
-                    return Err(fail(1096, "no hay tablas: * no nombra ninguna columna"));
-                };
-                all(&mut out, s)?;
-            }
-            SelectItem::TableStar(n) => match scope {
-                Some(s) if s.matches(n.schema.as_deref(), &n.name) => all(&mut out, s)?,
-                // `ER_BAD_TABLE_ERROR`.
-                _ => return Err(fail(1051, format!("tabla desconocida '{}'", n.name))),
-            },
-            SelectItem::Expr { expr, alias } => {
-                let name = match (alias, expr) {
-                    (Some(a), _) => a.clone(),
-                    (None, Expr::Col(c)) => c.clone(),
-                    (None, Expr::Ext(Ext::Column { column, .. })) => column.clone(),
-                    (None, e) => e.to_string(),
-                };
-                out.push((name, typed(cx, expr, scope)?));
-                aliases.resize(out.len() - 1, None);
-                aliases.push(alias.as_deref());
-            }
-        }
-    }
-    aliases.resize(out.len(), None);
-
-    // Claves de orden.
-    let mut keys = Vec::new();
-    for OrderItem { expr, desc } in &q.order_by {
-        let key = match expr {
-            Expr::Lit(Lit::Int(n)) => match usize::try_from(*n) {
-                Ok(i) if (1..=out.len()).contains(&i) => Key::Out(i - 1),
-                _ => {
-                    return Err(fail(1054, format!("columna desconocida '{n}' en ORDER BY")));
-                }
-            },
-            // Un alias de la lista de selección gana a una columna de la tabla.
-            Expr::Col(c) => match aliases
-                .iter()
-                .position(|a| a.is_some_and(|a| a.eq_ignore_ascii_case(c)))
-            {
-                Some(i) => Key::Out(i),
-                None => Key::Expr(typed(cx, expr, scope)?),
-            },
-            e => Key::Expr(typed(cx, e, scope)?),
-        };
-        keys.push((key, *desc));
-    }
-    let key_types: Vec<(Ty, bool)> = keys
-        .iter()
-        .map(|(k, desc)| match k {
-            Key::Out(i) => (out[*i].1.ty(), *desc),
-            Key::Expr(t) => (t.ty(), *desc),
-        })
-        .collect();
-
-    // Filas de origen.
-    let mut source: Vec<Vec<Value>> = match &t {
-        None => {
-            if passes(&f, &[], &mut ev)? {
-                vec![Vec::new()]
-            } else {
-                Vec::new()
-            }
-        }
-        Some(t) => {
-            let rows = read(db, txn, t, &f, &mut ev)?;
-            match q.lock {
-                None => rows.into_iter().map(|(_, r)| r).collect(),
-                Some(l) => {
-                    if l.wait != LockWait::Wait {
-                        return Err(pending("NOWAIT y SKIP LOCKED"));
-                    }
-                    // Lectura bloqueante: lo último confirmado de cada fila, que tiene
-                    // que seguir cumpliendo el `WHERE`. `FOR SHARE` bloquea igual que
-                    // `FOR UPDATE`: más fuerte, nunca menos.
-                    let mut locked = Vec::new();
-                    for (pk, _) in rows {
-                        if let Some(row) = db.get_for_update(txn, &t.d, &pk)?
-                            && passes(&f, &row, &mut ev)?
-                        {
-                            locked.push(row);
-                        }
-                    }
-                    locked
-                }
-            }
-        }
-    };
-
-    let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(source.len());
-    for row in source.drain(..) {
-        let mut vals = Vec::with_capacity(out.len());
-        for (_, t) in &out {
-            vals.push(t.eval(&row, &mut ev)?);
-        }
-        let mut ks = Vec::with_capacity(keys.len());
-        for (k, _) in &keys {
-            ks.push(match k {
-                Key::Out(i) => vals[*i].clone(),
-                Key::Expr(t) => t.eval(&row, &mut ev)?,
-            });
-        }
-        rows.push((ks, vals));
-    }
-    sort(&mut rows, &key_types);
-    let (skip, take) = match &q.limit {
-        None => (0, usize::MAX),
-        Some(l) => (
-            l.offset.as_ref().map_or(Ok(0), |o| count(cx, o))?,
-            count(cx, &l.count)?,
-        ),
-    };
-    cx.absorb(&ev);
-    let columns = out
-        .into_iter()
-        .map(|(name, t)| ResultColumn { name, ty: t.ty() })
-        .collect();
-    let rows = rows
-        .into_iter()
-        .skip(skip)
-        .take(take)
-        .map(|(_, v)| v)
-        .collect();
-    Ok((columns, rows))
-}
-
-pub(crate) fn select<D: Disk>(
-    db: &mut Database<D>,
-    cx: &mut Cx<'_>,
-    txn: TxnId,
-    q: &Query,
-) -> Run<Outcome> {
-    let (columns, rows) = query(db, cx, txn, q)?;
-    Ok(Outcome::Rows { columns, rows })
 }
 
 /// Convierte `v` al tipo de la columna `c` para guardarlo. Un texto que no es un
@@ -609,7 +395,7 @@ fn victims<D: Disk>(
     (order_by, limit): (&[OrderItem], &Option<Expr>),
     ev: &mut Ctx,
 ) -> Run<Vec<Vec<u8>>> {
-    let rows = read(db, txn, t, f, ev)?;
+    let rows = read(db, cx, txn, t, f, ev)?;
     let keys: Vec<(Typed, bool)> = order_by
         .iter()
         .map(|o| Ok((typed(cx, &o.expr, Some(&t.scope))?, o.desc)))

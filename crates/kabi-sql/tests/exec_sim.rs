@@ -12,6 +12,9 @@
 //!   (1062) y mismo estado. Una sentencia que falla no deja nada.
 //! - **Transacciones.** `BEGIN`, `COMMIT`, `ROLLBACK`, puntos de guardado y DDL dentro
 //!   de la transacción.
+//! - **Consultas.** Con una segunda tabla: `JOIN` interno y externo (con y sin índice en
+//!   la tabla interior), `GROUP BY` con agregados, `DISTINCT`, subconsultas escalares,
+//!   `EXISTS` e `IN` (con sus `NULL`) y `UNION`.
 //! - **`AUTO_INCREMENT`.** El contador no retrocede con un `ROLLBACK` ni se repite tras
 //!   reabrir la base de datos.
 //!
@@ -83,6 +86,8 @@ struct Idx {
 struct State {
     rows: BTreeMap<i64, Row>,
     indexes: Vec<Idx>,
+    /// Segunda tabla, `u (k, r, g)`: `r` apunta a un `id` de `t`, o es `NULL`.
+    other: BTreeMap<i64, (Option<i64>, i64)>,
 }
 
 impl State {
@@ -288,6 +293,7 @@ struct Totals {
     writes: u64,
     reopens: u64,
     indexes: u64,
+    queries: u64,
 }
 
 impl Totals {
@@ -299,6 +305,7 @@ impl Totals {
         self.writes += o.writes;
         self.reopens += o.reopens;
         self.indexes += o.indexes;
+        self.queries += o.queries;
     }
 }
 
@@ -366,6 +373,12 @@ impl Sim {
                 "create table t (id {id}, a int not null, b int, \
                  s varchar(8) not null default 'x')"
             ),
+            0,
+        );
+        // La segunda tabla, con o sin índice por la columna del `JOIN`.
+        let key = if sim.rng.chance(0.5) { ", key (r)" } else { "" };
+        sim.expect_done(
+            &format!("create table u (k int primary key, r int, g int not null{key})"),
             0,
         );
         sim
@@ -822,6 +835,7 @@ impl Sim {
         let mut st = State {
             rows: BTreeMap::new(),
             indexes: vec![idx.clone()],
+            other: BTreeMap::new(),
         };
         let mut dup = false;
         for r in self.cur.rows.values() {
@@ -918,9 +932,225 @@ impl Sim {
         }
     }
 
+    /// Filas de enteros de una consulta (`SUM` da un `DECIMAL` sin decimales).
+    fn ints(&mut self, sql: &str) -> Vec<Vec<Option<i64>>> {
+        let rows = match self.run(sql) {
+            Ok(Outcome::Rows { rows, .. }) => rows,
+            other => self.fail(format!("se esperaban filas: {other:?}")),
+        };
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Null => None,
+                        Value::Int(n) => Some(*n),
+                        Value::UInt(n) => Some(*n as i64),
+                        Value::Decimal(d) => Some(d.to_i128().expect("entero") as i64),
+                        v => panic!("entero: {v:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn expect_ints(&mut self, sql: &str, want: Vec<Vec<Option<i64>>>) {
+        let got = self.ints(sql);
+        if got != want {
+            self.fail(format!(
+                "filas distintas\n  motor: {got:?}\n modelo: {want:?}"
+            ));
+        }
+        self.totals.queries += 1;
+    }
+
+    fn write_other(&mut self) {
+        if self.rng.chance(0.7) {
+            let k = self.rng.range(1, 30) as i64;
+            let r = self.rng.chance(0.85).then(|| self.rng.range(1, 40) as i64);
+            let g = self.rng.below(4) as i64;
+            let sql = format!(
+                "replace into u values ({k}, {}, {g})",
+                r.map_or("null".to_string(), |r| r.to_string())
+            );
+            let affected = 1 + u64::from(self.cur.other.contains_key(&k));
+            self.expect_done(&sql, affected);
+            self.cur.other.insert(k, (r, g));
+        } else {
+            let g = self.rng.below(4) as i64;
+            let n = self.cur.other.values().filter(|(_, x)| *x == g).count();
+            self.expect_done(&format!("delete from u where g = {g}"), n as u64);
+            self.cur.other.retain(|_, (_, x)| *x != g);
+        }
+        self.settle();
+    }
+
+    /// Consultas de más de una tabla, agregados y subconsultas contra el modelo.
+    fn query(&mut self) {
+        let p = self.filter();
+        let rows = self.matching(&p);
+        let wh = p
+            .as_ref()
+            .map_or(String::new(), |p| format!(" where {}", p.sql()));
+        let and = p
+            .as_ref()
+            .map_or(String::new(), |p| format!(" and {}", p.sql()));
+        let other: Vec<(i64, Option<i64>, i64)> = self
+            .cur
+            .other
+            .iter()
+            .map(|(k, (r, g))| (*k, *r, *g))
+            .collect();
+        let some = |n: i64| Some(n);
+        match self.rng.below(10) {
+            // JOIN interno, con la condición en el ON o en el WHERE.
+            0 | 1 => {
+                let mut want = Vec::new();
+                for t in &rows {
+                    for (k, r, _) in &other {
+                        if *r == Some(t.id) {
+                            want.push(vec![some(t.id), some(*k)]);
+                        }
+                    }
+                }
+                let sql = if self.rng.chance(0.5) {
+                    format!("select id, k from t join u on r = id{wh} order by id, k")
+                } else {
+                    format!("select id, k from t, u where r = id{and} order by id, k")
+                };
+                self.expect_ints(&sql, want);
+            }
+            // LEFT JOIN: la condición sobre `u` va en el ON y no quita filas de `t`.
+            2 | 3 => {
+                let g = self.rng.below(4) as i64;
+                let mut want = Vec::new();
+                for t in &rows {
+                    let ks: Vec<i64> = other
+                        .iter()
+                        .filter(|(_, r, x)| *r == Some(t.id) && *x == g)
+                        .map(|(k, _, _)| *k)
+                        .collect();
+                    if ks.is_empty() {
+                        want.push(vec![some(t.id), None]);
+                    }
+                    want.extend(ks.into_iter().map(|k| vec![some(t.id), some(k)]));
+                }
+                let sql = if self.rng.chance(0.5) {
+                    format!(
+                        "select id, k from t left join u on r = id and g = {g}{wh} order by id, k"
+                    )
+                } else {
+                    format!(
+                        "select id, k from u right join t on r = id and g = {g}{wh} order by id, k"
+                    )
+                };
+                self.expect_ints(&sql, want);
+            }
+            // GROUP BY con agregados.
+            4 | 5 => {
+                let mut groups: BTreeMap<Option<i64>, Vec<&Row>> = BTreeMap::new();
+                for t in &rows {
+                    groups.entry(t.b).or_default().push(t);
+                }
+                let want = groups
+                    .iter()
+                    .map(|(b, g)| {
+                        let mut distinct: Vec<i64> = g.iter().map(|t| t.a).collect();
+                        distinct.sort_unstable();
+                        distinct.dedup();
+                        vec![
+                            *b,
+                            some(g.len() as i64),
+                            some(g.iter().map(|t| t.a).sum()),
+                            g.iter().map(|t| t.id).min(),
+                            g.iter().map(|t| t.a).max(),
+                            some(distinct.len() as i64),
+                        ]
+                    })
+                    .collect();
+                let sql = format!(
+                    "select b, count(*), sum(a), min(id), max(a), count(distinct a) from t{wh} \
+                     group by b order by b"
+                );
+                self.expect_ints(&sql, want);
+            }
+            // Subconsulta escalar correlacionada.
+            6 => {
+                let want = rows
+                    .iter()
+                    .map(|t| {
+                        let n = other.iter().filter(|(_, r, _)| *r == Some(t.id)).count();
+                        let max = other
+                            .iter()
+                            .filter(|(_, r, _)| *r == Some(t.id))
+                            .map(|x| x.2)
+                            .max();
+                        vec![some(t.id), some(n as i64), max]
+                    })
+                    .collect();
+                let sql = format!(
+                    "select id, (select count(*) from u where r = id), \
+                     (select max(g) from u where r = id) from t{wh} order by id"
+                );
+                self.expect_ints(&sql, want);
+            }
+            // EXISTS e IN, con la lógica de tres valores de NOT IN.
+            7 => {
+                let has = |t: &Row| other.iter().any(|(_, r, _)| *r == Some(t.a));
+                let any_null = other.iter().any(|(_, r, _)| r.is_none());
+                type Keep<'a> = Box<dyn Fn(&Row) -> bool + 'a>;
+                let (sql, keep): (String, Keep<'_>) = match self.rng.below(4) {
+                    0 => ("exists (select 1 from u where r = a)".into(), Box::new(has)),
+                    1 => (
+                        "not exists (select 1 from u where r = a)".into(),
+                        Box::new(move |t| !has(t)),
+                    ),
+                    2 => ("a in (select r from u)".into(), Box::new(has)),
+                    _ => (
+                        "a not in (select r from u)".into(),
+                        Box::new(move |t| !any_null && !has(t)),
+                    ),
+                };
+                let want = rows
+                    .iter()
+                    .filter(|t| keep(t))
+                    .map(|t| vec![some(t.id)])
+                    .collect();
+                let sql = format!("select id from t where {sql}{and} order by id");
+                self.expect_ints(&sql, want);
+            }
+            // UNION y UNION ALL.
+            8 => {
+                let all = self.rng.chance(0.5);
+                let mut want: Vec<Option<i64>> = rows.iter().map(|t| some(t.a)).collect();
+                want.extend(other.iter().map(|(_, r, _)| *r));
+                want.sort_unstable();
+                if !all {
+                    want.dedup();
+                }
+                let sql = format!(
+                    "select a from t{wh} union {}select r from u order by 1",
+                    if all { "all " } else { "" }
+                );
+                self.expect_ints(&sql, want.into_iter().map(|v| vec![v]).collect());
+            }
+            // DISTINCT.
+            _ => {
+                let mut want: Vec<(Option<i64>, i64)> =
+                    rows.iter().map(|t| (t.b, t.a % 3)).collect();
+                want.sort_unstable();
+                want.dedup();
+                let sql = format!("select distinct b, a % 3 from t{wh} order by 1, 2");
+                let want = want.into_iter().map(|(b, m)| vec![b, some(m)]).collect();
+                self.expect_ints(&sql, want);
+            }
+        }
+    }
+
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
-            match self.rng.below(100) {
+            match self.rng.below(120) {
+                100..=107 => self.write_other(),
+                108..=119 => self.query(),
                 0..=34 => self.select(),
                 35..=59 => self.insert(),
                 60..=74 => self.update(),
@@ -1019,5 +1249,6 @@ fn exec_sim() {
     if seeds.len() >= 32 {
         assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
         assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
+        assert!(total.queries > 0);
     }
 }

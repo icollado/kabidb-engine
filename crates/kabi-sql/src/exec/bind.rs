@@ -5,10 +5,13 @@
 //! toda la sentencia.
 
 use super::{Cx, Run, fail, pending};
-use crate::ast::{Expr, Ext, PlainExpr, VarScope};
-use kabi_catalog::TableDef;
+use crate::ast::{Expr, Ext, ObjectName, PlainExpr, VarScope};
+use kabi_catalog::{Database, DbError, TableDef};
+use kabi_env::Disk;
 use kabi_expr::{Func, Lit, Typed, literal};
+use kabi_txn::TxnId;
 use kabi_types::{ColumnType, Value};
+use std::sync::Arc;
 
 /// Tabla cuyas columnas ve una expresión.
 #[derive(Debug)]
@@ -90,61 +93,76 @@ fn sys_var(cx: &Cx<'_>, name: &str) -> Run<PlainExpr> {
     }
 }
 
-/// Expresión sin nodos de sentencia, lista para enlazar con las columnas de `scope`.
-pub(crate) fn lower(cx: &Cx<'_>, e: &Expr, scope: Option<&Scope>) -> Run<PlainExpr> {
+/// Valor de un marcador o de una variable; `None` si `x` es otra cosa.
+pub(crate) fn session_ext(cx: &Cx<'_>, x: &Ext) -> Option<Run<PlainExpr>> {
+    Some(match x {
+        Ext::Param(n) => lit(&cx.params[*n as usize]),
+        Ext::UserVar(name) => lit(cx.s.vars.get(&name.to_lowercase()).unwrap_or(&Value::Null)),
+        Ext::SysVar {
+            scope: VarScope::Global,
+            name,
+        } => Err(pending(&format!("@@global.{name}"))),
+        Ext::SysVar { name, .. } => sys_var(cx, name),
+        _ => return None,
+    })
+}
+
+/// Una llamada a función: las que dependen de la sesión o del reloj (`NOW()`,
+/// `DATABASE()`) pasan a ser su valor, el mismo en toda la sentencia.
+pub(crate) fn session_func(cx: &Cx<'_>, func: Func, args: Vec<PlainExpr>) -> Run<PlainExpr> {
     let now = cx.now;
+    Ok(match func {
+        Func::Now | Func::SysDate | Func::UtcTimestamp => {
+            let n = fsp(&args)?;
+            let mut dt = now;
+            dt.micros = truncate(dt.micros, n);
+            PlainExpr::Lit(Lit::DateTime(dt, n))
+        }
+        Func::CurDate => PlainExpr::Lit(Lit::Date(now.date)),
+        Func::CurTime => {
+            let n = fsp(&args)?;
+            PlainExpr::Lit(Lit::Time(truncate(now.micros, n) as i64, n))
+        }
+        Func::UnixTimestamp if args.is_empty() => {
+            PlainExpr::Lit(Lit::Int(now.epoch_micros() / 1_000_000))
+        }
+        Func::Database => match &cx.s.schema {
+            Some(s) => PlainExpr::Lit(Lit::Str(s.clone())),
+            None => PlainExpr::Lit(Lit::Null),
+        },
+        Func::User | Func::CurrentUser => PlainExpr::Lit(Lit::Str(cx.s.user.clone())),
+        Func::ConnectionId => lit(&Value::UInt(cx.s.id))?,
+        Func::LastInsertId if args.is_empty() => lit(&Value::UInt(cx.s.last_insert_id))?,
+        f if !f.is_deterministic() => return Err(pending(f.name())),
+        f => PlainExpr::Func(f, args),
+    })
+}
+
+/// Expresión sin nodos de sentencia, lista para enlazar con las columnas de `scope`. Es
+/// la de las sentencias que escriben: no admite subconsultas ni agregados.
+pub(crate) fn lower(cx: &Cx<'_>, e: &Expr, scope: Option<&Scope>) -> Run<PlainExpr> {
     e.clone().try_rewrite(
-        &mut |x| match x {
-            Ext::Column {
-                schema,
-                table,
-                column,
-            } => match scope {
-                Some(s) if s.matches(schema.as_deref(), &table) => Ok(PlainExpr::Col(column)),
-                _ => Err(fail(
-                    1054,
-                    format!("columna desconocida '{table}.{column}'"),
-                )),
-            },
-            Ext::Param(n) => lit(&cx.params[n as usize]),
-            Ext::UserVar(name) => lit(cx.s.vars.get(&name.to_lowercase()).unwrap_or(&Value::Null)),
-            Ext::SysVar {
-                scope: VarScope::Global,
-                name,
-            } => Err(pending(&format!("@@global.{name}"))),
-            Ext::SysVar { name, .. } => sys_var(cx, &name),
-            Ext::Agg { .. } => Err(pending("los agregados")),
-            Ext::Subquery(_) | Ext::Exists(_) | Ext::InSubquery { .. } => {
-                Err(pending("las subconsultas"))
+        &mut |x| {
+            if let Some(r) = session_ext(cx, &x) {
+                return r;
+            }
+            match x {
+                Ext::Column {
+                    schema,
+                    table,
+                    column,
+                } => match scope {
+                    Some(s) if s.matches(schema.as_deref(), &table) => Ok(PlainExpr::Col(column)),
+                    _ => Err(fail(
+                        1054,
+                        format!("columna desconocida '{table}.{column}'"),
+                    )),
+                },
+                Ext::Agg { .. } => Err(pending("los agregados aquí")),
+                _ => Err(pending("las subconsultas aquí")),
             }
         },
-        &mut |func, args| {
-            Ok(match func {
-                Func::Now | Func::SysDate | Func::UtcTimestamp => {
-                    let n = fsp(&args)?;
-                    let mut dt = now;
-                    dt.micros = truncate(dt.micros, n);
-                    PlainExpr::Lit(Lit::DateTime(dt, n))
-                }
-                Func::CurDate => PlainExpr::Lit(Lit::Date(now.date)),
-                Func::CurTime => {
-                    let n = fsp(&args)?;
-                    PlainExpr::Lit(Lit::Time(truncate(now.micros, n) as i64, n))
-                }
-                Func::UnixTimestamp if args.is_empty() => {
-                    PlainExpr::Lit(Lit::Int(now.epoch_micros() / 1_000_000))
-                }
-                Func::Database => match &cx.s.schema {
-                    Some(s) => PlainExpr::Lit(Lit::Str(s.clone())),
-                    None => PlainExpr::Lit(Lit::Null),
-                },
-                Func::User | Func::CurrentUser => PlainExpr::Lit(Lit::Str(cx.s.user.clone())),
-                Func::ConnectionId => lit(&Value::UInt(cx.s.id))?,
-                Func::LastInsertId if args.is_empty() => lit(&Value::UInt(cx.s.last_insert_id))?,
-                f if !f.is_deterministic() => return Err(pending(f.name())),
-                f => PlainExpr::Func(f, args),
-            })
-        },
+        &mut |func, args| session_func(cx, func, args),
     )
 }
 
@@ -158,4 +176,27 @@ pub(crate) fn bind_plain(e: &PlainExpr, scope: Option<&Scope>) -> Run<Typed> {
 /// Resuelve y enlaza una expresión.
 pub(crate) fn typed(cx: &Cx<'_>, e: &Expr, scope: Option<&Scope>) -> Run<Typed> {
     bind_plain(&lower(cx, e, scope)?, scope)
+}
+
+/// Tabla con ese nombre y su esquema. Como MySQL: si falta el esquema, el error es el
+/// del esquema (1049), no el de la tabla.
+pub(crate) fn table_of<D: Disk>(
+    db: &mut Database<D>,
+    cx: &Cx<'_>,
+    txn: TxnId,
+    name: &ObjectName,
+) -> Run<(String, Arc<TableDef>)> {
+    let schema = cx.schema_of(&name.schema)?;
+    let d = match db.table(txn, &schema, &name.name) {
+        Err(DbError::NoSuchTable)
+            if !db
+                .schemas(txn)?
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&schema)) =>
+        {
+            return Err(DbError::NoSuchSchema(schema).into());
+        }
+        r => r?,
+    };
+    Ok((schema, d))
 }

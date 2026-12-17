@@ -11,7 +11,7 @@ mod exec;
 mod parse;
 mod print;
 
-pub use exec::{Engine, ExecError, Failure, Notice, Outcome, ResultColumn, Session};
+pub use exec::{Engine, ExecError, ExecStats, Failure, Notice, Outcome, ResultColumn, Session};
 pub use kabi_expr as expr;
 pub use parse::{
     MAX_NESTING, MAX_STATEMENT, MAX_TABLES, MAX_UNION, Parsed1 as Parsed, SqlError, parse,

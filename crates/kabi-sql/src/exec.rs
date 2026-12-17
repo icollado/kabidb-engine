@@ -12,6 +12,7 @@ mod access;
 mod bind;
 mod ddl;
 mod dml;
+mod query;
 
 use crate::ast::{Assigned, Isolation, SetItem, Statement, VarScope};
 use crate::parse::{SqlError, parse};
@@ -196,6 +197,17 @@ impl Session {
     }
 }
 
+/// Trabajo de lectura hecho por las sentencias.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecStats {
+    /// Filas leídas de las tablas, antes de filtrar.
+    pub rows_read: u64,
+    /// Recorridos completos de una tabla.
+    pub full_scans: u64,
+    /// Lecturas por un rango de la clave primaria o de un índice.
+    pub range_scans: u64,
+}
+
 /// Lo que una sentencia necesita de su sesión y del momento en que se ejecuta.
 pub(crate) struct Cx<'a> {
     pub s: &'a mut Session,
@@ -203,9 +215,23 @@ pub(crate) struct Cx<'a> {
     pub params: &'a [Value],
     /// `NOW()`: el mismo en toda la sentencia, en UTC.
     pub now: DateTime,
+    /// Lecturas de esta sentencia.
+    pub stats: std::cell::Cell<ExecStats>,
 }
 
 impl Cx<'_> {
+    /// Apunta una lectura de `rows` filas, por un rango o recorriendo la tabla.
+    pub fn read(&self, rows: usize, range: bool) {
+        let mut s = self.stats.get();
+        s.rows_read += rows as u64;
+        if range {
+            s.range_scans += 1;
+        } else {
+            s.full_scans += 1;
+        }
+        self.stats.set(s);
+    }
+
     /// Contexto de evaluación; `strict` en las sentencias que escriben.
     pub fn eval(&self, strict: bool) -> Ctx {
         Ctx::new(strict)
@@ -233,6 +259,7 @@ pub struct Engine<D> {
     db: Database<D>,
     now_ms: u64,
     sessions: u64,
+    stats: ExecStats,
 }
 
 impl<D: Disk> Engine<D> {
@@ -242,12 +269,18 @@ impl<D: Disk> Engine<D> {
             db,
             now_ms: 0,
             sessions: 0,
+            stats: ExecStats::default(),
         }
     }
 
     /// La base de datos.
     pub fn database(&mut self) -> &mut Database<D> {
         &mut self.db
+    }
+
+    /// Lecturas hechas por todas las sentencias (para medir un plan).
+    pub fn stats(&self) -> ExecStats {
+        self.stats
     }
 
     /// Devuelve la base de datos.
@@ -372,8 +405,17 @@ impl<D: Disk> Engine<D> {
         let now = DateTime::from_epoch_micros(self.now_ms as i64 * 1000)
             .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         let sp = self.db.txn_manager().savepoint(txn).map_err(DbError::Txn)?;
-        let mut cx = Cx { s, params, now };
+        let mut cx = Cx {
+            s,
+            params,
+            now,
+            stats: Default::default(),
+        };
         let r = self.run(&mut cx, txn, statement);
+        let read = cx.stats.get();
+        self.stats.rows_read += read.rows_read;
+        self.stats.full_scans += read.full_scans;
+        self.stats.range_scans += read.range_scans;
         let s = cx.s;
         match r {
             Ok(out) => {
@@ -405,7 +447,10 @@ impl<D: Disk> Engine<D> {
     fn run(&mut self, cx: &mut Cx<'_>, txn: TxnId, statement: &Statement) -> Run<Outcome> {
         let db = &mut self.db;
         match statement {
-            Statement::Select(q) => dml::select(db, cx, txn, q),
+            Statement::Select(q) => {
+                let (columns, rows) = query::query(db, cx, txn, q)?;
+                Ok(Outcome::Rows { columns, rows })
+            }
             Statement::Insert(i) => dml::insert(db, cx, txn, i),
             Statement::Update(u) => dml::update(db, cx, txn, u),
             Statement::Delete(d) => dml::delete(db, cx, txn, d),
@@ -423,7 +468,12 @@ impl<D: Disk> Engine<D> {
         for item in items {
             match item {
                 SetItem::UserVar { name, value } => {
-                    let mut cx = Cx { s, params, now };
+                    let mut cx = Cx {
+                        s,
+                        params,
+                        now,
+                        stats: Default::default(),
+                    };
                     let t = bind::typed(&cx, value, None)?;
                     let mut ev = cx.eval(false);
                     let v = t.eval(&[], &mut ev)?;
@@ -439,7 +489,12 @@ impl<D: Disk> Engine<D> {
                     let on = match value {
                         Assigned::Default => true,
                         Assigned::Expr(e) => {
-                            let cx = Cx { s, params, now };
+                            let cx = Cx {
+                                s,
+                                params,
+                                now,
+                                stats: Default::default(),
+                            };
                             let t = bind::typed(&cx, e, None)?;
                             match t.eval(&[], &mut cx.eval(false))? {
                                 Value::Int(0) => false,

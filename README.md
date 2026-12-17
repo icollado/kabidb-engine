@@ -47,10 +47,14 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - Ejecución de sentencias (`kabi-sql`): sesiones con `autocommit`, transacciones y
 >   puntos de guardado; DDL transaccional (no confirma la transacción en curso, a
 >   diferencia de MySQL); `INSERT` con `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE` e
->   `INSERT ... SELECT`; `UPDATE` y `DELETE` con `ORDER BY` y `LIMIT`; `SELECT` de una
->   tabla con `WHERE`, `ORDER BY`, `LIMIT` y `FOR UPDATE`. El acceso por la clave primaria
->   o por un índice sale de los predicados del `WHERE`. Conversión de valores con el modo
->   estricto de MySQL 8.4 y sus códigos de error.
+>   `INSERT ... SELECT`; `UPDATE` y `DELETE` con `ORDER BY` y `LIMIT`. El acceso por la
+>   clave primaria o por un índice sale de los predicados del `WHERE`. Conversión de
+>   valores con el modo estricto de MySQL 8.4 y sus códigos de error.
+> - Consultas: `JOIN` interno, `LEFT` y `RIGHT` (con `ON` o `USING`), `GROUP BY` y
+>   `HAVING` con `COUNT`, `SUM`, `AVG`, `MIN` y `MAX` (también `DISTINCT`), `DISTINCT`,
+>   tablas derivadas, subconsultas escalares, `EXISTS` e `IN` (correlacionadas o no), y
+>   `UNION [ALL]`. Un `JOIN` busca en la tabla interior por su índice con los valores de
+>   cada fila exterior; sin índice, la lee una sola vez. Se impone `ONLY_FULL_GROUP_BY`.
 > - `AUTO_INCREMENT` con un contador por tabla que no retrocede con un `ROLLBACK` ni se
 >   repite tras una caída, y `DEFAULT (expr)` (`DEFAULT CURRENT_TIMESTAMP`) evaluado en
 >   cada sentencia. Los dos se exportan a los seis motores.
@@ -86,7 +90,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
 | `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
-| `kabi-sql` | Analizador y ejecución de sentencias; pendiente: joins, agregados y optimizador |
+| `kabi-sql` | Analizador y ejecución de sentencias; pendiente: optimizador por costes |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
@@ -279,6 +283,9 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
   las mismas filas afectadas, el mismo error y el mismo estado, y una sentencia que falla
   no deja nada;
 - transacciones, puntos de guardado y DDL dentro de la transacción;
+- con una segunda tabla: `JOIN` interno y externo (con y sin índice en la interior),
+  `GROUP BY` con agregados, `DISTINCT`, subconsultas escalares, `EXISTS`, `IN` y `NOT IN`
+  con sus `NULL`, y `UNION`;
 - el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.
 
 ```bash
