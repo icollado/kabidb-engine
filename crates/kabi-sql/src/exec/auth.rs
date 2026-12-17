@@ -13,13 +13,14 @@ use super::{Cx, Outcome, ResultColumn, Run, Session, fail, show};
 use crate::ast::{
     AccountName, GrantLevel, Privilege, RoleSet, Secret, Statement, UserOptions, UserSpec,
 };
-use aws_lc_rs::pbkdf2;
+use aws_lc_rs::{constant_time, digest, pbkdf2};
 use kabi_catalog::{Account, Database, DbError, Level, LoginState, Password, Who, privs};
 use kabi_env::Disk;
 use kabi_expr::{Coercibility, Ty};
 use kabi_storage::Entropy;
 use kabi_txn::TxnId;
 use kabi_types::{Collation, Value};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 /// Vueltas de la derivación de una contraseña nueva (OWASP, PBKDF2-HMAC-SHA-512).
@@ -108,26 +109,43 @@ fn denied(user: &str, host: &str) -> super::Failure {
     fail(1045, format!("acceso denegado a '{user}'@'{host}'"))
 }
 
-/// Comprueba la contraseña de `user`, que entra desde `host`, y abre su sesión.
-/// Cuenta los fallos y bloquea la cuenta cuando pasan de su máximo.
-pub(crate) fn authenticate<D: Disk>(
+/// Lo que la autenticación rápida recuerda de una cuenta que ya entró con su
+/// contraseña. Solo vive en memoria.
+pub(crate) struct Cached {
+    /// La derivación guardada de la contraseña con la que se creó la entrada: si la
+    /// cuenta ya tiene otra, la entrada no vale.
+    stored: Vec<u8>,
+    /// `SHA256(SHA256(contraseña))`.
+    digest: [u8; 32],
+}
+
+impl std::fmt::Debug for Cached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cached(***)")
+    }
+}
+
+/// Entradas de la autenticación rápida, por cuenta.
+pub(crate) type Fast = HashMap<Who, Cached>;
+
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut cx = digest::Context::new(&digest::SHA256);
+    for p in parts {
+        cx.update(p);
+    }
+    cx.finish().as_ref().try_into().expect("32 bytes")
+}
+
+/// Comprueba que la cuenta puede intentar entrar y devuelve sus fallos anteriores (a
+/// cero si un bloqueo ya pasó).
+fn may_try<D: Disk>(
     db: &mut Database<D>,
-    kdf: &Kdf,
+    a: &Account,
     now_ms: u64,
-    mut s: Session,
-    host: &str,
     user: &str,
-    password: &str,
-) -> Run<Session> {
-    let txn = db.begin()?;
-    let found = find(db, txn, user, host);
-    db.rollback(txn)?;
-    let Some(a) = found? else {
-        // Lo mismo que cuesta comprobar una contraseña: no se distingue por el tiempo.
-        derive(password, &[0; SALT], kdf.iterations);
-        return Err(denied(user, host));
-    };
-    let mut state = db.login_state(&a.user, &a.host)?;
+    host: &str,
+) -> Run<LoginState> {
+    let state = db.login_state(&a.user, &a.host)?;
     if a.locked {
         // `ER_ACCOUNT_HAS_BEEN_LOCKED`.
         return Err(fail(
@@ -144,8 +162,71 @@ pub(crate) fn authenticate<D: Disk>(
     }
     if state.locked_until != 0 {
         // El bloqueo pasó: empieza de cero.
-        state = LoginState::default();
+        return Ok(LoginState::default());
     }
+    Ok(state)
+}
+
+/// Apunta un fallo de acceso, y bloquea la cuenta si pasa de su máximo.
+fn failed<D: Disk>(
+    db: &mut Database<D>,
+    a: &Account,
+    mut state: LoginState,
+    now_ms: u64,
+) -> Run<()> {
+    state.failures = state.failures.saturating_add(1);
+    if a.max_failures > 0 && state.failures >= a.max_failures {
+        state.locked_until = match a.lock_minutes {
+            u32::MAX => u64::MAX,
+            m => now_ms.saturating_add(u64::from(m) * 60_000),
+        };
+    }
+    db.set_login_state(&a.user, &a.host, state)?;
+    Ok(())
+}
+
+/// Abre la sesión de una cuenta que acaba de autenticarse.
+fn enter<D: Disk>(
+    db: &mut Database<D>,
+    mut s: Session,
+    a: Account,
+    user: &str,
+    host: &str,
+) -> Run<Session> {
+    db.set_login_state(&a.user, &a.host, LoginState::default())?;
+    s.user = format!("{user}@{host}");
+    s.roles.clone_from(&a.default_roles);
+    s.must_change = a.expired;
+    s.account = (a.user, a.host);
+    Ok(s)
+}
+
+fn lookup<D: Disk>(db: &mut Database<D>, user: &str, host: &str) -> Run<Option<Account>> {
+    let txn = db.begin()?;
+    let found = find(db, txn, user, host);
+    db.rollback(txn)?;
+    found
+}
+
+/// Comprueba la contraseña de `user`, que entra desde `host`, y abre su sesión.
+/// Cuenta los fallos y bloquea la cuenta cuando pasan de su máximo.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authenticate<D: Disk>(
+    db: &mut Database<D>,
+    kdf: &Kdf,
+    fast: &mut Fast,
+    now_ms: u64,
+    s: Session,
+    host: &str,
+    user: &str,
+    password: &str,
+) -> Run<Session> {
+    let Some(a) = lookup(db, user, host)? else {
+        // Lo mismo que cuesta comprobar una contraseña: no se distingue por el tiempo.
+        derive(password, &[0; SALT], kdf.iterations);
+        return Err(denied(user, host));
+    };
+    let state = may_try(db, &a, now_ms, user, host)?;
     let ok = match &a.password {
         Some(p) => verify(p, password),
         None => {
@@ -154,22 +235,62 @@ pub(crate) fn authenticate<D: Disk>(
         }
     };
     if !ok {
-        state.failures = state.failures.saturating_add(1);
-        if a.max_failures > 0 && state.failures >= a.max_failures {
-            state.locked_until = match a.lock_minutes {
-                u32::MAX => u64::MAX,
-                m => now_ms.saturating_add(u64::from(m) * 60_000),
-            };
-        }
-        db.set_login_state(&a.user, &a.host, state)?;
+        failed(db, &a, state, now_ms)?;
         return Err(denied(user, host));
     }
-    db.set_login_state(&a.user, &a.host, LoginState::default())?;
-    s.user = format!("{user}@{host}");
-    s.roles.clone_from(&a.default_roles);
-    s.must_change = a.expired;
-    s.account = (a.user, a.host);
-    Ok(s)
+    if let Some(p) = &a.password {
+        // La próxima vez, esta cuenta puede entrar sin que la contraseña viaje.
+        let cached = Cached {
+            stored: p.hash.clone(),
+            digest: sha256(&[&sha256(&[password.as_bytes()])]),
+        };
+        fast.insert((a.user.clone(), a.host.clone()), cached);
+    }
+    enter(db, s, a, user, host)
+}
+
+/// Autenticación rápida de `caching_sha2_password`: el cliente respondió al reto
+/// `nonce` con `scramble` = `SHA256(contraseña) XOR SHA256(SHA256(SHA256(contraseña))
+/// || nonce)`. Con `SHA256(SHA256(contraseña))` en memoria se comprueba sin que la
+/// contraseña viaje.
+///
+/// `Ok(None)` es que hace falta la autenticación completa: la cuenta no existe, no ha
+/// entrado aún con su contraseña, la cambió después, o la respuesta no casa. Esto
+/// último cuenta como un fallo de acceso.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_authenticate<D: Disk>(
+    db: &mut Database<D>,
+    fast: &mut Fast,
+    now_ms: u64,
+    s: Session,
+    host: &str,
+    user: &str,
+    nonce: &[u8],
+    scramble: &[u8],
+) -> Run<Option<Session>> {
+    let Some(a) = lookup(db, user, host)? else {
+        return Ok(None);
+    };
+    let who = (a.user.clone(), a.host.clone());
+    let Some(cached) = fast.get(&who) else {
+        return Ok(None);
+    };
+    if a.password.as_ref().map(|p| &p.hash) != Some(&cached.stored) {
+        // La cuenta ya tiene otra contraseña.
+        fast.remove(&who);
+        return Ok(None);
+    }
+    let state = may_try(db, &a, now_ms, user, host)?;
+    let mask = sha256(&[&cached.digest, nonce]);
+    let ok = scramble.len() == mask.len() && {
+        let once: Vec<u8> = scramble.iter().zip(mask).map(|(x, m)| x ^ m).collect();
+        constant_time::verify_slices_are_equal(&sha256(&[&once]), &cached.digest).is_ok()
+    };
+    if !ok {
+        failed(db, &a, state, now_ms)?;
+        return Ok(None);
+    }
+    Ok(Some(enter(db, s, a, user, host)?))
 }
 
 /// Permisos de la sesión, por nivel: los de su cuenta y los de sus roles activos que

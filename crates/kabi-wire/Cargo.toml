@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 kabi-types.workspace = true
 
 [dev-dependencies]

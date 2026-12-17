@@ -200,6 +200,11 @@ impl Session {
         self.schema.as_deref()
     }
 
+    /// `autocommit`.
+    pub fn autocommit(&self) -> bool {
+        self.autocommit
+    }
+
     /// Transacción abierta, si la hay.
     pub fn txn(&self) -> Option<TxnId> {
         self.txn
@@ -303,6 +308,8 @@ pub struct Engine<D> {
     sessions: u64,
     stats: ExecStats,
     kdf: RefCell<auth::Kdf>,
+    /// Cuentas que pueden usar la autenticación rápida.
+    fast: auth::Fast,
 }
 
 impl<D: Disk> Engine<D> {
@@ -317,6 +324,7 @@ impl<D: Disk> Engine<D> {
                 entropy: Entropy::System,
                 iterations: auth::KDF_ITERATIONS,
             }),
+            fast: auth::Fast::new(),
         }
     }
 
@@ -337,7 +345,45 @@ impl<D: Disk> Engine<D> {
     pub fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session> {
         let s = self.session();
         let kdf = self.kdf.get_mut();
-        auth::authenticate(&mut self.db, kdf, self.now_ms, s, host, user, password)
+        let (db, fast) = (&mut self.db, &mut self.fast);
+        auth::authenticate(db, kdf, fast, self.now_ms, s, host, user, password)
+    }
+
+    /// Autenticación rápida de `caching_sha2_password`: `scramble` es la respuesta del
+    /// cliente al reto `nonce`. `Ok(None)` es que hace falta la completa, con
+    /// [`Engine::authenticate`]; un error, que la cuenta está bloqueada.
+    pub fn fast_authenticate(
+        &mut self,
+        user: &str,
+        host: &str,
+        nonce: &[u8],
+        scramble: &[u8],
+    ) -> Run<Option<Session>> {
+        let s = self.session();
+        let (db, fast) = (&mut self.db, &mut self.fast);
+        auth::fast_authenticate(db, fast, self.now_ms, s, host, user, nonce, scramble)
+    }
+
+    /// Devuelve la sesión a como estaba al entrar (`COM_RESET_CONNECTION`): deshace su
+    /// transacción y olvida su esquema, sus variables y sus sentencias preparadas. La
+    /// cuenta es la misma.
+    pub fn reset_session(&mut self, s: &mut Session) -> Run<()> {
+        if let Some(t) = s.txn.take() {
+            self.db.rollback(t)?;
+        }
+        let txn = self.db.begin()?;
+        let account = self.db.account(txn, &s.account.0, &s.account.1);
+        self.db.rollback(txn)?;
+        s.roles = account?.map(|a| a.default_roles).unwrap_or_default();
+        s.schema = None;
+        s.autocommit = true;
+        s.vars.clear();
+        s.sys.clear();
+        s.warnings.clear();
+        s.prepared.clear();
+        s.handles.clear();
+        s.last_insert_id = 0;
+        Ok(())
     }
 
     /// La base de datos.

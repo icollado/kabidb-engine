@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "kabi_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kabid"
 path = "src/main.rs"
@@ -23,3 +27,9 @@ kabi-sql.workspace = true
 kabi-proc.workspace = true
 kabi-agent.workspace = true
 kabi-wire.workspace = true
+kabi-types.workspace = true
+kabi-env.workspace = true
+
+[dev-dependencies]
+kabi-sim.workspace = true
+kabi-catalog.workspace = true

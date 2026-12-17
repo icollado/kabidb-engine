@@ -153,12 +153,16 @@ name = "kabi-server"
 version = "0.0.1"
 dependencies = [
  "kabi-agent",
+ "kabi-catalog",
+ "kabi-env",
  "kabi-proc",
  "kabi-raft",
  "kabi-runtime",
+ "kabi-sim",
  "kabi-sql",
  "kabi-storage",
  "kabi-txn",
+ "kabi-types",
  "kabi-wire",
 ]
 
@@ -221,6 +225,7 @@ version = "0.0.1"
 name = "kabi-wire"
 version = "0.0.1"
 dependencies = [
+ "aws-lc-rs",
  "kabi-sim",
  "kabi-types",
 ]

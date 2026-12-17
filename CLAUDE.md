@@ -115,6 +115,13 @@ de `kabi-env`.
   inexistente (1146), nunca uno que revele que existe. Una contraseña no se guarda, no
   se imprime (`ast::Secret`) ni se registra; se compara en tiempo constante, y un usuario
   que no existe cuesta lo mismo que uno que sí.
+- La conexión (`kabi-server/src/conn.rs`) no hace E/S ni conoce TLS: el transporte le
+  dice cuándo el canal es seguro. Antes de autenticarse no llega nada al motor: la
+  sesión solo sale de `Engine::authenticate` o `Engine::fast_authenticate`, y solo el
+  estado `Ready` ejecuta órdenes. La contraseña no se acepta sin canal seguro, y la
+  caché de la autenticación rápida se valida contra la derivación guardada de la cuenta.
+  Un cambio en la conexión:
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim`.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

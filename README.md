@@ -76,6 +76,11 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   sin ningún permiso sobre una tabla el error es el de tabla inexistente. La
 >   contraseña se guarda derivada (PBKDF2-HMAC-SHA-512 con sal), y cinco fallos
 >   seguidos bloquean la cuenta quince minutos.
+> - Conexión de un cliente de MySQL (`kabi-server`): saludo, autenticación
+>   `caching_sha2_password` (la contraseña solo viaja por un canal seguro; después basta
+>   la respuesta a un reto) y las órdenes `COM_QUERY`, `COM_STMT_PREPARE`,
+>   `COM_STMT_EXECUTE` y las de sesión. Es una máquina de estados sin E/S: los sockets y
+>   TLS llegan con el servidor.
 > - Mensajes del protocolo de cliente de MySQL (`kabi-wire`): paquetes, saludo,
 >   respuestas `OK`, `ERR` y `EOF`, definiciones de columna, filas de texto y binarias, y
 >   las órdenes (`COM_QUERY`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`...). Aún sin
@@ -337,6 +342,20 @@ clases y con capacidades al azar:
 ```bash
 cargo test -p kabi-wire --test wire_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-wire --test wire_sim
+```
+
+La conexión (`kabi-server`) se prueba con muchas conexiones contra el mismo motor:
+
+- clientes honrados, con y sin TLS, cuyos bytes llegan en trozos de cualquier tamaño:
+  cada resultado es el que da el motor directamente, y sin TLS no se entra hasta haber
+  entrado antes con la contraseña;
+- atacantes que no conocen ninguna contraseña y envían saludos, respuestas y órdenes con
+  bytes cambiados, cortados o añadidos: la conexión nunca entra en pánico, nunca los da
+  por autenticados y nunca ejecuta nada suyo.
+
+```bash
+cargo test -p kabi-server --test conn_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim
 ```
 
 ## Licencia

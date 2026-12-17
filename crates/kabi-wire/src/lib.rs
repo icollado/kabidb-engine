@@ -10,6 +10,7 @@
 //! ni una lectura fuera del mensaje: cada longitud se comprueba contra lo que queda
 //! ([`codec::Reader`]).
 
+pub mod auth;
 pub mod caps;
 pub mod codec;
 pub mod column;
