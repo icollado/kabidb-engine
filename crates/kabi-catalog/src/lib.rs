@@ -41,4 +41,5 @@ pub use db::{
 pub use def::{Check, Column, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef};
 pub use export::{
     Edition, Engine, Export, ExportOptions, Pack, Target, export_table, export_tables,
+    export_with_parents,
 };

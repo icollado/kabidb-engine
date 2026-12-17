@@ -13,16 +13,21 @@ mod bind;
 mod ddl;
 mod dml;
 mod query;
+mod show;
+mod vars;
 
-use crate::ast::{Assigned, Isolation, SetItem, Statement, VarScope};
+use crate::ast::{
+    Assigned, Export, Expr, Isolation, ObjectName, PrepareFrom, SetItem, Show, Statement, VarScope,
+};
 use crate::parse::{SqlError, parse};
-use kabi_catalog::{Database, DbError};
+use kabi_catalog::{Database, DbError, ExportOptions, Target, export_tables};
 use kabi_env::Disk;
 use kabi_expr::{BindError, Coercibility, Ctx, EvalError, Ty};
 use kabi_txn::{TxnError, TxnId};
 use kabi_types::{DateTime, Value};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Error de una sentencia, con el código de MySQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +162,20 @@ pub struct Session {
     warnings: Vec<Notice>,
     user: String,
     pub(crate) last_insert_id: u64,
+    /// Variables de sistema cambiadas en la sesión.
+    pub(crate) sys: HashMap<&'static str, Value>,
+    /// Sentencias preparadas con `PREPARE`, por nombre en minúsculas.
+    prepared: HashMap<String, Stored>,
+    /// Sentencias preparadas por [`Engine::prepare`], por identificador.
+    handles: HashMap<u32, Stored>,
+    next_handle: u32,
 }
+
+/// Sentencia preparada: su árbol y cuántos marcadores tiene.
+type Stored = Arc<(Statement, u32)>;
+
+/// Sentencias preparadas que puede tener una sesión.
+pub const MAX_PREPARED: usize = 1024;
 
 impl Session {
     /// Identificador de la conexión (`CONNECTION_ID()`).
@@ -307,6 +325,10 @@ impl<D: Disk> Engine<D> {
             warnings: Vec::new(),
             user: "root@localhost".to_string(),
             last_insert_id: 0,
+            sys: HashMap::new(),
+            prepared: HashMap::new(),
+            handles: HashMap::new(),
+            next_handle: 0,
         }
     }
 
@@ -326,24 +348,124 @@ impl<D: Disk> Engine<D> {
 
     /// Ejecuta una sentencia con los valores de sus marcadores `?`.
     pub fn execute(&mut self, s: &mut Session, sql: &str, params: &[Value]) -> Run<Outcome> {
-        s.warnings.clear();
-        let parsed = parse(sql)?;
-        if parsed.params as usize != params.len() {
+        let parsed = match parse(sql) {
+            Ok(p) => p,
+            Err(e) => {
+                s.warnings.clear();
+                return Err(e.into());
+            }
+        };
+        self.run_statement(s, &parsed.statement, parsed.params, params, parsed.warnings)
+    }
+
+    /// Prepara una sentencia (el `COM_STMT_PREPARE` del protocolo): la analiza una vez y
+    /// devuelve su identificador en la sesión y cuántos marcadores tiene.
+    pub fn prepare(&mut self, s: &mut Session, sql: &str) -> Run<(u32, u32)> {
+        let stored = Self::stored(sql)?;
+        if s.prepared.len() + s.handles.len() >= MAX_PREPARED {
+            return Err(too_many());
+        }
+        s.next_handle += 1;
+        let params = stored.1;
+        s.handles.insert(s.next_handle, stored);
+        Ok((s.next_handle, params))
+    }
+
+    /// Ejecuta una sentencia preparada con [`Engine::prepare`].
+    pub fn execute_prepared(&mut self, s: &mut Session, id: u32, params: &[Value]) -> Run<Outcome> {
+        let Some(stored) = s.handles.get(&id).cloned() else {
+            return Err(unknown_statement(&id.to_string()));
+        };
+        self.run_statement(s, &stored.0, stored.1, params, Vec::new())
+    }
+
+    /// Olvida una sentencia preparada con [`Engine::prepare`]. `false` si no existía.
+    pub fn close_prepared(&mut self, s: &mut Session, id: u32) -> bool {
+        s.handles.remove(&id).is_some()
+    }
+
+    /// Analiza el texto de una sentencia que se va a preparar.
+    fn stored(sql: &str) -> Run<Stored> {
+        let p = parse(sql)?;
+        if matches!(
+            p.statement,
+            Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate(_)
+        ) {
+            // `ER_UNSUPPORTED_PS`.
+            return Err(fail(1295, "esta sentencia no se puede preparar"));
+        }
+        Ok(Arc::new((p.statement, p.params)))
+    }
+
+    fn run_statement(
+        &mut self,
+        s: &mut Session,
+        statement: &Statement,
+        wanted: u32,
+        params: &[Value],
+        warnings: Vec<String>,
+    ) -> Run<Outcome> {
+        // `SHOW WARNINGS` enseña los de la sentencia anterior.
+        if !matches!(statement, Statement::Show(Show::Warnings)) {
+            s.warnings.clear();
+        }
+        if wanted as usize != params.len() {
             // `ER_WRONG_ARGUMENTS`.
             return Err(fail(
                 1210,
                 format!(
-                    "la sentencia tiene {} marcadores y se dieron {} valores",
-                    parsed.params,
+                    "la sentencia tiene {wanted} marcadores y se dieron {} valores",
                     params.len()
                 ),
             ));
         }
-        for w in parsed.warnings {
+        for w in warnings {
             s.warn(1105, w);
         }
         let done = Ok(Outcome::Done { affected: 0 });
-        match &parsed.statement {
+        match statement {
+            Statement::Prepare { name, from } => {
+                let text = match from {
+                    PrepareFrom::Text(t) => t.clone(),
+                    PrepareFrom::Var(v) => match s.vars.get(&v.to_lowercase()) {
+                        Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                        _ => {
+                            return Err(fail(
+                                1064,
+                                format!("@{v} no tiene el texto de una sentencia"),
+                            ));
+                        }
+                    },
+                };
+                let stored = Self::stored(&text)?;
+                let key = name.to_lowercase();
+                if !s.prepared.contains_key(&key)
+                    && s.prepared.len() + s.handles.len() >= MAX_PREPARED
+                {
+                    return Err(too_many());
+                }
+                s.prepared.insert(key, stored);
+                done
+            }
+            Statement::Execute { name, using } => {
+                let Some(stored) = s.prepared.get(&name.to_lowercase()).cloned() else {
+                    return Err(unknown_statement(name));
+                };
+                let values: Vec<Value> = using
+                    .iter()
+                    .map(|v| {
+                        s.vars
+                            .get(&v.to_lowercase())
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                self.run_statement(s, &stored.0, stored.1, &values, Vec::new())
+            }
+            Statement::Deallocate(name) => match s.prepared.remove(&name.to_lowercase()) {
+                Some(_) => done,
+                None => Err(unknown_statement(name)),
+            },
             Statement::Begin { read_only } => {
                 if *read_only {
                     return Err(pending("START TRANSACTION READ ONLY"));
@@ -374,7 +496,7 @@ impl<D: Disk> Engine<D> {
                 let Some(t) = s.txn else {
                     return Err(DbError::NoSuchSavepoint(name.clone()).into());
                 };
-                if matches!(parsed.statement, Statement::RollbackTo(_)) {
+                if matches!(statement, Statement::RollbackTo(_)) {
                     self.db.rollback_to_savepoint(t, name)?;
                 } else {
                     self.db.release_savepoint(t, name)?;
@@ -451,10 +573,19 @@ impl<D: Disk> Engine<D> {
                 let (columns, rows) = query::query(db, cx, txn, q)?;
                 Ok(Outcome::Rows { columns, rows })
             }
-            Statement::Insert(i) => dml::insert(db, cx, txn, i),
-            Statement::Update(u) => dml::update(db, cx, txn, u),
-            Statement::Delete(d) => dml::delete(db, cx, txn, d),
-            Statement::Show(_) => Err(pending("SHOW")),
+            Statement::Insert(i) => {
+                unchecked(db, cx, txn, &i.table, |db, cx| dml::insert(db, cx, txn, i))
+            }
+            Statement::Update(u) => {
+                unchecked(db, cx, txn, &u.table, |db, cx| dml::update(db, cx, txn, u))
+            }
+            Statement::Delete(d) => {
+                unchecked(db, cx, txn, &d.table, |db, cx| dml::delete(db, cx, txn, d))
+            }
+            Statement::Show(what) => {
+                let (columns, rows) = show::show(db, cx, txn, what)?;
+                Ok(Outcome::Rows { columns, rows })
+            }
             Statement::Explain {
                 analyze,
                 format,
@@ -487,8 +618,16 @@ impl<D: Disk> Engine<D> {
                     .collect();
                 Ok(Outcome::Rows { columns, rows })
             }
-            Statement::Export(_) => Err(pending("EXPORT SCHEMA")),
-            Statement::PurgeTable(_) | Statement::PurgeRecycleBin => Err(pending("PURGE")),
+            Statement::Export(e) => export(db, cx, txn, e),
+            Statement::PurgeTable(t) => {
+                let schema = cx.schema_of(&t.schema)?;
+                db.purge_table(txn, &schema, &t.name)?;
+                Ok(Outcome::Done { affected: 0 })
+            }
+            Statement::PurgeRecycleBin => {
+                let n = db.purge_recycle_bin(txn)?;
+                Ok(Outcome::Done { affected: n as u64 })
+            }
             other => ddl::run(db, cx, txn, other),
         }
     }
@@ -516,9 +655,13 @@ impl<D: Disk> Engine<D> {
                     name,
                     ..
                 } => return Err(pending(&format!("SET GLOBAL {name}"))),
-                SetItem::SysVar { name, value, .. } if name == "autocommit" => {
-                    let on = match value {
-                        Assigned::Default => true,
+                SetItem::SysVar { name, value, .. } => {
+                    let value = match value {
+                        Assigned::Default => None,
+                        // Como MySQL: una palabra suelta es su texto (`SET x = ON`).
+                        Assigned::Expr(Expr::Col(word)) => {
+                            Some(Value::Bytes(word.clone().into_bytes()))
+                        }
                         Assigned::Expr(e) => {
                             let cx = Cx {
                                 s,
@@ -527,27 +670,28 @@ impl<D: Disk> Engine<D> {
                                 stats: Default::default(),
                             };
                             let t = bind::typed(&cx, e, None)?;
-                            match t.eval(&[], &mut cx.eval(false))? {
-                                Value::Int(0) => false,
-                                Value::Int(1) => true,
-                                Value::Bytes(b) if b.eq_ignore_ascii_case(b"on") => true,
-                                Value::Bytes(b) if b.eq_ignore_ascii_case(b"off") => false,
-                                // `ER_WRONG_VALUE_FOR_VAR`.
-                                _ => return Err(fail(1231, "autocommit solo admite 0 y 1")),
-                            }
+                            Some(t.eval(&[], &mut cx.eval(false))?)
                         }
                     };
-                    // Como MySQL: encenderlo confirma la transacción abierta.
-                    if on && !s.autocommit {
-                        self.commit(s)?;
+                    let (name, v) = vars::check(s, name, value)?;
+                    if name == "autocommit" {
+                        let on = v == Value::Int(1);
+                        // Como MySQL: encenderlo confirma la transacción abierta.
+                        if on && !s.autocommit {
+                            self.commit(s)?;
+                        }
+                        s.autocommit = on;
+                    } else {
+                        s.sys.insert(name, v);
                     }
-                    s.autocommit = on;
                 }
-                SetItem::SysVar { name, .. } => {
-                    return Err(pending(&format!("la variable {name}")));
+                // Los nombres y las cadenas son siempre utf8mb4, con su colación por
+                // defecto.
+                SetItem::Names(c) => {
+                    if *c != kabi_types::Collation::Utf8mb4AiCi {
+                        return Err(pending("SET NAMES con otra colación"));
+                    }
                 }
-                // Los nombres y las cadenas son siempre utf8mb4.
-                SetItem::Names(_) => {}
                 SetItem::Transaction {
                     isolation,
                     read_only,
@@ -565,4 +709,109 @@ impl<D: Disk> Engine<D> {
         }
         Ok(())
     }
+}
+
+/// `ER_UNKNOWN_STMT_HANDLER`.
+fn unknown_statement(name: &str) -> Failure {
+    fail(1243, format!("no hay una sentencia preparada '{name}'"))
+}
+
+/// `ER_MAX_PREPARED_STMT_COUNT_REACHED`.
+fn too_many() -> Failure {
+    fail(
+        1461,
+        format!("la sesión ya tiene {MAX_PREPARED} sentencias preparadas"),
+    )
+}
+
+/// Ejecuta una escritura sobre `table`. Con `foreign_key_checks = 0` no comprueba las
+/// claves foráneas, y antes marca como no fiables las de la tabla y las que apuntan a
+/// ella: lo que se escriba ya no está validado.
+fn unchecked<D: Disk>(
+    db: &mut Database<D>,
+    cx: &mut Cx<'_>,
+    txn: TxnId,
+    table: &ObjectName,
+    write: impl FnOnce(&mut Database<D>, &mut Cx<'_>) -> Run<Outcome>,
+) -> Run<Outcome> {
+    if vars::on(cx.s, "foreign_key_checks") {
+        return write(db, cx);
+    }
+    let schema = cx.schema_of(&table.schema)?;
+    match db.distrust_foreign_keys(txn, &schema, &table.name) {
+        // El error lo da la sentencia.
+        Err(DbError::NoSuchTable) => {}
+        r => r?,
+    }
+    db.set_foreign_key_checks(false);
+    let r = write(db, cx);
+    db.set_foreign_key_checks(true);
+    r
+}
+
+/// `EXPORT SCHEMA`: una fila por sentencia del DDL traducido al destino; los avisos de
+/// la traducción quedan en la sesión. Con `DRY RUN`, las filas son los avisos.
+fn export<D: Disk>(db: &mut Database<D>, cx: &mut Cx<'_>, txn: TxnId, e: &Export) -> Run<Outcome> {
+    if e.datasource.is_some() {
+        return Err(pending("EXPORT SCHEMA ... TO DATASOURCE"));
+    }
+    // `ER_WRONG_ARGUMENTS`.
+    let target = Target::parse(&e.target).map_err(|b| {
+        fail(
+            1210,
+            format!("destino de exportación desconocido: '{}'", b.0),
+        )
+    })?;
+    let mut opts = ExportOptions::default();
+    for (name, value) in &e.options {
+        let on = match value.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("1" | "true" | "on") => true,
+            Some("0" | "false" | "off") => false,
+            Some(v) => return Err(fail(1210, format!("la opción {name} no admite '{v}'"))),
+        };
+        match name.as_str() {
+            "encryption" => opts.encryption = on,
+            "if_not_exists" => opts.if_not_exists = on,
+            "qualify" => opts.qualify = on,
+            _ => {
+                return Err(fail(
+                    1210,
+                    format!("opción de exportación desconocida: {name}"),
+                ));
+            }
+        }
+    }
+    let known = db.schemas(txn)?;
+    for schema in &e.schemas {
+        if !known.contains(schema) {
+            return Err(DbError::NoSuchSchema(schema.clone()).into());
+        }
+    }
+    let mut defs = Vec::new();
+    for (schema, name) in db.tables(txn)? {
+        if e.schemas.contains(&schema) {
+            defs.push(db.table(txn, &schema, &name)?);
+        }
+    }
+    let out = export_tables(defs.iter().map(|d| &**d), &target, &opts);
+    for w in &out.warnings {
+        cx.s.warn(1105, w.clone());
+    }
+    let (name, lines) = if e.dry_run {
+        ("Warning", out.warnings)
+    } else {
+        ("Statement", out.statements)
+    };
+    let column = ResultColumn {
+        name: name.to_string(),
+        ty: Ty::Str(kabi_types::Collation::Utf8mb4AiCi, Coercibility::Coercible),
+    };
+    let rows = lines
+        .into_iter()
+        .map(|l| vec![Value::Bytes(l.into_bytes())])
+        .collect();
+    Ok(Outcome::Rows {
+        columns: vec![column],
+        rows,
+    })
 }

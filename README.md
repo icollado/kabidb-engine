@@ -61,6 +61,15 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   analizar que entra en un join se leen las primeras filas para saber si es pequeña.
 >   `EXPLAIN` da el plan en árbol o en JSON, y `EXPLAIN ANALYZE` lo ejecuta y añade las
 >   filas reales de cada operador.
+> - Sesión y catálogo visible: variables de sistema (`autocommit`, `foreign_key_checks`,
+>   `sql_safe_updates`; las que el motor no implementa se rechazan, nunca se ignoran),
+>   `SHOW` (`DATABASES`, `TABLES`, `COLUMNS`, `INDEX`, `CREATE TABLE`, `VARIABLES`,
+>   `WARNINGS`, `RECYCLEBIN`), `information_schema` como esquema virtual de solo lectura,
+>   sentencias preparadas (`PREPARE`, `EXECUTE`, y por identificador para el protocolo),
+>   `PURGE TABLE` y `PURGE RECYCLEBIN`, y `EXPORT SCHEMA` como sentencia.
+> - `foreign_key_checks = 0` no comprueba las claves foráneas, pero marca como no
+>   fiables las de la tabla escrita y las que apuntan a ella, hasta que se validan
+>   (`ALTER TABLE ... VALIDATE CONSTRAINT`). MySQL no deja rastro.
 > - `AUTO_INCREMENT` con un contador por tabla que no retrocede con un `ROLLBACK` ni se
 >   repite tras una caída, y `DEFAULT (expr)` (`DEFAULT CURRENT_TIMESTAMP`) evaluado en
 >   cada sentencia. Los dos se exportan a los seis motores.
@@ -296,6 +305,8 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
   con y sin estadísticas, y con estadísticas viejas: el orden de las tablas, el índice
   o el hash join que elija el optimizador no pueden cambiar el resultado. `EXPLAIN` y
   `EXPLAIN ANALYZE` de esas consultas tampoco;
+- las consultas se repiten preparadas (`PREPARE` y `EXECUTE`) y dan las mismas filas;
+  `information_schema` cuenta los mismos índices y columnas que el modelo;
 - el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.
 
 ```bash

@@ -1629,6 +1629,37 @@ pub fn export_tables<'a>(
     out
 }
 
+/// DDL de una tabla con sus claves foráneas. `others` son las demás tablas: entre ellas
+/// están sus madres. Es el `SHOW CREATE TABLE`.
+pub fn export_with_parents<'a>(
+    def: &TableDef,
+    others: impl IntoIterator<Item = &'a TableDef>,
+    target: &Target,
+    opts: &ExportOptions,
+) -> Export {
+    let mut out = export_table(def, target, opts);
+    let others: Vec<&TableDef> = others.into_iter().collect();
+    let mut warnings = std::mem::take(&mut out.warnings);
+    let mut warn = |w: String| {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    };
+    for fk in &def.foreign_keys {
+        let parent = if fk.parent == def.id {
+            Some(def)
+        } else {
+            others.iter().copied().find(|p| p.id == fk.parent)
+        };
+        if let Some(p) = parent {
+            let st = foreign_key_sql(def, p, fk, target, opts, &mut warn);
+            out.statements.extend(st);
+        }
+    }
+    out.warnings = warnings;
+    out
+}
+
 fn export_each<'a>(
     defs: impl IntoIterator<Item = &'a TableDef>,
     target: &Target,

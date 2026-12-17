@@ -836,6 +836,10 @@ pub(crate) fn drop(p: &mut P) -> Res<Statement> {
     p.bump();
     let w = word(p).unwrap_or_default();
     match w.as_str() {
+        "PREPARE" => {
+            p.bump();
+            Ok(Statement::Deallocate(name(p)?))
+        }
         "DATABASE" | "SCHEMA" => {
             p.bump();
             let if_exists = if_exists(p)?;

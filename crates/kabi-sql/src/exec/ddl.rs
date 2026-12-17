@@ -382,6 +382,9 @@ pub(crate) fn run<D: Disk>(
                 cx.s.schema = None;
             }
         }
+        Statement::Use(name) if name.eq_ignore_ascii_case(super::show::INFO) => {
+            cx.s.schema = Some(super::show::INFO.to_string());
+        }
         Statement::Use(name) => {
             let known = db.schemas(txn)?;
             let Some(found) = known.iter().find(|s| s.eq_ignore_ascii_case(name)) else {

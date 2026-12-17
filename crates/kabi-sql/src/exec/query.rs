@@ -189,6 +189,8 @@ enum Src {
     },
     /// Tabla derivada: no ve nada de fuera y se materializa una vez.
     Derived(Box<QueryPlan>),
+    /// Tabla de `information_schema`: sus filas ya están en la lectura.
+    Catalog,
 }
 
 /// Clave de un acceso: el valor con el que se compara una columna.
@@ -865,7 +867,44 @@ impl<D: Disk> Q<'_, '_, D> {
         Ok(Compiled { typed, subs, reach })
     }
 
+    /// Tabla de `information_schema`: sus filas salen del catálogo al planificar.
+    fn catalog(&mut self, name: &crate::ast::ObjectName, alias: &Option<String>) -> Run<Plan> {
+        let Some((cols, rows)) = super::show::info_table(self.db, self.txn, &name.name)? else {
+            // `ER_UNKNOWN_TABLE`.
+            return Err(fail(
+                1109,
+                format!("tabla desconocida '{}' en information_schema", name.name),
+            ));
+        };
+        let label = alias.clone().unwrap_or_else(|| name.name.clone());
+        let mut fields = Vec::with_capacity(cols.len());
+        for (n, ty) in &cols {
+            let id = self.id();
+            fields.push(Field {
+                id,
+                schema: alias.is_none().then(|| super::show::INFO.to_string()),
+                table: Some(label.clone()),
+                name: Some(n.clone()),
+                ty: *ty,
+                hidden: false,
+            });
+        }
+        let plan = self.source(Src::Catalog, label, cols, fields);
+        if let Node::Scan(s) = &plan.node {
+            let rows = rows.into_iter().map(|r| (Vec::new(), r)).collect();
+            *s.rows.borrow_mut() = Some(Rc::new(rows));
+        }
+        Ok(plan)
+    }
+
     fn scan(&mut self, name: &crate::ast::ObjectName, alias: &Option<String>) -> Run<Plan> {
+        if self
+            .cx
+            .schema_of(&name.schema)?
+            .eq_ignore_ascii_case(super::show::INFO)
+        {
+            return self.catalog(name, alias);
+        }
         let (schema, d) = bind::table_of(self.db, self.cx, self.txn, name)?;
         let stats = self.db.table_stats(self.txn, &d)?;
         let scope = Scope::new(&schema, &d, alias);
@@ -1661,7 +1700,7 @@ fn seal(p: &mut Plan, loops: f64) -> Run<()> {
             s.seal(loops)?;
             let inner = match &s.src {
                 Src::Derived(plan) => plan.cost,
-                Src::Table { .. } => 0.0,
+                Src::Table { .. } | Src::Catalog => 0.0,
             };
             (s.choice.out, inner + s.choice.total(loops))
         }
@@ -1740,6 +1779,13 @@ impl Scan {
                 rows: plan.est.max(1.0),
                 cols,
                 cached: false,
+            },
+            Src::Catalog => Source {
+                d: None,
+                stats: None,
+                rows: (self.rows.borrow().as_ref().map_or(0, |r| r.len()) as f64).max(1.0),
+                cols,
+                cached: true,
             },
         }
     }
@@ -1947,6 +1993,7 @@ fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<
                 .into_iter()
                 .map(|r| (Vec::new(), r))
                 .collect(),
+            Src::Catalog => unreachable!("sus filas se cargan al planificar"),
         };
         let rows = Rc::new(rows);
         *s.rows.borrow_mut() = Some(rows.clone());

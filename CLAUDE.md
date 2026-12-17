@@ -93,6 +93,13 @@ de `kabi-env`.
   registro `H` del catálogo) solo cambian el coste estimado: un plan no puede depender
   de que sean exactas. Los grupos de tablas con `JOIN` interno se reordenan; sus
   columnas salen siempre en el orden escrito (`Node::Project`).
+- Las variables de sistema están todas en `exec/vars.rs`. Una variable o un valor que
+  cambiaría una semántica que el motor no tiene se rechaza (1193, 1235); si aún no
+  tiene efecto, se acepta con un aviso. `foreign_key_checks = 0` pasa por
+  `exec::unchecked`: antes de escribir marca como no fiables las claves foráneas de la
+  tabla y las que apuntan a ella (`Database::distrust_foreign_keys`). Las tablas de
+  `information_schema` (`exec/show.rs`) se calculan del catálogo al planificar y son de
+  solo lectura.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

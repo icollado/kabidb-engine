@@ -780,11 +780,11 @@ fn pending_execution_is_refused() {
         "select 1 from people having 1 = 1",
         "select p.id from people p join people q on q.id = p.id for update",
         "select count(*) from people for update",
-        "show tables",
         "set global max_connections = 5",
         "set sql_mode = ''",
+        "set names utf8mb4 collate utf8mb4_0900_bin",
         "start transaction read only",
-        "purge recyclebin",
+        "export schema app target 'mysql' to datasource d",
         "update people set age = 1 where id in (select 1)",
         "delete from people where exists (select 1)",
     ] {

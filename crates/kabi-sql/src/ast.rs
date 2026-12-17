@@ -595,6 +595,15 @@ pub enum Show {
     RecycleBin,
 }
 
+/// Texto de un `PREPARE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareFrom {
+    /// Un literal.
+    Text(String),
+    /// Una variable de usuario.
+    Var(String),
+}
+
 /// Formato de `EXPLAIN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainFormat {
@@ -725,6 +734,22 @@ pub enum Statement {
     PurgeRecycleBin,
     /// `EXPORT SCHEMA`.
     Export(Export),
+    /// `PREPARE nombre FROM 'texto' | @variable`.
+    Prepare {
+        /// Nombre de la sentencia preparada.
+        name: String,
+        /// De dónde sale su texto.
+        from: PrepareFrom,
+    },
+    /// `EXECUTE nombre [USING @a, ...]`.
+    Execute {
+        /// Nombre.
+        name: String,
+        /// Variables de usuario con los valores de los marcadores.
+        using: Vec<String>,
+    },
+    /// `DEALLOCATE PREPARE nombre` o `DROP PREPARE nombre`.
+    Deallocate(String),
     /// `ANALYZE TABLE t, ...`: calcula las estadísticas del optimizador.
     Analyze(Vec<ObjectName>),
     /// `LOCK TABLES t READ|WRITE, ...`; el `bool` es `WRITE`.

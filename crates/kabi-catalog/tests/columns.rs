@@ -290,6 +290,25 @@ fn expression_defaults_are_validated() {
     );
 }
 
+/// `DROP TABLE ... PURGE` se lleva también el contador y las estadísticas.
+#[test]
+fn dropping_with_purge_removes_counter_and_statistics() {
+    let mut db = db();
+    create(&mut db, "t", &table(vec![auto("id", INT)], &["id"], &[])).unwrap();
+    let txn = db.begin().unwrap();
+    let d = db.table(txn, "app", "t").unwrap();
+    db.auto_next(&d).unwrap();
+    db.analyze(txn, &d).unwrap();
+    db.commit(txn).unwrap();
+    assert_eq!((counters(&mut db), stats_records(&mut db)), (1, 1));
+    let txn = db.begin().unwrap();
+    db.drop_table(txn, "app", "t", true).unwrap();
+    db.commit(txn).unwrap();
+    assert_eq!((counters(&mut db), stats_records(&mut db)), (0, 0));
+    let txn = db.begin().unwrap();
+    db.verify(txn).unwrap();
+}
+
 fn stats_records(db: &mut Database<SimDisk>) -> usize {
     let txn = db.begin().unwrap();
     let n = db

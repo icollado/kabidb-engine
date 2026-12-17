@@ -778,6 +778,23 @@ impl Display for Statement {
                     write!(f, "{t} {}", if *write { "WRITE" } else { "READ" })
                 })
             }
+            Statement::Prepare { name, from } => {
+                named(f, "PREPARE ", name)?;
+                f.write_str(" FROM ")?;
+                match from {
+                    PrepareFrom::Text(t) => quote(f, t),
+                    PrepareFrom::Var(v) => named(f, "@", v),
+                }
+            }
+            Statement::Execute { name, using } => {
+                named(f, "EXECUTE ", name)?;
+                if !using.is_empty() {
+                    f.write_str(" USING ")?;
+                    join(f, using, ", ", |f, v| named(f, "@", v))?;
+                }
+                Ok(())
+            }
+            Statement::Deallocate(name) => named(f, "DEALLOCATE PREPARE ", name),
             Statement::Analyze(tables) => {
                 f.write_str("ANALYZE TABLE ")?;
                 join(f, tables, ", ", |f, t| write!(f, "{t}"))

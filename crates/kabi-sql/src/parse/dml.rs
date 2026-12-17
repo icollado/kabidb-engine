@@ -7,8 +7,8 @@ use super::{
     unsupported, word,
 };
 use crate::ast::{
-    Assigned, Assignment, Delete, ExplainFormat, Expr, Insert, InsertSource, Isolation, ObjectName,
-    SetItem, Show, Statement, Update, VarScope,
+    Assigned, Assignment, Delete, ExplainFormat, Expr, Ext, Insert, InsertSource, Isolation,
+    ObjectName, PrepareFrom, SetItem, Show, Statement, Update, VarScope,
 };
 use kabi_expr::{Lit, Tok};
 
@@ -555,6 +555,49 @@ pub(crate) fn explain(p: &mut P) -> Res<Statement> {
         return Err(unsupported(p, "DESCRIBE de una columna"));
     }
     Ok(Statement::Show(Show::Columns(table)))
+}
+
+/// Nombre de una variable de usuario: `@nombre`.
+fn user_var(p: &mut P) -> Res<String> {
+    match super::variable(p)?.0 {
+        Expr::Ext(Ext::UserVar(name)) => Ok(name),
+        _ => Err(p.syntax("se esperaba una variable de usuario")),
+    }
+}
+
+/// `PREPARE nombre FROM 'texto' | @variable`, `EXECUTE nombre [USING @a, ...]` y
+/// `DEALLOCATE PREPARE nombre`.
+pub(crate) fn prepared(p: &mut P) -> Res<Statement> {
+    let Tok::Word(w) = p.bump() else {
+        unreachable!("la palabra que eligió la sentencia")
+    };
+    match w.to_ascii_uppercase().as_str() {
+        "PREPARE" => {
+            let name = name(p)?;
+            p.expect_kw("FROM")?;
+            let from = if p.is_op("@") {
+                PrepareFrom::Var(user_var(p)?)
+            } else {
+                PrepareFrom::Text(string(p)?)
+            };
+            Ok(Statement::Prepare { name, from })
+        }
+        "EXECUTE" => {
+            let name = name(p)?;
+            let mut using = Vec::new();
+            if p.eat_kw("USING") {
+                using.push(user_var(p)?);
+                while p.eat_op(",") {
+                    using.push(user_var(p)?);
+                }
+            }
+            Ok(Statement::Execute { name, using })
+        }
+        _ => {
+            p.expect_kw("PREPARE")?;
+            Ok(Statement::Deallocate(name(p)?))
+        }
+    }
 }
 
 /// `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t [, t] ...`.

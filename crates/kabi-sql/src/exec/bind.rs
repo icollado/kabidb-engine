@@ -70,27 +70,7 @@ fn truncate(micros: u64, fsp: u8) -> u64 {
 }
 
 fn sys_var(cx: &Cx<'_>, name: &str) -> Run<PlainExpr> {
-    let s = |v: &str| Ok(PlainExpr::Lit(Lit::Str(v.to_string())));
-    match name {
-        "autocommit" => Ok(PlainExpr::Lit(Lit::Int(i64::from(cx.s.autocommit)))),
-        "foreign_key_checks" | "unique_checks" => Ok(PlainExpr::Lit(Lit::Int(1))),
-        "version" => s("8.4.0-kabidb"),
-        "transaction_isolation" | "tx_isolation" => s("REPEATABLE-READ"),
-        "sql_mode" => s(
-            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
-             ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
-        ),
-        "character_set_client" | "character_set_connection" | "character_set_results" => {
-            s("utf8mb4")
-        }
-        "collation_connection" => s("utf8mb4_0900_ai_ci"),
-        "time_zone" => s("+00:00"),
-        // `ER_UNKNOWN_SYSTEM_VARIABLE`.
-        _ => Err(fail(
-            1193,
-            format!("variable de sistema desconocida: '{name}'"),
-        )),
-    }
+    lit(&super::vars::get(cx.s, name)?)
 }
 
 /// Valor de un marcador o de una variable; `None` si `x` es otra cosa.
@@ -101,7 +81,7 @@ pub(crate) fn session_ext(cx: &Cx<'_>, x: &Ext) -> Option<Run<PlainExpr>> {
         Ext::SysVar {
             scope: VarScope::Global,
             name,
-        } => Err(pending(&format!("@@global.{name}"))),
+        } => super::vars::find(name).and_then(|v| lit(&v.initial())),
         Ext::SysVar { name, .. } => sys_var(cx, name),
         _ => return None,
     })
@@ -187,6 +167,10 @@ pub(crate) fn table_of<D: Disk>(
     name: &ObjectName,
 ) -> Run<(String, Arc<TableDef>)> {
     let schema = cx.schema_of(&name.schema)?;
+    if schema.eq_ignore_ascii_case(super::show::INFO) {
+        // `ER_DBACCESS_DENIED_ERROR`: solo se puede consultar.
+        return Err(fail(1044, "information_schema es de solo lectura"));
+    }
     let d = match db.table(txn, &schema, &name.name) {
         Err(DbError::NoSuchTable)
             if !db

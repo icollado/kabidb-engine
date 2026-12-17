@@ -390,6 +390,15 @@ fn session_statements_normalize() {
             "ANALYZE TABLE `a`, `db`.`b`",
         ),
         ("analyze local table a", "ANALYZE TABLE `a`"),
+        ("prepare q from 'select ?'", "PREPARE `q` FROM 'select ?'"),
+        ("prepare q from @texto", "PREPARE `q` FROM @`texto`"),
+        ("execute q", "EXECUTE `q`"),
+        (
+            "execute q using @a, @`b c`",
+            "EXECUTE `q` USING @`a`, @`b c`",
+        ),
+        ("deallocate prepare q", "DEALLOCATE PREPARE `q`"),
+        ("drop prepare q", "DEALLOCATE PREPARE `q`"),
     ];
     for (sql, want) in cases {
         assert_eq!(norm(sql), want, "{sql}");

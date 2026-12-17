@@ -296,6 +296,8 @@ struct Totals {
     queries: u64,
     analyzes: u64,
     plans: u64,
+    prepared: u64,
+    catalog: u64,
 }
 
 impl Totals {
@@ -310,6 +312,8 @@ impl Totals {
         self.queries += o.queries;
         self.analyzes += o.analyzes;
         self.plans += o.plans;
+        self.prepared += o.prepared;
+        self.catalog += o.catalog;
     }
 }
 
@@ -965,6 +969,9 @@ impl Sim {
             ));
         }
         self.totals.queries += 1;
+        if self.rng.chance(0.1) {
+            self.check_prepared(sql, &want);
+        }
         // El plan de la misma consulta, en sus tres formas: no cambia nada.
         if self.rng.chance(0.1) {
             for how in ["", "analyze ", "format=json "] {
@@ -975,6 +982,44 @@ impl Sim {
                 self.totals.plans += 1;
             }
         }
+    }
+
+    /// La misma consulta, preparada: da las mismas filas.
+    fn check_prepared(&mut self, sql: &str, want: &[Vec<Option<i64>>]) {
+        self.expect_done(&format!("prepare q from '{}'", sql.replace('\'', "''")), 0);
+        let got = self.ints("execute q");
+        if got != want {
+            self.fail(format!(
+                "filas distintas al preparar\n  motor: {got:?}\n modelo: {want:?}"
+            ));
+        }
+        self.expect_done("deallocate prepare q", 0);
+        self.totals.prepared += 1;
+    }
+
+    /// El catálogo visible cuenta lo mismo que el modelo, y las variables de la sesión
+    /// cambian sin que cambie ningún resultado (estas tablas no tienen claves foráneas).
+    fn catalog(&mut self) {
+        let info = "information_schema";
+        let indexes = self.cur.indexes.len() as i64;
+        self.expect_ints(
+            &format!(
+                "select count(distinct index_name) from {info}.statistics \
+                 where table_name = 't' and index_name <> 'PRIMARY'"
+            ),
+            vec![vec![Some(indexes)]],
+        );
+        self.expect_ints(
+            &format!(
+                "select count(*) from {info}.columns c join {info}.tables t \
+                 on t.table_name = c.table_name where c.table_name = 'u'"
+            ),
+            vec![vec![Some(3)]],
+        );
+        let on = self.rng.below(2);
+        self.expect_done(&format!("set foreign_key_checks = {on}"), 0);
+        self.expect_ints("select @@foreign_key_checks", vec![vec![Some(on as i64)]]);
+        self.totals.catalog += 1;
     }
 
     /// `ANALYZE TABLE`: desde aquí el optimizador decide con estadísticas, que se
@@ -1221,7 +1266,8 @@ impl Sim {
 
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
-            match self.rng.below(124) {
+            match self.rng.below(126) {
+                124..=125 => self.catalog(),
                 120..=123 => self.analyze(),
                 100..=107 => self.write_other(),
                 108..=119 => self.query(),
@@ -1324,5 +1370,6 @@ fn exec_sim() {
         assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
         assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
         assert!(total.queries > 0 && total.analyzes > 0 && total.plans > 0);
+        assert!(total.prepared > 0 && total.catalog > 0);
     }
 }

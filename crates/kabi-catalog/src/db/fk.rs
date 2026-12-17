@@ -392,6 +392,9 @@ impl<D: Disk> Database<D> {
         phys: &[Value],
         old: Option<&[Value]>,
     ) -> Result<()> {
+        if !self.fk_checks {
+            return Ok(());
+        }
         for fk in d.foreign_keys.iter().filter(|f| f.enforced) {
             let Some(vals) = fk_values(fk, phys) else {
                 continue;
@@ -472,6 +475,9 @@ impl<D: Disk> Database<D> {
         new: Option<&[Value]>,
         depth: usize,
     ) -> Result<()> {
+        if !self.fk_checks {
+            return Ok(());
+        }
         let ptypes = d.types();
         for r in d.referenced_by.clone() {
             let other = if r.child == d.id {

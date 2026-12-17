@@ -60,6 +60,7 @@ fn read<D: Disk>(
     txn: TxnId,
     t: &Target,
     f: &Option<Filter>,
+    limited: bool,
     ev: &mut Ctx,
 ) -> Run<Rows> {
     let cols: Vec<kabi_types::ColumnType> = t.scope.cols.iter().map(|(_, ty)| *ty).collect();
@@ -87,6 +88,14 @@ fn read<D: Disk>(
         cached: false,
     };
     let choice = access::choose(&src, &sargs, other, 1.0);
+    // `sql_safe_updates`: sin clave ni `LIMIT` se recorrería (y cambiaría) la tabla
+    // entera. `ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE`.
+    if !limited && choice.path == Path::Full && super::vars::on(cx.s, "sql_safe_updates") {
+        return Err(fail(
+            1175,
+            "sql_safe_updates: un UPDATE o DELETE necesita un WHERE que use una clave, o un LIMIT",
+        ));
+    }
     let konst = |i: usize| sargs[i].konst.clone().expect("clave constante");
     let full = |db: &mut Database<D>| -> Run<Rows> {
         let rows = db.scan(txn, &t.d, &[], &[], usize::MAX)?;
@@ -437,7 +446,7 @@ fn victims<D: Disk>(
     (order_by, limit): (&[OrderItem], &Option<Expr>),
     ev: &mut Ctx,
 ) -> Run<Vec<Vec<u8>>> {
-    let rows = read(db, cx, txn, t, f, ev)?;
+    let rows = read(db, cx, txn, t, f, limit.is_some(), ev)?;
     let keys: Vec<(Typed, bool)> = order_by
         .iter()
         .map(|o| Ok((typed(cx, &o.expr, Some(&t.scope))?, o.desc)))

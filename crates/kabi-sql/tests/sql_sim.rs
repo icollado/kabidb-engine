@@ -608,7 +608,23 @@ impl Sim {
                 4 => Statement::RollbackTo(self.name()),
                 _ => Statement::Release(self.name()),
             },
-            20 => match self.rng.below(5) {
+            20 => match self.rng.below(11) {
+                5 => Statement::Analyze((0..self.rng.range(1, 3)).map(|_| self.object()).collect()),
+                6 => Statement::Prepare {
+                    name: self.name(),
+                    from: if self.rng.chance(0.5) {
+                        PrepareFrom::Text(self.pick(&STRINGS).to_string())
+                    } else {
+                        PrepareFrom::Var(self.name())
+                    },
+                },
+                7 => Statement::Execute {
+                    name: self.name(),
+                    using: (0..self.rng.below(3)).map(|_| self.name()).collect(),
+                },
+                8 => Statement::Deallocate(self.name()),
+                9 => Statement::PurgeRecycleBin,
+                10 => Statement::Show(Show::RecycleBin),
                 0 => Statement::Flashback {
                     table: self.object(),
                     rename: self.opt(0.5, Self::name),

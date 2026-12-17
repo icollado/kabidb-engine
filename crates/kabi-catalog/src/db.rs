@@ -771,6 +771,8 @@ pub struct Database<D> {
     savepoints: BTreeMap<TxnId, Vec<(String, Savepoint)>>,
     /// Contadores `AUTO_INCREMENT` en memoria: siguiente valor y último reservado.
     auto: BTreeMap<ObjectId, (u64, u64)>,
+    /// Las escrituras comprueban las claves foráneas (`foreign_key_checks`).
+    fk_checks: bool,
 }
 
 fn auto_key(id: ObjectId) -> Vec<u8> {
@@ -926,6 +928,7 @@ impl<D: Disk> Database<D> {
             ddl: BTreeSet::new(),
             savepoints: BTreeMap::new(),
             auto: BTreeMap::new(),
+            fk_checks: true,
         }
     }
 
@@ -1779,12 +1782,7 @@ impl<D: Disk> Database<D> {
             self.remove_referrers(txn, p, d.id)?;
         }
         if purge {
-            self.save(txn, Some(&d), None)?;
-            let keys = self.table_keys(&d)?;
-            for i in std::iter::once(&d.primary).chain(&d.secondary) {
-                self.tm.drop_tree(txn, i.root, true)?;
-            }
-            self.record_purge(txn, PurgeKind::Table, [schema, name, ""], &keys)?;
+            self.erase(txn, &d, schema, name, true)?;
         } else {
             let seq = self.tm.allocate_id()?;
             let mut v = schema.as_bytes().to_vec();
@@ -1955,22 +1953,123 @@ impl<D: Disk> Database<D> {
                 .load(txn, e.id)?
                 .ok_or_else(|| corrupt("tabla de la papelera"))?;
             self.ddl.insert(txn);
-            self.save(txn, Some(&d), None)?;
             self.tm.delete(txn, CATALOG_ROOT, &k)?;
-            let ak = auto_key(e.id);
-            if self.tm.get_for_update(txn, CATALOG_ROOT, &ak)?.is_some() {
-                self.tm.delete(txn, CATALOG_ROOT, &ak)?;
-            }
-            self.auto.remove(&e.id);
-            self.drop_stats(txn, e.id)?;
-            let keys = self.table_keys(&d)?;
-            for i in std::iter::once(&d.primary).chain(&d.secondary) {
-                self.tm.drop_tree(txn, i.root, false)?;
-            }
-            self.record_purge(txn, PurgeKind::Table, [&e.schema, &e.name, ""], &keys)?;
+            self.erase(txn, &d, &e.schema, &e.name, false)?;
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Elimina de verdad la tabla `d`, que ya no tiene nombre: su definición, su
+    /// contador, sus estadísticas y sus árboles, cuyas claves se destruyen. Con
+    /// `retain`, los árboles se conservan hasta que la purga pase de este instante.
+    fn erase(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        schema: &str,
+        name: &str,
+        retain: bool,
+    ) -> Result<()> {
+        self.save(txn, Some(d), None)?;
+        let ak = auto_key(d.id);
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &ak)?.is_some() {
+            self.tm.delete(txn, CATALOG_ROOT, &ak)?;
+        }
+        self.auto.remove(&d.id);
+        self.drop_stats(txn, d.id)?;
+        let keys = self.table_keys(d)?;
+        for i in std::iter::once(&d.primary).chain(&d.secondary) {
+            self.tm.drop_tree(txn, i.root, retain)?;
+        }
+        self.record_purge(txn, PurgeKind::Table, [schema, name, ""], &keys)
+    }
+
+    /// Saca de la papelera, dentro de `txn`, la tabla `e` y la elimina.
+    fn purge_entry(&mut self, txn: TxnId, e: &BinEntry) -> Result<bool> {
+        self.lock_meta(txn, e.id, LockMode::Exclusive)?;
+        let bk = bin_key(e.seq, e.id);
+        // Bajo el bloqueo: otra transacción pudo recuperarla o purgarla mientras tanto.
+        if self.tm.get_for_update(txn, CATALOG_ROOT, &bk)?.is_none() {
+            return Ok(false);
+        }
+        let d = self
+            .load(txn, e.id)?
+            .ok_or_else(|| corrupt("tabla de la papelera"))?;
+        self.ddl.insert(txn);
+        self.tm.delete(txn, CATALOG_ROOT, &bk)?;
+        self.erase(txn, &d, &e.schema, &e.name, true)?;
+        Ok(true)
+    }
+
+    /// `PURGE TABLE` (Oracle): elimina de la papelera la tabla con ese nombre que lleva
+    /// más tiempo en ella. Ya no se puede recuperar.
+    pub fn purge_table(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<()> {
+        let Some(e) = self
+            .recycle_bin(txn)?
+            .into_iter()
+            .rev()
+            .find(|e| e.schema == schema && e.name == name)
+        else {
+            return Err(DbError::NoSuchTable);
+        };
+        match self.purge_entry(txn, &e)? {
+            true => Ok(()),
+            false => Err(DbError::NoSuchTable),
+        }
+    }
+
+    /// `PURGE RECYCLEBIN`: elimina todas las tablas de la papelera. Devuelve cuántas.
+    pub fn purge_recycle_bin(&mut self, txn: TxnId) -> Result<usize> {
+        let mut n = 0;
+        for e in self.recycle_bin(txn)? {
+            n += usize::from(self.purge_entry(txn, &e)?);
+        }
+        Ok(n)
+    }
+
+    /// `foreign_key_checks`: con `false`, las escrituras no comprueban las claves
+    /// foráneas ni actúan sobre las hijas. Quien lo apaga llama antes a
+    /// [`Database::distrust_foreign_keys`] con cada tabla que va a escribir.
+    pub fn set_foreign_key_checks(&mut self, on: bool) {
+        self.fk_checks = on;
+    }
+
+    /// Marca como no fiables las claves foráneas de la tabla y las que apuntan a ella:
+    /// se va a escribir en ella sin comprobarlas. Siguen impuestas; vuelven a ser
+    /// fiables con [`Database::validate_foreign_key`].
+    pub fn distrust_foreign_keys(&mut self, txn: TxnId, schema: &str, name: &str) -> Result<()> {
+        let d = self.table(txn, schema, name)?;
+        if d.foreign_keys.iter().any(|f| f.trusted) {
+            let old = self.alter(txn, schema, name)?;
+            let mut new = old.clone();
+            for f in &mut new.foreign_keys {
+                f.trusted = false;
+            }
+            self.save(txn, Some(&old), Some(&new))?;
+        }
+        let children: BTreeSet<ObjectId> = d
+            .referenced_by
+            .iter()
+            .map(|r| r.child)
+            .filter(|c| *c != d.id)
+            .collect();
+        for child in children {
+            let c = self.table_by_id(txn, child)?;
+            let points = |f: &ForeignKey| f.parent == d.id && f.trusted;
+            if !c.foreign_keys.iter().any(points) {
+                continue;
+            }
+            let old = self
+                .alter_by_id(txn, child)?
+                .ok_or_else(|| corrupt("hija de una clave foránea"))?;
+            let mut new = old.clone();
+            for f in new.foreign_keys.iter_mut().filter(|f| f.parent == d.id) {
+                f.trusted = false;
+            }
+            self.save(txn, Some(&old), Some(&new))?;
+        }
+        Ok(())
     }
 
     /// `ALTER TABLE ... ADD COLUMN` (al final), instantáneo: solo cambia el catálogo. Las
