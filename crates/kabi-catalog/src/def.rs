@@ -7,7 +7,7 @@
 use kabi_expr::{Expr, Typed};
 use kabi_storage::PageId;
 use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -111,6 +111,90 @@ impl fmt::Debug for Compiled {
     }
 }
 
+/// Acción de una clave foránea al borrar o cambiar la clave de la fila madre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkAction {
+    /// Falla si hay hijas (1451), al momento.
+    Restrict,
+    /// Como `RESTRICT`: en MySQL también se comprueba al momento.
+    NoAction,
+    /// Borra las hijas, o les cambia la clave.
+    Cascade,
+    /// Pone a `NULL` la clave de las hijas.
+    SetNull,
+    /// Pone el `DEFAULT` en la clave de las hijas (InnoDB no lo admite; PostgreSQL y SQL
+    /// Server sí).
+    SetDefault,
+}
+
+impl FkAction {
+    fn tag(self) -> u8 {
+        match self {
+            FkAction::Restrict => 0,
+            FkAction::NoAction => 1,
+            FkAction::Cascade => 2,
+            FkAction::SetNull => 3,
+            FkAction::SetDefault => 4,
+        }
+    }
+
+    fn from_tag(t: u8) -> Option<Self> {
+        Some(match t {
+            0 => FkAction::Restrict,
+            1 => FkAction::NoAction,
+            2 => FkAction::Cascade,
+            3 => FkAction::SetNull,
+            4 => FkAction::SetDefault,
+            _ => return None,
+        })
+    }
+
+    /// Texto SQL.
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::Restrict => "RESTRICT",
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+        }
+    }
+}
+
+/// Clave foránea, guardada en la tabla hija.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    /// Nombre, único en el esquema entre las claves foráneas.
+    pub name: String,
+    /// Posiciones físicas de las columnas de la hija, en el orden de las columnas de la
+    /// clave de la madre.
+    pub columns: Vec<u16>,
+    /// Tabla madre (puede ser la misma).
+    pub parent: ObjectId,
+    /// Índice de la madre: su clave primaria o un índice único con esas columnas.
+    pub parent_index: ObjectId,
+    /// `ON DELETE`.
+    pub on_delete: FkAction,
+    /// `ON UPDATE`.
+    pub on_update: FkAction,
+    /// Impuesta: se comprueba en cada escritura.
+    pub enforced: bool,
+    /// Fiable: todas las filas hijas tienen madre.
+    pub trusted: bool,
+    /// Transacción que la impuso por última vez (ver [`Check::created_by`]).
+    pub created_by: u64,
+}
+
+/// Clave foránea de otra tabla (o de la misma) que apunta a esta: el registro inverso
+/// que permite encontrar a las hijas sin recorrer el catálogo.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Referrer {
+    /// Tabla hija.
+    pub child: ObjectId,
+    /// Nombre de la clave foránea en la hija.
+    pub name: String,
+}
+
 /// Definición de una tabla.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -128,6 +212,10 @@ pub struct TableDef {
     pub secondary: Vec<Index>,
     /// Restricciones `CHECK`, en el orden en que se definieron (el de evaluación).
     pub checks: Vec<Check>,
+    /// Claves foráneas de esta tabla, en el orden en que se definieron.
+    pub foreign_keys: Vec<ForeignKey>,
+    /// Claves foráneas que apuntan a esta tabla, ordenadas.
+    pub referenced_by: Vec<Referrer>,
 }
 
 impl TableDef {
@@ -173,6 +261,20 @@ impl TableDef {
             .collect()
     }
 
+    /// Clave foránea con ese nombre (sin distinguir mayúsculas ni acentos).
+    pub fn foreign_key(&self, name: &str) -> Option<&ForeignKey> {
+        self.foreign_keys
+            .iter()
+            .find(|f| kabi_types::uca::equal(&f.name, name))
+    }
+
+    /// Índice (primario o secundario) con ese identificador.
+    pub fn index_by_id(&self, id: ObjectId) -> Option<&Index> {
+        std::iter::once(&self.primary)
+            .chain(&self.secondary)
+            .find(|i| i.id == id)
+    }
+
     /// `CHECK` con ese nombre (sin distinguir mayúsculas ni acentos).
     pub fn check(&self, name: &str) -> Option<&Check> {
         self.checks
@@ -201,6 +303,8 @@ const HEADER: u8 = 0;
 const COLUMN: u8 = 1;
 const INDEX: u8 = 2;
 const CHECK: u8 = 3;
+const FOREIGN_KEY: u8 = 4;
+const REFERRER: u8 = 5;
 
 /// Prefijo de todos los registros de la tabla `id` en el catálogo.
 pub(crate) fn table_prefix(id: ObjectId) -> Vec<u8> {
@@ -255,7 +359,60 @@ pub(crate) fn records(def: &TableDef) -> BTreeMap<Vec<u8>, Vec<u8>> {
         w.extend_from_slice(&kabi_expr::encode(&c.expr));
         out.insert(key(CHECK, &(pos as u16).to_be_bytes()), w);
     }
+    for (pos, f) in def.foreign_keys.iter().enumerate() {
+        let mut w = vec![f.enforced as u8 | (f.trusted as u8) << 1];
+        w.extend_from_slice(&f.created_by.to_le_bytes());
+        put_str(&mut w, &f.name);
+        w.extend_from_slice(&f.parent.to_le_bytes());
+        w.extend_from_slice(&f.parent_index.to_le_bytes());
+        w.push(f.on_delete.tag());
+        w.push(f.on_update.tag());
+        w.extend_from_slice(&(f.columns.len() as u16).to_le_bytes());
+        for c in &f.columns {
+            w.extend_from_slice(&c.to_le_bytes());
+        }
+        out.insert(key(FOREIGN_KEY, &(pos as u16).to_be_bytes()), w);
+    }
+    for r in &def.referenced_by {
+        let mut sub = r.child.to_be_bytes().to_vec();
+        sub.extend_from_slice(r.name.as_bytes());
+        let mut w = Vec::new();
+        put_str(&mut w, &r.name);
+        out.insert(key(REFERRER, &sub), w);
+    }
     out
+}
+
+/// Lee una clave foránea de su registro.
+fn read_foreign_key(blob: &[u8]) -> Option<ForeignKey> {
+    let mut r = Reader { buf: blob, at: 0 };
+    let flags = r.u8()?;
+    if flags > 3 || flags == 2 {
+        return None;
+    }
+    let created_by = r.u64()?;
+    let name = r.str()?;
+    let parent = r.u64()?;
+    let parent_index = r.u64()?;
+    let on_delete = FkAction::from_tag(r.u8()?)?;
+    let on_update = FkAction::from_tag(r.u8()?)?;
+    let n = r.u16()?;
+    if n == 0 {
+        return None;
+    }
+    let columns = (0..n).map(|_| r.u16()).collect::<Option<Vec<_>>>()?;
+    r.end()?;
+    Some(ForeignKey {
+        name,
+        columns,
+        parent,
+        parent_index,
+        on_delete,
+        on_update,
+        enforced: flags & 1 != 0,
+        trusted: flags & 2 != 0,
+        created_by,
+    })
 }
 
 /// Lee un `CHECK` de su registro.
@@ -298,6 +455,8 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
     let mut primary = None;
     let mut secondary = Vec::new();
     let mut checks = Vec::new();
+    let mut foreign_keys: Vec<ForeignKey> = Vec::new();
+    let mut referenced_by = Vec::new();
     for (k, v) in &recs[1..] {
         if k.len() < 10 || k[..9] != first[..9] {
             return None;
@@ -347,6 +506,22 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
                 }
                 checks.push(read_check(v)?);
             }
+            FOREIGN_KEY => {
+                let pos = u16::from_be_bytes(k.get(10..12)?.try_into().ok()?);
+                if pos as usize != foreign_keys.len() || k.len() != 12 {
+                    return None;
+                }
+                foreign_keys.push(read_foreign_key(v)?);
+            }
+            REFERRER => {
+                let child = u64::from_be_bytes(k.get(10..18)?.try_into().ok()?);
+                let name = r.str()?;
+                r.end()?;
+                if k[18..] != *name.as_bytes() {
+                    return None;
+                }
+                referenced_by.push(Referrer { child, name });
+            }
             _ => return None,
         }
     }
@@ -355,7 +530,11 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
         .chain(&secondary)
         .flat_map(|i| &i.columns)
         .all(|&(p, _)| (p as usize) < columns.len());
-    if !ok || columns.is_empty() {
+    let fk_ok = foreign_keys.iter().all(|f| {
+        f.columns.iter().all(|&p| (p as usize) < columns.len())
+            && f.columns.iter().collect::<BTreeSet<_>>().len() == f.columns.len()
+    });
+    if !ok || !fk_ok || columns.is_empty() {
         return None;
     }
     let mut d = TableDef {
@@ -366,6 +545,8 @@ pub(crate) fn assemble(recs: &[(Vec<u8>, Vec<u8>)]) -> Option<TableDef> {
         primary,
         secondary,
         checks,
+        foreign_keys,
+        referenced_by,
     };
     d.compile_checks()?;
     Some(d)
@@ -667,10 +848,25 @@ mod tests {
                     compiled: Compiled::default(),
                 },
             ],
+            foreign_keys: vec![ForeignKey {
+                name: "sbtest1_ibfk_1".into(),
+                columns: vec![1],
+                parent: 7,
+                parent_index: 3,
+                on_delete: FkAction::Cascade,
+                on_update: FkAction::SetNull,
+                enforced: true,
+                trusted: true,
+                created_by: 41,
+            }],
+            referenced_by: vec![Referrer {
+                child: 12,
+                name: "hijas_ibfk_1".into(),
+            }],
         };
         let recs: Vec<_> = records(&def).into_iter().collect();
-        assert_eq!(recs.len(), 1 + 2 + 2 + 2);
-        assert!(recs.last().unwrap().1.len() > 1024);
+        assert_eq!(recs.len(), 1 + 2 + 2 + 2 + 1 + 1);
+        assert!(recs[6].1.len() > 1024);
         let back = assemble(&recs).expect("definición");
         assert_eq!(back, def);
         assert!(back.checks.iter().all(|c| c.compiled().is_some()));
@@ -695,6 +891,24 @@ mod tests {
         let mut bad = recs.clone();
         let first_check = recs.iter().position(|(k, _)| k[9] == CHECK).unwrap();
         bad[first_check].1[0] = 2;
+        assert_eq!(assemble(&bad), None);
+        // Ni una clave foránea fiable sin imponer, ni una acción desconocida, ni columnas
+        // repetidas, ni un registro inverso cuyo nombre no cuadra con su clave.
+        let fk_at = recs.iter().position(|(k, _)| k[9] == FOREIGN_KEY).unwrap();
+        let mut bad = recs.clone();
+        bad[fk_at].1[0] = 2;
+        assert_eq!(assemble(&bad), None);
+        let mut bad = recs.clone();
+        let action_at = 1 + 8 + 2 + "sbtest1_ibfk_1".len() + 8 + 8;
+        bad[fk_at].1[action_at] = 5;
+        assert_eq!(assemble(&bad), None);
+        let mut odd = def.clone();
+        odd.foreign_keys[0].columns = vec![1, 1];
+        let recs2: Vec<_> = records(&odd).into_iter().collect();
+        assert_eq!(assemble(&recs2), None);
+        let mut bad = recs.clone();
+        let last = bad.len() - 1;
+        bad[last].0.push(b'x');
         assert_eq!(assemble(&bad), None);
         // Un `CHECK` que no enlaza (columna desconocida) es corrupción.
         let mut odd = def.clone();

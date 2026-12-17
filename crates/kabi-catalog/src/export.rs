@@ -22,8 +22,15 @@
 //!   traducción exacta se deja fuera con aviso. `NOT ENFORCED` sale como `NOT ENFORCED`
 //!   (MySQL 8.0.16+, Db2, PostgreSQL 18+), `DISABLE` (Oracle) o `NOCHECK CONSTRAINT`
 //!   (SQL Server); donde no existe, la restricción se deja fuera con aviso.
+//! - **Claves foráneas**: van como `ALTER TABLE ... ADD CONSTRAINT` después de todas las
+//!   tablas ([`export_tables`]), así que los ciclos no importan. Una acción que el destino
+//!   no tiene queda como `RESTRICT` (más estricta, nunca menos) con aviso; `NO ACTION` de
+//!   MySQL es inmediata y sale como `RESTRICT` donde `NO ACTION` espera al final de la
+//!   sentencia. Una clave no impuesta sale como tal donde existe y si no se deja fuera; una
+//!   impuesta sin validar sale sin validar (`NOT VALID`, `ENABLE NOVALIDATE`, `WITH
+//!   NOCHECK`) o con aviso.
 
-use crate::def::{Index, TableDef};
+use crate::def::{FkAction, ForeignKey, Index, TableDef};
 use kabi_types::{Collation, ColumnType, Value};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -1376,8 +1383,184 @@ pub fn export_table(def: &TableDef, target: &Target, opts: &ExportOptions) -> Ex
     }
 }
 
-/// DDL de varias tablas, con los avisos sin repetir.
+/// La sentencia de una clave foránea de `child` hacia `parent`, o `None` (con aviso) si
+/// el destino no puede expresarla.
+fn foreign_key_sql(
+    child: &TableDef,
+    parent: &TableDef,
+    fk: &ForeignKey,
+    t: &Target,
+    opts: &ExportOptions,
+    warn: &mut dyn FnMut(String),
+) -> Vec<String> {
+    let name = |d: &TableDef| {
+        if opts.qualify {
+            format!("{}.{}", t.quote(&d.schema), t.quote(&d.name))
+        } else {
+            t.quote(&d.name)
+        }
+    };
+    if fk.name.len() > t.max_identifier() {
+        warn(format!(
+            "el nombre '{}' pasa de {} bytes, el máximo del destino",
+            fk.name,
+            t.max_identifier()
+        ));
+    }
+    let Some(idx) = parent.index_by_id(fk.parent_index) else {
+        warn(format!(
+            "clave foránea '{}': sin el índice de la madre",
+            fk.name
+        ));
+        return vec![];
+    };
+    let cols: Vec<String> = fk
+        .columns
+        .iter()
+        .map(|&c| t.quote(&child.columns[c as usize].name))
+        .collect();
+    let pcols: Vec<String> = idx
+        .columns
+        .iter()
+        .map(|&(p, _)| t.quote(&parent.columns[p as usize].name))
+        .collect();
+    let mysql_like = matches!(t.engine, Engine::MySql | Engine::MariaDb);
+    let not_enforced_ok = match t.engine {
+        Engine::Db2 | Engine::Oracle | Engine::SqlServer => true,
+        Engine::PostgreSql => t.at_least(18, 0),
+        Engine::MySql | Engine::MariaDb => false,
+    };
+    if !fk.enforced && !not_enforced_ok {
+        warn(format!(
+            "{:?} {} no tiene claves foráneas sin imponer: '{}' se deja fuera",
+            t.engine, t.version.0, fk.name
+        ));
+        return vec![];
+    }
+    // Acción en el destino; `None` = la que no se escribe (la de por defecto, inmediata).
+    let mut action = |what: &str, a: FkAction| -> Option<&'static str> {
+        let supported = match (t.engine, what, a) {
+            (_, _, FkAction::Restrict | FkAction::NoAction) => true,
+            (Engine::MySql | Engine::MariaDb, _, FkAction::SetDefault) => false,
+            (Engine::Oracle, "UPDATE", _) => false,
+            (Engine::Oracle, _, FkAction::SetDefault) => false,
+            (Engine::Db2, "UPDATE", _) => false,
+            (Engine::Db2, _, FkAction::SetDefault) => false,
+            _ => true,
+        };
+        if !supported {
+            warn(format!(
+                "clave foránea '{}': {:?} no tiene ON {what} {}; queda RESTRICT",
+                fk.name,
+                t.engine,
+                a.sql()
+            ));
+        }
+        match a {
+            _ if !supported => None,
+            FkAction::Restrict | FkAction::NoAction => None,
+            other => Some(other.sql()),
+        }
+    };
+    let on_delete = action("DELETE", fk.on_delete);
+    let on_update = action("UPDATE", fk.on_update);
+    if t.engine == Engine::SqlServer
+        && (on_delete.is_some() || on_update.is_some())
+        && (child.id == parent.id
+            || parent.referenced_by.len() > 1
+            || !child.referenced_by.is_empty())
+    {
+        warn(format!(
+            "clave foránea '{}': SQL Server rechaza las cascadas con ciclos o con varios \
+             caminos hasta una tabla",
+            fk.name
+        ));
+    }
+    let mut stmt = format!("ALTER TABLE {} ", name(child));
+    let untrusted = fk.enforced && !fk.trusted;
+    if untrusted && t.engine == Engine::SqlServer {
+        stmt.push_str("WITH NOCHECK ");
+    }
+    stmt.push_str(&format!(
+        "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        t.quote(&fk.name),
+        cols.join(", "),
+        name(parent),
+        pcols.join(", ")
+    ));
+    // Lo que no se escribe es inmediato, como `RESTRICT` de MySQL; en MySQL se escribe.
+    match on_delete {
+        Some(a) => stmt.push_str(&format!(" ON DELETE {a}")),
+        None if mysql_like || t.engine == Engine::PostgreSql => {
+            stmt.push_str(" ON DELETE RESTRICT")
+        }
+        None => {}
+    }
+    match on_update {
+        Some(a) => stmt.push_str(&format!(" ON UPDATE {a}")),
+        None if mysql_like || t.engine == Engine::PostgreSql => {
+            stmt.push_str(" ON UPDATE RESTRICT")
+        }
+        None => {}
+    }
+    let mut out = Vec::new();
+    match t.engine {
+        _ if !fk.enforced && t.engine == Engine::Oracle => stmt.push_str(" DISABLE"),
+        _ if !fk.enforced && t.engine == Engine::SqlServer => {}
+        _ if !fk.enforced => stmt.push_str(" NOT ENFORCED"),
+        Engine::Oracle if untrusted => stmt.push_str(" ENABLE NOVALIDATE"),
+        Engine::PostgreSql if untrusted => stmt.push_str(" NOT VALID"),
+        _ if untrusted && t.engine != Engine::SqlServer => warn(format!(
+            "clave foránea '{}' no está validada en el origen: cargar los datos puede fallar",
+            fk.name
+        )),
+        _ => {}
+    }
+    out.push(stmt);
+    if !fk.enforced && t.engine == Engine::SqlServer {
+        out.push(format!(
+            "ALTER TABLE {} NOCHECK CONSTRAINT {}",
+            name(child),
+            t.quote(&fk.name)
+        ));
+    }
+    out
+}
+
+/// DDL de varias tablas, con los avisos sin repetir. Las claves foráneas van al final;
+/// las que apuntan a una tabla que no se exporta se dejan fuera con aviso.
 pub fn export_tables<'a>(
+    defs: impl IntoIterator<Item = &'a TableDef>,
+    target: &Target,
+    opts: &ExportOptions,
+) -> Export {
+    let defs: Vec<&TableDef> = defs.into_iter().collect();
+    let mut out = export_each(defs.iter().copied(), target, opts);
+    let mut warnings = std::mem::take(&mut out.warnings);
+    let mut warn = |w: String| {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    };
+    for d in &defs {
+        for fk in &d.foreign_keys {
+            match defs.iter().find(|p| p.id == fk.parent) {
+                Some(p) => {
+                    let st = foreign_key_sql(d, p, fk, target, opts, &mut warn);
+                    out.statements.extend(st);
+                }
+                None => warn(format!(
+                    "clave foránea '{}' de '{}': su tabla madre no se exporta; se deja fuera",
+                    fk.name, d.name
+                )),
+            }
+        }
+    }
+    out.warnings = warnings;
+    out
+}
+
+fn export_each<'a>(
     defs: impl IntoIterator<Item = &'a TableDef>,
     target: &Target,
     opts: &ExportOptions,
@@ -1464,6 +1647,8 @@ mod tests {
                 idx(4, "u_tag", true, vec![(5, false), (4, true)]),
             ],
             checks: vec![],
+            foreign_keys: vec![],
+            referenced_by: vec![],
         }
     }
 
@@ -1673,6 +1858,8 @@ mod tests {
             },
             secondary: vec![],
             checks: vec![],
+            foreign_keys: vec![],
+            referenced_by: vec![],
         };
         let run = |target: &str| {
             export_table(
@@ -1938,5 +2125,278 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `sbtest1` y una hija `hijas` cuya columna `k` apunta a su clave primaria.
+    fn family(fk: impl FnOnce(&mut crate::def::ForeignKey)) -> (TableDef, TableDef) {
+        let mut parent = sbtest();
+        let mut child = sbtest();
+        child.id = 2;
+        child.name = "hijas".into();
+        let mut f = crate::def::ForeignKey {
+            name: "hijas_ibfk_1".into(),
+            columns: vec![1],
+            parent: parent.id,
+            parent_index: parent.primary.id,
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::SetDefault,
+            enforced: true,
+            trusted: true,
+            created_by: 1,
+        };
+        fk(&mut f);
+        parent.referenced_by = vec![crate::def::Referrer {
+            child: 2,
+            name: f.name.clone(),
+        }];
+        child.foreign_keys = vec![f];
+        (parent, child)
+    }
+
+    fn export_family(fk: impl FnOnce(&mut crate::def::ForeignKey), target: &str) -> Export {
+        let (p, c) = family(fk);
+        export_tables(
+            [&c, &p],
+            &Target::parse(target).unwrap(),
+            &ExportOptions::default(),
+        )
+    }
+
+    #[test]
+    fn foreign_keys_by_engine() {
+        let e = export_family(|_| {}, "mysql:8.4");
+        assert_eq!(
+            e.statements.last().unwrap(),
+            "ALTER TABLE `sbtest`.`hijas` ADD CONSTRAINT `hijas_ibfk_1` FOREIGN KEY (`k`) \
+             REFERENCES `sbtest`.`sbtest1` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT"
+        );
+        // Después de todas las tablas, aunque la hija vaya primero.
+        let creates = e
+            .statements
+            .iter()
+            .rposition(|s| s.starts_with("CREATE TABLE"))
+            .unwrap();
+        assert!(creates < e.statements.len() - 1);
+        assert!(
+            e.warnings
+                .iter()
+                .any(|w| w.contains("ON UPDATE SET DEFAULT; queda RESTRICT"))
+        );
+        let pg = export_family(|_| {}, "postgresql:16");
+        assert!(
+            pg.statements
+                .last()
+                .unwrap()
+                .ends_with("ON DELETE CASCADE ON UPDATE SET DEFAULT")
+        );
+        let ora = export_family(|_| {}, "oracle:19c");
+        assert!(
+            ora.statements
+                .last()
+                .unwrap()
+                .ends_with("(\"id\") ON DELETE CASCADE")
+        );
+        assert!(
+            ora.warnings
+                .iter()
+                .any(|w| w.contains("ON UPDATE SET DEFAULT"))
+        );
+        let ms = export_family(|_| {}, "sqlserver:2019");
+        assert!(
+            ms.statements
+                .last()
+                .unwrap()
+                .ends_with("ON DELETE CASCADE ON UPDATE SET DEFAULT")
+        );
+        assert!(!ms.warnings.iter().any(|w| w.contains("varios caminos")));
+        // Una tabla que se apunta a sí misma con cascada: SQL Server la rechaza.
+        let mut emp = sbtest();
+        emp.foreign_keys = vec![crate::def::ForeignKey {
+            name: "emp_ibfk_1".into(),
+            columns: vec![1],
+            parent: emp.id,
+            parent_index: emp.primary.id,
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::Restrict,
+            enforced: true,
+            trusted: true,
+            created_by: 1,
+        }];
+        emp.referenced_by = vec![crate::def::Referrer {
+            child: emp.id,
+            name: "emp_ibfk_1".into(),
+        }];
+        let ms = export_tables(
+            [&emp],
+            &Target::parse("sqlserver:2019").unwrap(),
+            &ExportOptions::default(),
+        );
+        assert!(ms.warnings.iter().any(|w| w.contains("varios caminos")));
+        assert!(
+            ms.statements
+                .last()
+                .unwrap()
+                .contains("REFERENCES [sbtest].[sbtest1] ([id]) ON DELETE CASCADE")
+        );
+        let db2 = export_family(|f| f.on_delete = FkAction::SetDefault, "db2:11.5");
+        assert!(db2.statements.last().unwrap().ends_with("(\"id\")"));
+        assert_eq!(
+            db2.warnings
+                .iter()
+                .filter(|w| w.contains("queda RESTRICT"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn foreign_key_actions_the_target_lacks_or_omits() {
+        // Sin acción, MySQL y PostgreSQL escriben RESTRICT (su defecto es NO ACTION,
+        // que en PostgreSQL puede diferirse); los demás no escriben nada.
+        let plain = |f: &mut crate::def::ForeignKey| {
+            f.on_delete = FkAction::Restrict;
+            f.on_update = FkAction::NoAction;
+        };
+        for t in ["mysql:8.4", "mariadb:10.6", "postgresql:16"] {
+            let e = export_family(plain, t);
+            assert!(
+                e.statements
+                    .last()
+                    .unwrap()
+                    .ends_with(" ON DELETE RESTRICT ON UPDATE RESTRICT"),
+                "{t}"
+            );
+            assert!(
+                !e.warnings.iter().any(|w| w.contains("clave foránea")),
+                "{t}"
+            );
+        }
+        for t in ["oracle:19c", "sqlserver:2019", "db2:11.5"] {
+            let e = export_family(plain, t);
+            assert!(!e.statements.last().unwrap().contains(" ON "), "{t}");
+            assert!(
+                !e.warnings.iter().any(|w| w.contains("clave foránea")),
+                "{t}"
+            );
+        }
+        // Oracle y Db2 no tienen ON UPDATE CASCADE ni SET NULL.
+        for t in ["oracle:19c", "db2:11.5"] {
+            let e = export_family(|f| f.on_update = FkAction::Cascade, t);
+            assert!(
+                e.statements.last().unwrap().ends_with(" ON DELETE CASCADE"),
+                "{t}"
+            );
+            assert!(
+                e.warnings
+                    .iter()
+                    .any(|w| w.contains("ON UPDATE CASCADE; queda RESTRICT")),
+                "{t}"
+            );
+        }
+        // SQL Server: avisa si la madre tiene más de una hija o si la hija es madre a su vez.
+        let ms = Target::parse("sqlserver:2019").unwrap();
+        let (mut p, c) = family(|_| {});
+        p.referenced_by.push(crate::def::Referrer {
+            child: 3,
+            name: "otras_ibfk_1".into(),
+        });
+        let e = export_tables([&p, &c], &ms, &ExportOptions::default());
+        assert!(e.warnings.iter().any(|w| w.contains("varios caminos")));
+        let (p, mut c) = family(|_| {});
+        c.referenced_by.push(crate::def::Referrer {
+            child: 3,
+            name: "nietas_ibfk_1".into(),
+        });
+        let e = export_tables([&p, &c], &ms, &ExportOptions::default());
+        assert!(e.warnings.iter().any(|w| w.contains("varios caminos")));
+        // Sin cascadas no hay nada que avisar.
+        let (mut p, mut c) = family(plain);
+        p.referenced_by.push(crate::def::Referrer {
+            child: 3,
+            name: "otras_ibfk_1".into(),
+        });
+        c.referenced_by.push(crate::def::Referrer {
+            child: 3,
+            name: "nietas_ibfk_1".into(),
+        });
+        let e = export_tables([&p, &c], &ms, &ExportOptions::default());
+        assert!(!e.warnings.iter().any(|w| w.contains("varios caminos")));
+    }
+
+    #[test]
+    fn foreign_keys_not_enforced_or_untrusted() {
+        let off = |f: &mut crate::def::ForeignKey| {
+            f.enforced = false;
+            f.trusted = false;
+        };
+        for t in ["mysql:8.4", "mariadb:10.6", "postgresql:16"] {
+            let e = export_family(off, t);
+            assert!(
+                !e.statements.iter().any(|s| s.contains("FOREIGN KEY")),
+                "{t}"
+            );
+            assert!(e.warnings.iter().any(|w| w.contains("sin imponer")), "{t}");
+        }
+        assert!(
+            export_family(off, "postgresql:18")
+                .statements
+                .last()
+                .unwrap()
+                .ends_with("NOT ENFORCED")
+        );
+        assert!(
+            export_family(off, "db2:11.5")
+                .statements
+                .last()
+                .unwrap()
+                .ends_with("NOT ENFORCED")
+        );
+        assert!(
+            export_family(off, "oracle:19c")
+                .statements
+                .last()
+                .unwrap()
+                .ends_with(" DISABLE")
+        );
+        assert_eq!(
+            export_family(off, "sqlserver:2019")
+                .statements
+                .last()
+                .unwrap(),
+            "ALTER TABLE [sbtest].[hijas] NOCHECK CONSTRAINT [hijas_ibfk_1]"
+        );
+        let later = |f: &mut crate::def::ForeignKey| f.trusted = false;
+        assert!(
+            export_family(later, "postgresql:16")
+                .statements
+                .last()
+                .unwrap()
+                .ends_with("NOT VALID")
+        );
+        assert!(
+            export_family(later, "oracle:19c")
+                .statements
+                .last()
+                .unwrap()
+                .ends_with("ENABLE NOVALIDATE")
+        );
+        assert!(
+            export_family(later, "sqlserver:2019")
+                .statements
+                .last()
+                .unwrap()
+                .contains("WITH NOCHECK ADD")
+        );
+        let my = export_family(later, "mysql:8.4");
+        assert!(my.warnings.iter().any(|w| w.contains("no está validada")));
+        // Sin la madre en la exportación, se deja fuera.
+        let (_, c) = family(|_| {});
+        let e = export_tables(
+            [&c],
+            &Target::parse("mysql:8.4").unwrap(),
+            &ExportOptions::default(),
+        );
+        assert!(!e.statements.iter().any(|s| s.contains("FOREIGN KEY")));
+        assert!(e.warnings.iter().any(|w| w.contains("no se exporta")));
     }
 }

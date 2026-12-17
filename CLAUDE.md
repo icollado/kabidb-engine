@@ -30,7 +30,8 @@ de `kabi-env`.
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en
   transacciones o MVCC: `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test txn_sim`.
   Un cambio en el catálogo, el DDL, el formato de filas o los índices (o en transacciones):
-  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim`.
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim`, y si
+  toca el DML o las claves foráneas, también con `--test fk_sim`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
 - En cada pieza de diseño, partir de la mejor estrategia conocida de Oracle, SQL Server,
   MySQL/InnoDB e IBM Db2 (y de la investigación reciente), y dejar escrito de dónde viene.
@@ -68,7 +69,12 @@ de `kabi-env`.
   (`Validate::Now` con el bloqueo exclusivo, o `validate_check` con una instantánea que
   vea a quien lo impuso, o lo último confirmado si lo impuso la misma transacción).
 - En el catálogo, una operación bloquea todo lo que va a escribir antes de escribir
-  nada: un `Wait` no puede dejar una sentencia a medias.
+  nada: un `Wait` no puede dejar una sentencia a medias. Las cascadas de claves foráneas
+  escriben la madre primero y van dentro de una sentencia (`Database::statement`), que
+  se deshace entera si algo falla.
+- Una clave foránea se comprueba en lo último confirmado tras bloquear el valor de la
+  madre (compartido desde la hija, exclusivo desde la madre al crearlo, borrarlo o
+  cambiarlo), nunca en la instantánea: si no, hay sesgo de escritura.
 - No se pasa al siguiente hito con cosas pendientes del actual.
 - La suite `mysql-test` de MySQL es GPL: se usa solo como prueba externa y nunca se copia
   código suyo al repositorio.

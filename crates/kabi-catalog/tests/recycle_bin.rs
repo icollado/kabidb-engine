@@ -34,6 +34,7 @@ fn spec() -> TableSpec {
         primary_key: vec![("id".into(), false)],
         indexes: vec![],
         checks: vec![],
+        foreign_keys: vec![],
     }
 }
 

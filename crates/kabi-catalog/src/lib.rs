@@ -20,9 +20,12 @@
 //!
 //! - **`CHECK`** (MySQL 8.4): se imponen aquí, en cada escritura, con las expresiones de
 //!   `kabi-expr`; ver [`db`].
+//! - **Claves foráneas** (InnoDB, con el bloqueo del valor de la clave de PostgreSQL):
+//!   se imponen en cada escritura, con cascadas en la misma sentencia atómica; ver
+//!   [`Database::add_foreign_key`].
 //!
 //! Límites de este hito: sin varios esquemas con permisos (el esquema es parte del
-//! nombre) ni claves foráneas.
+//! nombre).
 
 pub mod db;
 pub mod def;
@@ -30,11 +33,11 @@ mod dialect;
 pub mod export;
 
 pub use db::{
-    BinEntry, CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, IndexSpec, MAX_CHECK_DEPTH,
-    PurgeKind, PurgeReport, PurgeState, PurgeStatus, Result, Rows, TableSpec, Validate,
-    VerifyReport,
+    BinEntry, CATALOG_ROOT, CheckSpec, ColumnSpec, Database, DbError, ForeignKeySpec, IndexSpec,
+    MAX_CHECK_DEPTH, MAX_FK_DEPTH, PurgeKind, PurgeReport, PurgeState, PurgeStatus, Result, Rows,
+    TableSpec, Validate, VerifyReport,
 };
-pub use def::{Check, Column, Index, ObjectId, TableDef};
+pub use def::{Check, Column, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef};
 pub use export::{
     Edition, Engine, Export, ExportOptions, Pack, Target, export_table, export_tables,
 };

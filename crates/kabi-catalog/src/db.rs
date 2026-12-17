@@ -18,7 +18,9 @@
 //!   validan las filas existentes ([`Validate::Now`]) o se deja para
 //!   [`Database::validate_check`], que recorre la tabla sin parar las escrituras.
 
-use crate::def::{self, Check, Column, Compiled, Index, ObjectId, TableDef};
+use crate::def::{
+    self, Check, Column, Compiled, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef,
+};
 use kabi_env::Disk;
 use kabi_expr::{Ctx, EvalError, Expr};
 use kabi_storage::{KeyId, KeyState, PageId, Store, TreeError};
@@ -27,6 +29,9 @@ use kabi_types::{ColumnType, TypeError, Value, key, row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+
+mod fk;
+use fk::child_index;
 
 /// Raíz del árbol del catálogo: la tercera página fija, tras las del gestor de
 /// transacciones (como el `bootstrap$` de Oracle o la página de arranque de SQL Server).
@@ -39,6 +44,9 @@ const PURGED: u8 = b'P';
 /// Nombres de los `CHECK`, únicos por esquema: `K` + esquema + 0 + clave de orden del
 /// nombre (sin mayúsculas ni acentos) → identificador de la tabla.
 const CHECK_NAME: u8 = b'K';
+/// Nombres de las claves foráneas por esquema (un espacio aparte del de los `CHECK`, como
+/// en MySQL): `F` + esquema + 0 + clave de orden del nombre → tabla hija.
+const FK_NAME: u8 = b'F';
 /// Profundidad máxima de un `CHECK`: se evalúa en cada escritura y en cualquier hilo, así
 /// que su pila debe caber de sobra también en debug.
 pub const MAX_CHECK_DEPTH: usize = 64;
@@ -47,6 +55,12 @@ const SCAN_BATCH: usize = 1024;
 const MAX_NAME: usize = 64;
 /// Espacio de bloqueos de los esquemas (los de tablas van en [`META_SPACE`]).
 const SCHEMA_SPACE: u64 = META_SPACE - 1;
+/// Espacio de los bloqueos de valores de clave referenciados por claves foráneas: índice
+/// y valor, aparte del bloqueo de la fila (el `FOR KEY SHARE` de PostgreSQL).
+const KEY_SPACE: u64 = META_SPACE - 2;
+
+/// Niveles máximos de cascada de una clave foránea (los de MySQL).
+pub const MAX_FK_DEPTH: usize = 15;
 
 /// Columna de un `CREATE TABLE` o un `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +97,30 @@ pub struct TableSpec {
     pub indexes: Vec<IndexSpec>,
     /// Restricciones `CHECK`.
     pub checks: Vec<CheckSpec>,
+    /// Claves foráneas.
+    pub foreign_keys: Vec<ForeignKeySpec>,
+}
+
+/// Un `[CONSTRAINT [nombre]] FOREIGN KEY (columnas) REFERENCES madre (columnas) [ON
+/// DELETE acción] [ON UPDATE acción] [[NOT] ENFORCED]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeySpec {
+    /// Nombre; sin él se genera `<tabla>_ibfk_<n>`.
+    pub name: Option<String>,
+    /// Columnas de la hija.
+    pub columns: Vec<String>,
+    /// Esquema de la madre.
+    pub parent_schema: String,
+    /// Tabla madre (puede ser la misma).
+    pub parent_table: String,
+    /// Columnas de la madre: su clave primaria o un índice único completo.
+    pub parent_columns: Vec<String>,
+    /// `ON DELETE` (`RESTRICT` si no se dice, como MySQL).
+    pub on_delete: FkAction,
+    /// `ON UPDATE`.
+    pub on_update: FkAction,
+    /// `ENFORCED`.
+    pub enforced: bool,
 }
 
 /// Un `[CONSTRAINT [nombre]] CHECK (expr) [[NOT] ENFORCED]`.
@@ -215,6 +253,81 @@ pub enum DbError {
     },
     /// Solo se puede validar un `CHECK` impuesto.
     CheckNotEnforced(String),
+    /// La fila hija no tiene madre (`ER_NO_REFERENCED_ROW_2`, 1452).
+    NoReferencedRow(String),
+    /// La fila madre tiene hijas (`ER_ROW_IS_REFERENCED_2`, 1451).
+    RowIsReferenced(String),
+    /// La tabla madre no existe (`ER_FK_CANNOT_OPEN_PARENT`, 1824).
+    FkNoParent {
+        /// Clave foránea.
+        fk: String,
+        /// Tabla madre.
+        table: String,
+    },
+    /// La madre no tiene un índice con esas columnas (`ER_FK_NO_INDEX_PARENT`, 1822).
+    FkNoIndex(String),
+    /// La madre tiene un índice con esas columnas, pero no es único ni la clave primaria
+    /// (`ER_FK_NO_UNIQUE_INDEX_PARENT`, 6125).
+    FkNoUniqueIndex(String),
+    /// La columna de la madre no existe (`ER_FK_NO_COLUMN_PARENT`, 3734).
+    FkNoParentColumn {
+        /// Clave foránea.
+        fk: String,
+        /// Columna.
+        column: String,
+    },
+    /// Distinto número de columnas en la hija y en la madre (`ER_WRONG_FK_DEF`, 1239).
+    FkWrongDefinition(String),
+    /// Tipos incompatibles entre hija y madre (`ER_FK_INCOMPATIBLE_COLUMNS`, 3780).
+    FkIncompatible {
+        /// Clave foránea.
+        fk: String,
+        /// Columna de la hija.
+        column: String,
+        /// Columna de la madre.
+        parent_column: String,
+    },
+    /// `SET NULL` sobre una columna `NOT NULL` (`ER_FK_COLUMN_NOT_NULL`, 1830).
+    FkSetNullNotNull {
+        /// Clave foránea.
+        fk: String,
+        /// Columna.
+        column: String,
+    },
+    /// Nombre de clave foránea repetido en el esquema (`ER_FK_DUP_NAME`, 1826).
+    DuplicateForeignKey(String),
+    /// La clave foránea no existe (`ER_CANT_DROP_FIELD_OR_KEY`, 1091).
+    NoSuchForeignKey(String),
+    /// Cascada de más de [`MAX_FK_DEPTH`] niveles (`ER_FK_DEPTH_EXCEEDED`, 3008).
+    FkDepth,
+    /// La tabla es madre de otra (`ER_FK_CANNOT_DROP_PARENT`, 3730).
+    FkCannotDropParent {
+        /// Tabla madre.
+        table: String,
+        /// Clave foránea.
+        fk: String,
+        /// Tabla hija.
+        child: String,
+    },
+    /// El índice lo usa una clave foránea (`ER_DROP_INDEX_FK`, 1553).
+    IndexInForeignKey {
+        /// Índice.
+        index: String,
+        /// Clave foránea.
+        fk: String,
+    },
+    /// La columna la usa una clave foránea: de la hija (`ER_FK_COLUMN_CANNOT_DROP`, 1828)
+    /// o de la madre (`ER_FK_COLUMN_CANNOT_DROP_CHILD`, 1829).
+    ColumnInForeignKey {
+        /// Columna.
+        column: String,
+        /// Clave foránea.
+        fk: String,
+        /// `true` si la columna es de la madre.
+        parent: bool,
+    },
+    /// Solo se puede validar una clave foránea impuesta.
+    FkNotEnforced(String),
     /// Datos o catálogo corruptos.
     Corrupt(String),
 }
@@ -276,6 +389,78 @@ impl fmt::Display for DbError {
                     "la restricción '{c}' no está impuesta: no se puede validar"
                 )
             }
+            DbError::NoReferencedRow(fk) => write!(
+                f,
+                "no se puede añadir o cambiar la fila hija: no existe la fila madre que exige \
+                 la clave foránea '{fk}'"
+            ),
+            DbError::RowIsReferenced(fk) => write!(
+                f,
+                "no se puede borrar o cambiar la fila madre: tiene filas hijas por la clave \
+                 foránea '{fk}'"
+            ),
+            DbError::FkNoParent { fk, table } => {
+                write!(
+                    f,
+                    "clave foránea '{fk}': no existe la tabla madre '{table}'"
+                )
+            }
+            DbError::FkNoIndex(fk) => write!(
+                f,
+                "clave foránea '{fk}': la tabla madre no tiene un índice con esas columnas"
+            ),
+            DbError::FkNoUniqueIndex(fk) => write!(
+                f,
+                "clave foránea '{fk}': las columnas de la madre deben ser su clave primaria o \
+                 un índice único completo"
+            ),
+            DbError::FkNoParentColumn { fk, column } => {
+                write!(
+                    f,
+                    "clave foránea '{fk}': la madre no tiene la columna '{column}'"
+                )
+            }
+            DbError::FkWrongDefinition(fk) => write!(
+                f,
+                "clave foránea '{fk}': distinto número de columnas en la hija y en la madre"
+            ),
+            DbError::FkIncompatible {
+                fk,
+                column,
+                parent_column,
+            } => write!(
+                f,
+                "clave foránea '{fk}': '{column}' y '{parent_column}' no son del mismo tipo"
+            ),
+            DbError::FkSetNullNotNull { fk, column } => write!(
+                f,
+                "clave foránea '{fk}': SET NULL sobre la columna NOT NULL '{column}'"
+            ),
+            DbError::DuplicateForeignKey(fk) => {
+                write!(f, "clave foránea '{fk}' repetida en el esquema")
+            }
+            DbError::NoSuchForeignKey(fk) => write!(f, "no existe la clave foránea '{fk}'"),
+            DbError::FkDepth => write!(
+                f,
+                "la cascada de claves foráneas pasa de {MAX_FK_DEPTH} niveles"
+            ),
+            DbError::FkCannotDropParent { table, fk, child } => write!(
+                f,
+                "no se puede borrar '{table}': la clave foránea '{fk}' de '{child}' apunta a \
+                 ella"
+            ),
+            DbError::IndexInForeignKey { index, fk } => write!(
+                f,
+                "no se puede quitar el índice '{index}': lo usa la clave foránea '{fk}'"
+            ),
+            DbError::ColumnInForeignKey { column, fk, .. } => write!(
+                f,
+                "no se puede quitar la columna '{column}': la usa la clave foránea '{fk}'"
+            ),
+            DbError::FkNotEnforced(fk) => write!(
+                f,
+                "la clave foránea '{fk}' no está impuesta: no se puede validar"
+            ),
             DbError::Corrupt(what) => write!(f, "corrupción: {what}"),
         }
     }
@@ -451,6 +636,10 @@ pub struct VerifyReport {
     pub checks: usize,
     /// `CHECK` no fiables (no impuestos o sin validar), que no se comprueban.
     pub untrusted_checks: usize,
+    /// Claves foráneas fiables comprobadas en todas las filas.
+    pub foreign_keys: usize,
+    /// Claves foráneas no fiables, que no se comprueban.
+    pub untrusted_foreign_keys: usize,
 }
 
 /// Base de datos de un nodo, dueña del gestor de transacciones.
@@ -507,9 +696,9 @@ fn check_name_key(schema: &str, check: &str) -> Vec<u8> {
     k
 }
 
-/// Ordinal de un nombre generado `<tabla>_chk_<n>`.
-fn generated_ordinal(table: &str, check: &str) -> Option<u64> {
-    let rest = check.strip_prefix(table)?.strip_prefix("_chk_")?;
+/// Ordinal de un nombre generado `<tabla><infijo><n>` (`_chk_`, `_ibfk_`).
+fn generated_ordinal(table: &str, infix: &str, name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(table)?.strip_prefix(infix)?;
     if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -863,17 +1052,24 @@ impl<D: Disk> Database<D> {
             .filter(|(s, _)| s == schema)
             .map(|(_, n)| n)
             .collect();
-        // Primero todos los bloqueos: una espera no deja el borrado a medias.
+        // Primero todos los bloqueos y comprobaciones: una espera o un error no dejan el
+        // borrado a medias.
+        let mut ids = BTreeSet::new();
         for n in &names {
             let id = self.table_id(txn, schema, n)?.ok_or(DbError::NoSuchTable)?;
             self.lock_meta(txn, id, LockMode::Exclusive)?;
+            ids.insert(id);
+        }
+        for n in &names {
+            let id = self.table_id(txn, schema, n)?.ok_or(DbError::NoSuchTable)?;
             self.tm
                 .get_for_update(txn, CATALOG_ROOT, &name_key(schema, n))?;
             let d = self.load(txn, id)?.ok_or(DbError::NoSuchTable)?;
-            self.lock_check_names(txn, &d)?;
+            self.check_no_children(txn, &d, &ids)?;
+            self.lock_for_drop(txn, &d)?;
         }
         for n in &names {
-            self.drop_table(txn, schema, n, false)?;
+            self.drop_table_in(txn, schema, n, false, &ids)?;
         }
         self.tm.delete(txn, CATALOG_ROOT, &k)?;
         // La clave del esquema se destruye con su última tabla (las de la papelera la
@@ -1056,12 +1252,12 @@ impl<D: Disk> Database<D> {
         let mut next = d
             .checks
             .iter()
-            .filter_map(|c| generated_ordinal(&d.name, &c.name))
+            .filter_map(|c| generated_ordinal(&d.name, "_chk_", &c.name))
             .chain(
                 specs
                     .iter()
                     .filter_map(|s| s.name.as_deref())
-                    .filter_map(|n| generated_ordinal(&d.name, n)),
+                    .filter_map(|n| generated_ordinal(&d.name, "_chk_", n)),
             )
             .max()
             .unwrap_or(0);
@@ -1214,6 +1410,8 @@ impl<D: Disk> Database<D> {
             },
             secondary: Vec::new(),
             checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            referenced_by: Vec::new(),
         };
         d.primary.columns = Self::index_columns(&d, &spec.primary_key)?;
         // Las columnas de la clave primaria son NOT NULL, como en MySQL.
@@ -1248,41 +1446,175 @@ impl<D: Disk> Database<D> {
             d.checks.push(c);
         }
         self.claim_check_names(txn, schema, d.checks.iter().map(|c| c.name.as_str()))?;
-        // Validado: a partir de aquí se escribe.
-        self.ddl.insert(txn);
+        // Los identificadores se reservan antes de las claves foráneas, que apuntan a
+        // índices (también de esta misma tabla); reservar no escribe nada.
         d.id = self.tm.allocate_id()?;
         d.primary.id = self.tm.allocate_id()?;
-        d.primary.root = self.tm.create_tree(txn, key)?;
         for ((name, columns), spec) in secondary.into_iter().zip(&spec.indexes) {
             d.secondary.push(Index {
                 id: self.tm.allocate_id()?,
                 name,
-                root: self.tm.create_tree(txn, key)?,
+                root: CATALOG_ROOT,
                 created_by: txn,
                 unique: spec.unique,
                 columns,
             });
         }
+        let parents = self.new_foreign_keys(txn, &mut d, &spec.foreign_keys)?;
+        // Validado y bloqueado: a partir de aquí se escribe.
+        self.ddl.insert(txn);
+        d.primary.root = self.tm.create_tree(txn, key)?;
+        for i in &mut d.secondary {
+            i.root = self.tm.create_tree(txn, key)?;
+        }
+        for f in &mut d.foreign_keys {
+            // Sin filas, una impuesta ya es fiable.
+            f.trusted = f.enforced;
+        }
+        let own: Vec<Referrer> = d
+            .foreign_keys
+            .iter()
+            .filter(|f| f.parent == d.id)
+            .map(|f| Referrer {
+                child: d.id,
+                name: f.name.clone(),
+            })
+            .collect();
+        d.referenced_by = own;
+        d.referenced_by.sort();
         self.lock_meta(txn, d.id, LockMode::Exclusive)?;
         self.save(txn, None, Some(&d))?;
+        for p in &parents {
+            self.add_referrers(txn, p, &d)?;
+        }
         self.tm.put(txn, CATALOG_ROOT, &nk, &d.id.to_be_bytes())?;
         let names: Vec<String> = d.checks.iter().map(|c| c.name.clone()).collect();
         self.take_check_names(txn, schema, d.id, names.iter().map(String::as_str))?;
+        self.take_fk_names(txn, &d)?;
         Ok(d.id)
+    }
+
+    /// Resuelve las claves foráneas nuevas de `d` (sin escribir nada): bloquea en
+    /// exclusiva cada madre y los nombres, y añade a `d` los índices que falten para
+    /// buscar a las hijas. Devuelve las madres distintas de `d`, como estaban.
+    fn new_foreign_keys(
+        &mut self,
+        txn: TxnId,
+        d: &mut TableDef,
+        specs: &[ForeignKeySpec],
+    ) -> Result<Vec<TableDef>> {
+        let names = self.fk_names(txn, d, specs)?;
+        let mut parents: Vec<TableDef> = Vec::new();
+        for (n, fs) in names.into_iter().zip(specs) {
+            let fk = if fs.parent_schema == d.schema && fs.parent_table == d.name {
+                Self::new_foreign_key(d, d, n, fs, txn)?
+            } else {
+                let at = parents
+                    .iter()
+                    .position(|p| p.schema == fs.parent_schema && p.name == fs.parent_table);
+                let at = match at {
+                    Some(i) => i,
+                    None => {
+                        let p = self.alter_parent(txn, fs, &n)?;
+                        parents.push(p);
+                        parents.len() - 1
+                    }
+                };
+                Self::new_foreign_key(d, &parents[at], n, fs, txn)?
+            };
+            if child_index(d, &fk).is_none() {
+                // Índice con el nombre de la restricción, como MySQL.
+                if fk.name.eq_ignore_ascii_case("PRIMARY") || d.index(&fk.name).is_some() {
+                    return Err(DbError::DuplicateIndex(fk.name.clone()));
+                }
+                d.secondary.push(Index {
+                    id: self.tm.allocate_id()?,
+                    name: fk.name.clone(),
+                    root: CATALOG_ROOT,
+                    created_by: txn,
+                    unique: false,
+                    columns: fk.columns.iter().map(|&c| (c, false)).collect(),
+                });
+            }
+            d.foreign_keys.push(fk);
+        }
+        let names: Vec<String> = d.foreign_keys.iter().map(|f| f.name.clone()).collect();
+        self.claim_fk_names(txn, &d.schema, names.iter().map(String::as_str))?;
+        Ok(parents)
     }
 
     /// `DROP TABLE`: la tabla pasa a la papelera con sus datos, o con `purge` (el
     /// `DROP TABLE ... PURGE` de Oracle) se elimina; sus páginas se liberan cuando la
     /// purga alcanza el commit, así que las lecturas `AS OF` anteriores la siguen viendo.
     pub fn drop_table(&mut self, txn: TxnId, schema: &str, name: &str, purge: bool) -> Result<()> {
+        self.drop_table_in(txn, schema, name, purge, &BTreeSet::new())
+    }
+
+    /// Hijas de `d` fuera de `d` y de `together` (las tablas que se borran a la vez): si
+    /// hay alguna, `d` no se puede borrar (3730).
+    fn check_no_children(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        together: &BTreeSet<ObjectId>,
+    ) -> Result<()> {
+        if let Some(r) = d
+            .referenced_by
+            .iter()
+            .find(|r| r.child != d.id && !together.contains(&r.child))
+        {
+            let child = self.load(txn, r.child)?.map(|c| c.name).unwrap_or_default();
+            return Err(DbError::FkCannotDropParent {
+                table: d.name.clone(),
+                fk: r.name.clone(),
+                child,
+            });
+        }
+        Ok(())
+    }
+
+    /// Bloquea lo que el borrado de `d` va a escribir: los nombres de sus restricciones
+    /// y sus madres. Devuelve las madres (distintas de `d`) que siguen existiendo.
+    fn lock_for_drop(&mut self, txn: TxnId, d: &TableDef) -> Result<Vec<TableDef>> {
+        self.lock_check_names(txn, d)?;
+        self.lock_fk_names(txn, d)?;
+        let ids: BTreeSet<ObjectId> = d
+            .foreign_keys
+            .iter()
+            .map(|f| f.parent)
+            .filter(|&p| p != d.id)
+            .collect();
+        let mut parents = Vec::new();
+        for id in ids {
+            if let Some(p) = self.alter_by_id(txn, id)? {
+                parents.push(p);
+            }
+        }
+        Ok(parents)
+    }
+
+    fn drop_table_in(
+        &mut self,
+        txn: TxnId,
+        schema: &str,
+        name: &str,
+        purge: bool,
+        together: &BTreeSet<ObjectId>,
+    ) -> Result<()> {
         let nk = name_key(schema, name);
         if self.tm.get_for_update(txn, CATALOG_ROOT, &nk)?.is_none() {
             return Err(DbError::NoSuchTable);
         }
         let d = self.alter(txn, schema, name)?;
-        // Los nombres de sus `CHECK` quedan libres; `UNDROP` los recupera si siguen libres.
-        self.lock_check_names(txn, &d)?;
+        self.check_no_children(txn, &d, together)?;
+        let parents = self.lock_for_drop(txn, &d)?;
+        // Los nombres de sus restricciones quedan libres; `UNDROP` los recupera si siguen
+        // libres. Las madres dejan de tenerla como hija.
         self.release_check_names(txn, &d)?;
+        self.release_fk_names(txn, &d)?;
+        for p in &parents {
+            self.remove_referrers(txn, p, d.id)?;
+        }
         if purge {
             self.save(txn, Some(&d), None)?;
             let keys = self.table_keys(&d)?;
@@ -1348,13 +1680,50 @@ impl<D: Disk> Database<D> {
             .load(txn, e.id)?
             .ok_or_else(|| corrupt("tabla de la papelera"))?;
         self.claim_check_names(txn, schema, old.checks.iter().map(|c| c.name.as_str()))?;
+        self.claim_fk_names(
+            txn,
+            schema,
+            old.foreign_keys.iter().map(|f| f.name.as_str()),
+        )?;
+        // Cada madre debe seguir viva y con su índice. Mientras la hija estuvo en la
+        // papelera nada comprobó sus filas: sus claves hacia otras tablas vuelven
+        // impuestas pero no fiables, hasta validarlas.
+        let mut d = old.clone();
+        d.name = target.to_string();
+        let mut parents = Vec::new();
+        for f in &mut d.foreign_keys {
+            if f.parent == e.id {
+                continue;
+            }
+            let missing = || DbError::FkNoParent {
+                fk: f.name.clone(),
+                table: String::new(),
+            };
+            let p = self.load(txn, f.parent)?.ok_or_else(missing)?;
+            if self.table_id(txn, &p.schema, &p.name)? != Some(p.id) {
+                return Err(DbError::FkNoParent {
+                    fk: f.name.clone(),
+                    table: p.name,
+                });
+            }
+            if p.index_by_id(f.parent_index).is_none() {
+                return Err(DbError::FkNoUniqueIndex(f.name.clone()));
+            }
+            f.trusted = false;
+            if !parents.iter().any(|q: &TableDef| q.id == p.id) {
+                let p = self.alter_by_id(txn, p.id)?.ok_or_else(missing)?;
+                parents.push(p);
+            }
+        }
         self.ddl.insert(txn);
         let names: Vec<String> = old.checks.iter().map(|c| c.name.clone()).collect();
         self.take_check_names(txn, schema, e.id, names.iter().map(String::as_str))?;
-        if target != name {
-            let mut d = old.clone();
-            d.name = target.to_string();
+        self.take_fk_names(txn, &d)?;
+        if d != old {
             self.save(txn, Some(&old), Some(&d))?;
+        }
+        for p in &parents {
+            self.add_referrers(txn, p, &d)?;
         }
         self.tm.delete(txn, CATALOG_ROOT, &bk)?;
         self.tm.put(txn, CATALOG_ROOT, &nk, &e.id.to_be_bytes())?;
@@ -1477,6 +1846,38 @@ impl<D: Disk> Database<D> {
         if d.width() == 1 {
             return Err(DbError::LastColumn);
         }
+        if let Some(f) = d
+            .foreign_keys
+            .iter()
+            .find(|f| f.columns.contains(&(pos as u16)))
+        {
+            return Err(DbError::ColumnInForeignKey {
+                column: d.columns[pos].name.clone(),
+                fk: f.name.clone(),
+                parent: false,
+            });
+        }
+        for r in d.referenced_by.clone() {
+            let child = if r.child == d.id {
+                None
+            } else {
+                Some(self.table_by_id(txn, r.child)?)
+            };
+            let c = child.as_deref().unwrap_or(&d);
+            let used = c
+                .foreign_keys
+                .iter()
+                .filter(|f| f.name == r.name && f.parent == d.id)
+                .filter_map(|f| d.index_by_id(f.parent_index))
+                .any(|i| i.columns.iter().any(|&(p, _)| p as usize == pos));
+            if used {
+                return Err(DbError::ColumnInForeignKey {
+                    column: d.columns[pos].name.clone(),
+                    fk: r.name.clone(),
+                    parent: true,
+                });
+            }
+        }
         let in_index = std::iter::once(&d.primary)
             .chain(&d.secondary)
             .any(|i| i.columns.iter().any(|&(p, _)| p as usize == pos));
@@ -1515,6 +1916,22 @@ impl<D: Disk> Database<D> {
             return Err(DbError::DuplicateIndex(spec.name.clone()));
         }
         let columns = Self::index_columns(&d, &spec.columns)?;
+        let idx = self.build_index(txn, &d, key, &spec.name, spec.unique, columns)?;
+        d.secondary.push(idx);
+        self.save(txn, Some(&old), Some(&d))
+    }
+
+    /// Crea el árbol de un índice nuevo de `d` y lo llena con sus filas (con el bloqueo
+    /// exclusivo de metadatos no hay escrituras concurrentes).
+    fn build_index(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        key: KeyId,
+        name: &str,
+        unique: bool,
+        columns: Vec<(u16, bool)>,
+    ) -> Result<Index> {
         let rows = self
             .tm
             .scan_latest(txn, d.primary.root, &[], None, usize::MAX)?;
@@ -1526,21 +1943,21 @@ impl<D: Disk> Database<D> {
         }
         let mut idx = Index {
             id: 0,
-            name: spec.name.clone(),
+            name: name.to_string(),
             root: CATALOG_ROOT,
             created_by: txn,
-            unique: spec.unique,
+            unique,
             columns,
         };
         let types = d.types();
         let mut entries = BTreeMap::new();
         let mut values = BTreeSet::new();
         for (pk, bytes) in &rows {
-            let phys = self.physical_of(&d, bytes)?;
+            let phys = self.physical_of(d, bytes)?;
             if let Some(v) = unique_value(&idx, &types, &phys)
                 && !values.insert(v)
             {
-                return Err(DbError::DuplicateKey(spec.name.clone()));
+                return Err(DbError::DuplicateKey(name.to_string()));
             }
             entries.insert(entry_key(&idx, &types, &phys, pk), pk.clone());
         }
@@ -1554,8 +1971,7 @@ impl<D: Disk> Database<D> {
         for (k, pk) in entries {
             self.tm.put(txn, idx.root, &k, &pk)?;
         }
-        d.secondary.push(idx);
-        self.save(txn, Some(&old), Some(&d))
+        Ok(idx)
     }
 
     /// `DROP INDEX`.
@@ -1568,6 +1984,30 @@ impl<D: Disk> Database<D> {
             .position(|i| i.name.eq_ignore_ascii_case(index))
             .ok_or_else(|| DbError::NoSuchIndex(index.to_string()))?;
         let gone = d.secondary.remove(i);
+        // Ni el índice de la madre ni el único que sirve para buscar a las hijas.
+        for r in d.referenced_by.clone() {
+            let child = if r.child == d.id {
+                None
+            } else {
+                Some(self.table_by_id(txn, r.child)?)
+            };
+            let c = child.as_deref().unwrap_or(&old);
+            if c.foreign_keys
+                .iter()
+                .any(|f| f.name == r.name && f.parent == d.id && f.parent_index == gone.id)
+            {
+                return Err(DbError::IndexInForeignKey {
+                    index: gone.name.clone(),
+                    fk: r.name.clone(),
+                });
+            }
+        }
+        if let Some(f) = d.foreign_keys.iter().find(|f| child_index(&d, f).is_none()) {
+            return Err(DbError::IndexInForeignKey {
+                index: gone.name.clone(),
+                fk: f.name.clone(),
+            });
+        }
         self.save(txn, Some(&old), Some(&d))?;
         // Retenido: las lecturas `AS OF` anteriores al commit aún pueden usarlo.
         let key = self.tm.tree_key(gone.root)?;
@@ -1985,6 +2425,8 @@ impl<D: Disk> Database<D> {
             return Err(DbError::DuplicateKey("PRIMARY".into()));
         }
         self.claim(txn, d, &phys, &entries, &[])?;
+        self.check_parents(txn, d, &phys, None)?;
+        self.lock_own_keys(txn, d, &phys, None)?;
         self.tm.put(txn, d.primary.root, &pk, &value)?;
         for (root, k) in entries {
             self.tm.put(txn, root, &k, &pk)?;
@@ -1992,8 +2434,20 @@ impl<D: Disk> Database<D> {
         Ok(pk)
     }
 
-    /// `DELETE` de la fila con esa clave primaria codificada. Devuelve si existía.
+    /// `DELETE` de la fila con esa clave primaria codificada. Devuelve si existía. Si la
+    /// tabla tiene hijas, sus acciones van en la misma sentencia atómica.
     pub fn delete(&mut self, txn: TxnId, d: &TableDef, pk: &[u8]) -> Result<bool> {
+        if d.referenced_by.is_empty() {
+            self.delete_at(txn, d, pk, 0)
+        } else {
+            self.statement(txn, |db| db.delete_at(txn, d, pk, 0))
+        }
+    }
+
+    fn delete_at(&mut self, txn: TxnId, d: &TableDef, pk: &[u8], depth: usize) -> Result<bool> {
+        if depth > MAX_FK_DEPTH {
+            return Err(DbError::FkDepth);
+        }
         let Some(bytes) = self.tm.get_for_update(txn, d.primary.root, pk)? else {
             return Ok(false);
         };
@@ -2002,10 +2456,14 @@ impl<D: Disk> Database<D> {
         for (root, k) in &entries {
             self.tm.get_for_update(txn, *root, k)?;
         }
+        self.lock_own_keys(txn, d, &phys, None)?;
         for (root, k) in &entries {
             self.tm.delete(txn, *root, k)?;
         }
         self.tm.delete(txn, d.primary.root, pk)?;
+        if !d.referenced_by.is_empty() {
+            self.act_on_children(txn, d, &phys, None, depth)?;
+        }
         Ok(true)
     }
 
@@ -2019,6 +2477,24 @@ impl<D: Disk> Database<D> {
         pk: &[u8],
         row_vals: &[Value],
     ) -> Result<Option<Vec<u8>>> {
+        if d.referenced_by.is_empty() {
+            self.update_at(txn, d, pk, row_vals, 0)
+        } else {
+            self.statement(txn, |db| db.update_at(txn, d, pk, row_vals, 0))
+        }
+    }
+
+    fn update_at(
+        &mut self,
+        txn: TxnId,
+        d: &TableDef,
+        pk: &[u8],
+        row_vals: &[Value],
+        depth: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if depth > MAX_FK_DEPTH {
+            return Err(DbError::FkDepth);
+        }
         let new_phys = Self::physical(d, row_vals)?;
         check_row(d, &new_phys)?;
         let value = row::encode(&d.types(), &new_phys).map_err(|_| DbError::TooLarge)?;
@@ -2032,7 +2508,8 @@ impl<D: Disk> Database<D> {
         let Some(bytes) = self.tm.get_for_update(txn, d.primary.root, pk)? else {
             return Ok(None);
         };
-        let old_entries = Self::entries(d, &self.physical_of(d, &bytes)?, pk);
+        let old_phys = self.physical_of(d, &bytes)?;
+        let old_entries = Self::entries(d, &old_phys, pk);
         if new_pk != pk
             && self
                 .tm
@@ -2045,6 +2522,9 @@ impl<D: Disk> Database<D> {
             self.tm.get_for_update(txn, *root, k)?;
         }
         self.claim(txn, d, &new_phys, &new_entries, &[pk, &new_pk])?;
+        self.check_parents(txn, d, &new_phys, Some(&old_phys))?;
+        self.lock_own_keys(txn, d, &old_phys, Some(&new_phys))?;
+        self.lock_own_keys(txn, d, &new_phys, Some(&old_phys))?;
         // Todo bloqueado y comprobado: escribir.
         for (old, new) in old_entries.iter().zip(&new_entries) {
             if old.1 != new.1 {
@@ -2064,6 +2544,9 @@ impl<D: Disk> Database<D> {
             self.tm.delete(txn, d.primary.root, pk)?;
         }
         self.tm.put(txn, d.primary.root, &new_pk, &value)?;
+        if !d.referenced_by.is_empty() {
+            self.act_on_children(txn, d, &old_phys, Some(&new_phys), depth)?;
+        }
         Ok(Some(new_pk))
     }
 
@@ -2074,7 +2557,10 @@ impl<D: Disk> Database<D> {
         let recs = self
             .tm
             .scan(txn, CATALOG_ROOT, &ALL, Some(&ALL_END), usize::MAX)?;
-        for d in group(recs)? {
+        let defs: BTreeMap<ObjectId, TableDef> =
+            group(recs)?.into_iter().map(|d| (d.id, d)).collect();
+        self.verify_foreign_keys(txn, &defs, &mut report)?;
+        for d in defs.into_values() {
             report.tables += 1;
             let rows = self.tm.scan(txn, d.primary.root, &[], None, usize::MAX)?;
             let mut expected: Vec<BTreeMap<Vec<u8>, Vec<u8>>> =

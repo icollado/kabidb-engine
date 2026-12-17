@@ -83,6 +83,7 @@ fn spec(checks: Vec<CheckSpec>) -> TableSpec {
         primary_key: vec![("id".into(), false)],
         indexes: vec![],
         checks,
+        foreign_keys: vec![],
     }
 }
 

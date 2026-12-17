@@ -1106,6 +1106,7 @@ impl Sim {
             primary_key,
             indexes,
             checks,
+            foreign_keys: vec![],
         }
     }
 

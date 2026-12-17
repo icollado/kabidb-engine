@@ -46,6 +46,10 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   - restricciones `CHECK` con los errores de MySQL 8.4, `NOT ENFORCED`, validación
 >     diferida y en línea sin parar las escrituras (como el `VALIDATE` de Oracle), y
 >     nombres únicos por esquema;
+>   - claves foráneas con la semántica y los errores de InnoDB (`RESTRICT`, `CASCADE`,
+>     `SET NULL` y también `SET DEFAULT`, cascadas de hasta 15 niveles dentro de la
+>     sentencia), que bloquean el valor de la clave y no la fila madre (como el `FOR KEY
+>     SHARE` de PostgreSQL), con claves no impuestas y validación en línea;
 >   - exportación del DDL a MySQL, MariaDB, Oracle, SQL Server, Db2 y PostgreSQL según
 >     versión y edición, con los `CHECK` traducidos al dialecto de cada uno.
 >
@@ -64,7 +68,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-raft` | Multi-Raft, colocación de réplicas, cambios de membresía |
 | `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
-| `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK` y exportación de DDL |
+| `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
 | `kabi-sql` | Parser, optimizador y ejecución vectorizada |
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
@@ -190,11 +194,28 @@ cargo test -p kabi-catalog --test catalog_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim
 ```
 
+Las claves foráneas tienen su propia simulación, con un esquema fijo de madre, hija
+(por la clave primaria y por un índice único), nieta y una tabla que se apunta a sí
+misma, y acciones elegidas al azar en cada semilla. Varias sesiones insertan, cambian y
+borran filas a la vez, dejan de imponer y vuelven a imponer las claves y las validan en
+línea, con esperas, interbloqueos y caídas. Cada sentencia debe dar lo que predice un
+modelo con la misma semántica (cascadas y orden de los errores incluidos), y `verify`
+no debe encontrar nunca una fila hija sin madre bajo una clave fiable. Si se quita el
+bloqueo compartido del valor de la madre, la simulación encuentra el sesgo de escritura
+en pocas semillas.
+
+```bash
+cargo test -p kabi-catalog --test fk_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test fk_sim
+```
+
 La exportación del DDL se configura con un destino como `mysql:8.4`, `mariadb:10.6`,
 `oracle:19c:enterprise+advanced-security`, `sqlserver:2019:standard`, `db2:11.5` o
 `postgresql:16`, y devuelve las sentencias más los avisos de lo que el destino no puede
 expresar igual (rango de enteros sin signo, orden del texto, `NULL` en índices únicos,
-cifrado según la edición). Los `CHECK` se traducen desde el árbol, no desde el texto:
+cifrado según la edición). Las claves foráneas van al final, como `ALTER TABLE ... ADD CONSTRAINT`, y una acción
+que el destino no tiene queda como `RESTRICT`, con aviso. Los `CHECK` se traducen desde
+el árbol, no desde el texto:
 `<=>`, `XOR`, `LIKE` y los `NULL` conservan la semántica de MySQL, y lo que no tiene
 traducción exacta se deja fuera con el motivo.
 
