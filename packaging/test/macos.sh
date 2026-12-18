@@ -1,0 +1,61 @@
+#!/bin/sh
+# Instala kabid como servicio de launchd, igual que lo hará el paquete, y comprueba que
+# arranca, que atiende por TLS, que corre con su usuario y que se para de forma ordenada.
+# Se ejecuta como root, en una máquina de usar y tirar: sudo sh macos.sh <carpeta de binarios>
+set -eu
+BIN=$1
+PORT=33906
+ZEROS=SHA256:0000000000000000000000000000000000000000000000000000000000000000
+DIR=/usr/local/var/kabidb
+LOG=/usr/local/var/log/kabidb/kabid.log
+PLIST=/Library/LaunchDaemons/com.kabidb.kabid.plist
+
+wait_for() {
+    n=0
+    until grep -q "$1" "$LOG" 2>/dev/null; do
+        n=$((n + 1))
+        if [ "$n" -gt 60 ]; then
+            echo "no apareció «$1» en el registro:" >&2
+            cat "$LOG" >&2 || true
+            launchctl print system/com.kabidb.kabid >&2 || true
+            exit 1
+        fi
+        sleep 0.5
+    done
+}
+
+install -d /usr/local/bin
+install -m 0755 "$BIN/kabid" /usr/local/bin/kabid
+install -m 0644 -o root -g wheel packaging/launchd/com.kabidb.kabid.plist "$PLIST"
+sh packaging/macos/postinstall
+
+echo "== Se inicializa el nodo con el usuario del servicio"
+PW="clave de prueba $(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+PWFILE=$(mktemp)
+printf '%s\n' "$PW" >"$PWFILE"
+chown _kabidb "$PWFILE"
+cd /
+sudo -u _kabidb /usr/local/bin/kabid init --dir "$DIR" --root-password-file "$PWFILE"
+rm -f "$PWFILE"
+echo "listen = 127.0.0.1:$PORT" >>"$DIR/kabid.conf"
+cd - >/dev/null
+
+echo "== Arranca y atiende por TLS"
+launchctl bootstrap system "$PLIST"
+wait_for "kabid escucha"
+FP=$(grep -o 'SHA256:[0-9a-f]\{64\}' "$LOG" | tail -1)
+KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
+if KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$ZEROS"; then
+    echo "se conectó con una huella que no es la suya" >&2
+    exit 1
+fi
+
+echo "== Corre con su usuario"
+PID=$(launchctl print system/com.kabidb.kabid | awk '$1 == "pid" {print $3}')
+WHO=$(ps -o user= -p "$PID" | tr -d ' ')
+[ "$WHO" = _kabidb ] || { echo "corre como $WHO" >&2; exit 1; }
+
+echo "== Se para de forma ordenada"
+launchctl bootout system/com.kabidb.kabid
+wait_for "kabid parado"
+echo "== Bien"

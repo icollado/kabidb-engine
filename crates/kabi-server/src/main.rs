@@ -1,10 +1,15 @@
 //! Binario del nodo KabiDB (`kabid`).
 
+use kabi_server::log;
 use kabi_server::node::{self, Node};
 use kabi_server::server::{self, Config, Server};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+mod service;
 
 const USAGE: &str = "\
 kabid: servidor de KabiDB
@@ -17,6 +22,13 @@ kabid: servidor de KabiDB
       Arranca el servidor sobre un nodo inicializado. Lee su `kabid.conf`. Se para con
       Ctrl-C, de forma ordenada. Enseña la huella de su certificado TLS: es lo que un
       cliente compara la primera vez que se conecta.
+
+  kabid service install --dir <directorio> [--name <nombre>]
+  kabid service uninstall [--name <nombre>]
+      Solo en Windows, como administrador. Registra kabid como servicio (KabiDB si no
+      se da otro nombre) con su propia cuenta, sin privilegios, y deja el directorio
+      del nodo solo para ella. En Linux y macOS el servicio se define con los ficheros
+      de `packaging/`.
 
   kabid version
 ";
@@ -48,19 +60,52 @@ fn init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Dice algo a quien arrancó el servidor: por la consola o, si no la hay, en el
+/// registro.
+fn say(message: &str) {
+    match log::has_file() {
+        true => log::line(message),
+        false => println!("{message}"),
+    }
+}
+
+/// Abre el nodo y atiende hasta que alguien pone a `true` la señal de parada, que se
+/// entrega a `ready` cuando el servidor ya escucha.
+fn serve(
+    dir: &Path,
+    ready: impl FnOnce(Arc<AtomicBool>) -> Result<(), String>,
+) -> Result<(), String> {
+    let config = Config::load(dir)?;
+    let print = server::fingerprint(&config.tls_cert).map_err(|e| e.to_string())?;
+    let node = Node::open(dir, config.memory).map_err(|e| e.to_string())?;
+    let server = Server::start(node, config).map_err(|e| e.to_string())?;
+    ready(server.stop_handle())?;
+    say(&format!("kabid escucha en {}", server.local_addr()));
+    say(&format!("Huella del certificado TLS: {print}"));
+    server.run().map_err(|e| e.to_string())?;
+    say("kabid parado");
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let dir = PathBuf::from(option(args, "--dir").ok_or("falta --dir <directorio>")?);
-    let config = Config::load(&dir)?;
-    let print = server::fingerprint(&config.tls_cert).map_err(|e| e.to_string())?;
-    let node = Node::open(&dir, config.memory).map_err(|e| e.to_string())?;
-    let server = Server::start(node, config).map_err(|e| e.to_string())?;
-    let stop = server.stop_handle();
-    ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
-    println!("kabid escucha en {}", server.local_addr());
-    println!("Huella del certificado TLS: {print}");
-    server.run().map_err(|e| e.to_string())?;
-    println!("kabid parado");
-    Ok(())
+    serve(&dir, |stop| {
+        ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(not(windows))]
+fn service(_args: &[String]) -> Result<(), String> {
+    Err(
+        "`kabid service` es de Windows; en Linux y macOS el servicio se define con los \
+         ficheros de packaging/ (systemd y launchd)"
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn service(args: &[String]) -> Result<(), String> {
+    service::command(args)
 }
 
 fn main() -> ExitCode {
@@ -68,6 +113,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
         Some("run") => run(&args[1..]),
+        Some("service") => service(&args[1..]),
         Some("version" | "--version") => {
             println!("kabid {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -80,7 +126,7 @@ fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("kabid: {e}");
+            log::line(&e);
             ExitCode::FAILURE
         }
     }

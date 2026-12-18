@@ -53,3 +53,16 @@ jobs:
         run: cargo test --workspace --no-fail-fast
       - name: Clippy en este sistema
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # El servicio, instalado como lo hará el paquete de cada sistema.
+      - name: Binarios para probar el servicio
+        run: cargo build -p kabi-server --bin kabid && cargo build -p kabi-client --example ping
+      - name: Servicio de systemd
+        if: runner.os == 'Linux'
+        run: sudo sh packaging/test/linux.sh target/debug
+      - name: Servicio de launchd
+        if: runner.os == 'macOS'
+        run: sudo sh packaging/test/macos.sh target/debug
+      - name: Servicio de Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/test/windows.ps1 -Bin target\debug

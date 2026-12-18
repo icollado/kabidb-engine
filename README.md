@@ -148,7 +148,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
 | `kabi-client` | Driver Rust: conexión con TLS verificado, consultas y sentencias preparadas |
-| `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red, las tareas de fondo y el binario `kabid` |
+| `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red, las tareas de fondo, el servicio de Windows y el binario `kabid` |
 | `kabi-tests` | Compatibilidad, Jepsen/Elle y benchmarks |
 
 ## Compilar
@@ -163,6 +163,31 @@ cargo clippy --all-targets  # lints
 
 El motor se compila y se prueba en Ubuntu, macOS y Windows en cada cambio
 (`.github/workflows/ci.yml`). En Windows, compilar `aws-lc` necesita NASM.
+
+## Como servicio del sistema
+
+`kabid` arranca con la máquina, con una cuenta que no puede nada más, y se para de
+forma ordenada. En los tres casos el nodo se inicializa a mano, una vez, para ver la
+contraseña de `root`: mientras no exista, el servicio no arranca.
+
+- **Linux**: `packaging/systemd/kabid.service`, con el usuario `kabidb` que crea
+  `packaging/linux/postinst`. El servicio no ve `/home`, no escribe fuera de
+  `/var/lib/kabidb`, no tiene capacidades y solo abre sockets de red.
+- **macOS**: `packaging/launchd/com.kabidb.kabid.plist`, con el usuario oculto `_kabidb`
+  que crea `packaging/macos/postinstall`.
+- **Windows**: `kabid service install --dir <directorio>`, como administrador. Registra
+  el servicio con su cuenta virtual (`NT SERVICE\KabiDB`) y deja el directorio del
+  nodo solo para ella, `SYSTEM` y los administradores. Su registro es `kabid.log`,
+  dentro del nodo.
+
+Para comprobar una instalación, con la huella que enseña `kabid` al arrancar:
+
+```bash
+KABI_PASSWORD=… cargo run -p kabi-client --example ping -- 127.0.0.1 3306 root SHA256:…
+```
+
+El flujo de CI instala el servicio en los tres sistemas, lo arranca, se conecta por TLS
+y lo para (`packaging/test/`).
 
 ## Simulación determinista
 

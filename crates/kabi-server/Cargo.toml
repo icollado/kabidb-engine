@@ -36,3 +36,6 @@ ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 kabi-sim.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-service = "0.8.1"

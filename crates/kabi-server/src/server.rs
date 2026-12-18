@@ -380,7 +380,7 @@ impl Server {
             let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let log = self.maintenance.run(&mut self.node.engine, now, now_ms());
             for line in log {
-                eprintln!("kabid: {line}");
+                crate::log::line(&line);
             }
         }
         let ids: Vec<u64> = self.clients.keys().copied().collect();

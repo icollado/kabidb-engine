@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Servicio de KabiDB para launchd. Va en /Library/LaunchDaemons.
+  El paquete crea el usuario _kabidb y el directorio /usr/local/var/kabidb, y dice
+  cómo inicializar el nodo y arrancar el servicio.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kabidb.kabid</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/kabid</string>
+    <string>run</string>
+    <string>--dir</string>
+    <string>/usr/local/var/kabidb</string>
+  </array>
+  <key>UserName</key>
+  <string>_kabidb</string>
+  <key>GroupName</key>
+  <string>_kabidb</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Se vuelve a arrancar si se cae, no si se para a propósito. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <!-- launchd para con SIGTERM y espera este tiempo: kabid hace un checkpoint. -->
+  <key>ExitTimeOut</key>
+  <integer>120</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/usr/local/var/log/kabidb/kabid.log</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/kabidb/kabid.log</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

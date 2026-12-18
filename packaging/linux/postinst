@@ -1,0 +1,27 @@
+#!/bin/sh
+# Lo que hace el paquete de Linux después de copiar los ficheros: crea el usuario del
+# servicio y su directorio. No inicializa el nodo: eso lo hace quien administra, una
+# vez, para ver la contraseña de root.
+set -eu
+
+if ! getent group kabidb >/dev/null; then
+    groupadd --system kabidb
+fi
+if ! getent passwd kabidb >/dev/null; then
+    useradd --system --gid kabidb --home-dir /var/lib/kabidb --no-create-home \
+        --shell /usr/sbin/nologin --comment "KabiDB" kabidb
+fi
+install -d -o kabidb -g kabidb -m 0700 /var/lib/kabidb
+
+if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+
+if [ ! -e /var/lib/kabidb/data/control.kdb ]; then
+    cat <<'TEXT'
+KabiDB está instalado. Falta inicializar el nodo y arrancar el servicio:
+
+  sudo -u kabidb kabid init --dir /var/lib/kabidb
+  sudo systemctl enable --now kabid
+TEXT
+fi

@@ -159,6 +159,13 @@ de `kabi-env`.
 - El flujo de CI (`.github/workflows/ci.yml`) prueba en Ubuntu, macOS y Windows. Las
   acciones de terceros se fijan por commit y el flujo solo tiene permiso de lectura.
   Un cambio no está hecho hasta que pasa en los tres.
+- El servicio de cada sistema está en `packaging/` (systemd, launchd) y en
+  `kabi-server/src/service.rs` (Windows, que solo se compila allí: se prueba en el CI).
+  Ningún paquete inicializa el nodo: la contraseña de `root` solo se enseña a quien
+  ejecuta `kabid init`. Un cambio en cómo arranca o se para `kabid` se comprueba con
+  los guiones de `packaging/test/`, que el CI ejecuta en los tres sistemas.
+- Lo que el servidor dice mientras corre pasa por `kabi_server::log::line`, nunca por
+  `eprintln!`: un servicio de Windows no tiene consola y lo escribe en `kabid.log`.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

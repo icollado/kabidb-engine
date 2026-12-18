@@ -132,15 +132,29 @@ pub fn whoami_sid(output: &str) -> Option<String> {
     valid.then(|| sid.to_string())
 }
 
+/// El SID de un servicio en la salida de `sc showsid nombre`. Los de los servicios
+/// empiezan todos por `S-1-5-80-`.
+pub fn service_sid_in(output: &str) -> Option<String> {
+    output
+        .split(|c: char| c.is_whitespace())
+        .find(|word| {
+            word.strip_prefix("S-1-5-80-").is_some_and(|rest| {
+                rest.split('-')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .map(str::to_string)
+}
+
 #[cfg(windows)]
 mod system {
-    use super::{ADMINS, SYSTEM, private, saved_sddl, whoami_sid};
+    use super::{ADMINS, SYSTEM, private, saved_sddl, service_sid_in, whoami_sid};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     /// Una herramienta de Windows por su ruta completa: nunca se busca en el `PATH`.
-    fn tool(name: &str) -> Command {
+    pub fn tool(name: &str) -> Command {
         let root = std::env::var_os("SystemRoot")
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let mut c = Command::new(root.join("System32").join(name));
@@ -171,10 +185,27 @@ mod system {
     /// administradores, sin heredar nada de la carpeta de arriba. Lo que se cree
     /// dentro de un directorio hereda esa misma lista.
     pub fn restrict(path: &Path, dir: bool) -> io::Result<()> {
-        let me = current_sid()?;
+        restrict_for(path, dir, &current_sid()?)
+    }
+
+    /// El SID de la cuenta virtual del servicio `name` (`NT SERVICE\name`).
+    pub fn service_sid(name: &str) -> io::Result<String> {
+        let out = tool("sc.exe").args(["showsid", name]).output()?;
+        service_sid_in(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| failed("sc showsid", &out.stdout))
+    }
+
+    /// Como [`restrict`], para la cuenta `me`. En un directorio también borra las
+    /// listas de todo lo que tiene dentro, que pasa a heredar la suya.
+    pub fn restrict_for(path: &Path, dir: bool, me: &str) -> io::Result<()> {
         // Primero se borra lo que la lista tuviera de suyo: `/grant:r` solo cambia las
         // entradas de las cuentas que nombra y dejaría las de otras.
-        let out = tool("icacls.exe").arg(path).arg("/reset").output()?;
+        let mut reset = tool("icacls.exe");
+        reset.arg(path).arg("/reset");
+        if dir {
+            reset.arg("/T");
+        }
+        let out = reset.output()?;
         if !out.status.success() {
             return Err(failed("icacls", &out.stdout));
         }
@@ -184,7 +215,7 @@ mod system {
             .arg(path)
             .arg("/inheritance:r")
             .arg("/grant:r")
-            .args([grant(&me), grant(SYSTEM), grant(ADMINS)])
+            .args([grant(me), grant(SYSTEM), grant(ADMINS)])
             .output()?;
         if !out.status.success() {
             return Err(failed("icacls", &out.stdout));
@@ -216,7 +247,7 @@ mod system {
 }
 
 #[cfg(windows)]
-pub use system::{check, current_sid, restrict};
+pub use system::{check, current_sid, restrict, restrict_for, service_sid, tool};
 
 #[cfg(test)]
 mod tests {
@@ -347,6 +378,19 @@ mod tests {
         odd.push(0);
         assert_eq!(saved_sddl(&odd), None);
         assert_eq!(saved_sddl(&[0x00, 0xD8, 0x41, 0x00]), None);
+
+        let service = "S-1-5-80-3232712927-1625117661-2590453128-1738665065-3637740559";
+        let shown = format!("\r\nNAME: KabiDB\r\nSERVICE SID: {service}\r\nSTATUS: Inactive\r\n");
+        assert_eq!(service_sid_in(&shown).as_deref(), Some(service));
+        for bad in [
+            "",
+            "SERVICE SID: S-1-5-18",
+            "S-1-5-80-",
+            "S-1-5-80-12-x",
+            "S-1-5-80--1",
+        ] {
+            assert_eq!(service_sid_in(bad), None, "{bad}");
+        }
 
         let line = format!("\"equipo\\ana\",\"{ME}\"\r\n");
         assert_eq!(whoami_sid(&line).as_deref(), Some(ME));
