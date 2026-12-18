@@ -200,6 +200,14 @@ impl Session {
         self.schema.as_deref()
     }
 
+    /// `wait_timeout`: segundos que la conexión puede estar sin enviar nada.
+    pub fn wait_timeout(&self) -> u64 {
+        match vars::get(self, "wait_timeout") {
+            Ok(Value::Int(n)) if n > 0 => n as u64,
+            _ => 28_800,
+        }
+    }
+
     /// `autocommit`.
     pub fn autocommit(&self) -> bool {
         self.autocommit

@@ -32,6 +32,26 @@ const KEY_LEN: usize = 32;
 /// Caracteres de la contraseña que se genera para `root`.
 const GENERATED_PASSWORD: usize = 24;
 
+/// Configuración con la que nace un nodo: todo comentado, con los valores por defecto.
+const CONF: &str = "\
+# Configuración de kabid. Cada línea es `clave = valor`.
+
+# Dirección y puerto. Por defecto solo la propia máquina.
+# listen = 127.0.0.1:3306
+
+# Memoria para páginas, en MiB.
+# memory_mb = 256
+
+# Conexiones a la vez.
+# max_connections = 151
+
+# Certificado y clave de TLS, en PEM. Los de `tls/` son propios, generados al
+# inicializar: para que los clientes puedan verificar el servidor, ponga aquí uno
+# emitido por su autoridad.
+# tls_cert = tls/server.crt
+# tls_key = tls/server.key
+";
+
 /// Por qué no se pudo inicializar o abrir un nodo.
 #[derive(Debug)]
 pub enum NodeError {
@@ -240,6 +260,10 @@ pub fn init(dir: &Path, root_password: Option<&str>) -> Res<Option<String>> {
     let mut key = [0u8; KEY_LEN];
     Entropy::System.fill(&mut key);
     private_file(&key_path(dir), &key)?;
+    // El certificado de TLS, propio: se sustituye por uno de verdad en `kabid.conf`.
+    private_dir(&dir.join("tls"))?;
+    crate::server::generate_certificate(dir).map_err(|e| NodeError::Engine(e.to_string()))?;
+    private_file(&dir.join("kabid.conf"), CONF.as_bytes())?;
     let store = store(dir, key, MIN_MEMORY)?;
     let db = Database::create(store).map_err(|e| NodeError::Engine(e.to_string()))?;
     let mut engine = Engine::new(db);

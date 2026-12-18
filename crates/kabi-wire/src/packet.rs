@@ -64,6 +64,12 @@ impl Framer {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Saca los bytes recibidos que aún no se han leído como paquetes. Tras un
+    /// `SSLRequest` son del saludo TLS: no son del protocolo y no se interpretan.
+    pub fn take_buffered(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
     /// Bytes recibidos que aún no forman un mensaje.
     pub fn pending(&self) -> usize {
         self.buf.len() + self.message.len()

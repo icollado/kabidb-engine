@@ -160,8 +160,11 @@ fn system_variables() {
     );
     t.ok("set unique_checks = 1");
     assert_eq!(t.warnings(), []);
-    t.ok("set wait_timeout = 60");
+    t.ok("set net_read_timeout = 60");
     assert_eq!(t.warnings().len(), 1);
+    // `wait_timeout` sí tiene efecto (lo aplica el servidor): no avisa.
+    t.ok("set wait_timeout = 60");
+    assert_eq!(t.warnings().len(), 0);
     assert_eq!(t.rows("select @@wait_timeout, @@unique_checks"), ["60|1"]);
     assert_eq!(t.code("set wait_timeout = 0"), 1232);
     assert_eq!(t.code("set wait_timeout = 'mucho'"), 1232);

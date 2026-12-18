@@ -122,6 +122,14 @@ de `kabi-env`.
   caché de la autenticación rápida se valida contra la derivación guardada de la cuenta.
   Un cambio en la conexión:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim`.
+- El servidor (`kabi-server/src/server.rs`): un solo hilo toca el motor; los demás
+  (aceptar, y leer y escribir por conexión) solo mueven bytes y le hablan por un canal.
+  TLS es rustls con `aws_lc_rs`, sin más proveedor. Los bytes que llegan tras el
+  `SSLRequest` son de TLS (`Connection::take_tls_bytes`): nunca se interpretan como
+  protocolo. Un socket aceptado se pone en modo bloqueante (en macOS hereda el del que
+  escucha). Una clave desconocida en `kabid.conf` es un error, no se ignora. Todo límite
+  nuevo se comprueba en el hilo del motor. Un cambio aquí: las pruebas de `server` y, si
+  toca el protocolo, `tests/compat/pymysql_check.py` contra un `kabid run`.
 - El nodo en disco (`kabi-server/src/node.rs`): nunca se inicializa sobre un directorio
   con algo dentro, la clave maestra se crea ya con permisos de solo su dueño y no se
   abre si otros la pueden leer, y el directorio se bloquea mientras hay un servidor. La

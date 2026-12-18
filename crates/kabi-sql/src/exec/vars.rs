@@ -191,11 +191,11 @@ pub(crate) fn check(
         }
         Kind::Seconds => match value {
             Value::Int(n) if n >= 1 => {
-                s.warn(1105, format!("{} aún no tiene efecto", v.name));
+                idle(s, v.name);
                 Value::Int(n)
             }
             Value::UInt(n) if n >= 1 && i64::try_from(n).is_ok() => {
-                s.warn(1105, format!("{} aún no tiene efecto", v.name));
+                idle(s, v.name);
                 Value::Int(n as i64)
             }
             // `ER_WRONG_TYPE_FOR_VAR`.
@@ -228,6 +228,14 @@ pub(crate) fn check(
         }
     };
     Ok((v.name, new))
+}
+
+/// Avisa de que la variable aún no cambia nada. `wait_timeout` sí: el servidor cierra
+/// la conexión que lleva ese tiempo sin enviar nada.
+fn idle(s: &mut Session, name: &str) {
+    if name != "wait_timeout" {
+        s.warn(1105, format!("{name} aún no tiene efecto"));
+    }
 }
 
 fn read_only(name: &str) -> super::Failure {

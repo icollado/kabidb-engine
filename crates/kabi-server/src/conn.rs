@@ -292,12 +292,34 @@ impl Connection {
         self.send(&m);
     }
 
-    /// El transporte terminó de negociar TLS: el canal es seguro.
+    /// Bytes que llegaron detrás del `SSLRequest`. Son del saludo TLS: el transporte se
+    /// los da a TLS. La conexión nunca los lee como protocolo, así que nadie puede colar
+    /// órdenes en claro antes del cifrado.
+    pub fn take_tls_bytes(&mut self) -> Vec<u8> {
+        match self.state {
+            State::Tls => self.framer.take_buffered(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// El transporte terminó de negociar TLS: el canal es seguro. Lo que hubiera
+    /// llegado en claro y no se haya recogido se descarta.
     pub fn tls_started(&mut self) {
         if matches!(self.state, State::Tls) {
+            self.framer.take_buffered();
             self.secure = true;
             self.state = State::Hello;
         }
+    }
+
+    /// La orden que esperaba a otra transacción deja de esperar: responde con el error
+    /// 1205 (`ER_LOCK_WAIT_TIMEOUT`) y sigue con lo que haya llegado después. La
+    /// sentencia ya se había deshecho al empezar a esperar.
+    pub fn cancel_wait<D: Disk>(&mut self, engine: &mut Engine<D>) -> Step {
+        if self.pending.take().is_some() {
+            self.send_error(1205, "se agotó la espera de un bloqueo");
+        }
+        self.pump(engine)
     }
 
     /// Bytes recibidos del cliente.
@@ -330,7 +352,7 @@ impl Connection {
             match self.state {
                 State::Closed => return Step::Close,
                 // Hasta que el canal sea seguro no se lee nada más.
-                State::Tls => return Step::StartTls,
+                State::Tls => return Step::Continue,
                 // Cada orden empieza una secuencia.
                 State::Ready => self.seq = 0,
                 _ => {}
@@ -364,11 +386,6 @@ impl Connection {
             };
             match step {
                 Step::Continue => {}
-                Step::StartTls if self.framer.pending() > 0 => {
-                    // Bytes en claro detrás del `SSLRequest`: alguien intenta colar
-                    // órdenes antes del cifrado.
-                    return self.fatal(1043, "bytes en claro tras pedir TLS");
-                }
                 step => return step,
             }
         }

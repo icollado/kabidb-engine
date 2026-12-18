@@ -30,6 +30,9 @@ kabi-wire.workspace = true
 kabi-types.workspace = true
 kabi-env.workspace = true
 kabi-catalog.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 kabi-sim.workspace = true

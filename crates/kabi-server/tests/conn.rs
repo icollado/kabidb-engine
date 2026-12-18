@@ -801,7 +801,8 @@ fn nothing_runs_before_authentication() {
     assert_eq!(c.error(&got).code, 1045);
     assert!(!c.c.authenticated());
     assert_eq!(count(&mut e), ["2"]);
-    // Bytes en claro detrás del SSLRequest: no se leen como si fueran del canal seguro.
+    // Bytes detrás del SSLRequest: son para TLS, nunca se leen como protocolo. Aunque
+    // sean una respuesta al saludo bien formada, no autentican ni antes ni después.
     let (mut c, _) = Client::connect(1, true);
     c.caps = Caps(c.caps.0 | caps::SSL);
     let mut ssl = Vec::new();
@@ -814,12 +815,23 @@ fn nothing_runs_before_authentication() {
     let mut wire = Vec::new();
     let mut seq = 1;
     write_message(&ssl, &mut seq, &mut wire);
+    let ssl_len = wire.len();
     write_message(&c.response("root", Vec::new(), None), &mut seq, &mut wire);
-    assert_eq!(c.c.receive(&mut e, &wire), Step::Close);
-    c.seq = 2;
-    let got = c.read();
-    assert_eq!(c.error(&got).code, 1043);
+    assert_eq!(c.c.receive(&mut e, &wire), Step::StartTls);
+    assert_eq!(c.c.take_output(), Vec::<u8>::new());
+    // Más bytes mientras TLS no ha terminado: siguen sin leerse.
+    assert_eq!(c.c.receive(&mut e, &wire[ssl_len..]), Step::Continue);
     assert!(!c.c.authenticated());
+    let for_tls = c.c.take_tls_bytes();
+    assert_eq!(for_tls, [&wire[ssl_len..], &wire[ssl_len..]].concat());
+    assert_eq!(c.c.take_tls_bytes(), Vec::<u8>::new());
+    // Lo que quede sin recoger se descarta al pasar al canal seguro.
+    c.c.receive(&mut e, &wire[ssl_len..]);
+    c.c.tls_started();
+    assert_eq!(c.c.receive(&mut e, &[]), Step::Continue);
+    assert_eq!(c.c.take_output(), Vec::<u8>::new());
+    assert!(!c.c.authenticated());
+    assert_eq!(c.c.take_tls_bytes(), Vec::<u8>::new());
     // SSLRequest donde no hay TLS, dos veces, o anunciar TLS y seguir en claro.
     let (mut c, _) = Client::connect(1, false);
     let got = c.send(&mut e, &ssl);

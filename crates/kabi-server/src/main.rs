@@ -1,8 +1,10 @@
 //! Binario del nodo KabiDB (`kabid`).
 
-use kabi_server::node;
+use kabi_server::node::{self, Node};
+use kabi_server::server::{Config, Server};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 
 const USAGE: &str = "\
 kabid: servidor de KabiDB
@@ -10,6 +12,10 @@ kabid: servidor de KabiDB
   kabid init --dir <directorio> [--root-password-file <fichero>]
       Inicializa un nodo en un directorio vacío o que no existe. La contraseña de
       root@localhost se lee del fichero; sin él se genera una y se enseña una sola vez.
+
+  kabid run --dir <directorio>
+      Arranca el servidor sobre un nodo inicializado. Lee su `kabid.conf`. Se para con
+      Ctrl-C, de forma ordenada.
 
   kabid version
 ";
@@ -38,10 +44,24 @@ fn init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run(args: &[String]) -> Result<(), String> {
+    let dir = PathBuf::from(option(args, "--dir").ok_or("falta --dir <directorio>")?);
+    let config = Config::load(&dir)?;
+    let node = Node::open(&dir, config.memory).map_err(|e| e.to_string())?;
+    let server = Server::start(node, config).map_err(|e| e.to_string())?;
+    let stop = server.stop_handle();
+    ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
+    println!("kabid escucha en {}", server.local_addr());
+    server.run().map_err(|e| e.to_string())?;
+    println!("kabid parado");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
+        Some("run") => run(&args[1..]),
         Some("version" | "--version") => {
             println!("kabid {}", env!("CARGO_PKG_VERSION"));
             Ok(())

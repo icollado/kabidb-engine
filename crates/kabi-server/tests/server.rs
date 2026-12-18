@@ -1,0 +1,552 @@
+//! El servidor de verdad, en un puerto libre, con clientes TCP hechos con el códec y
+//! `rustls` (hito 8b).
+
+use kabi_server::node::{self, MIN_MEMORY, Node};
+use kabi_server::server::{Config, Server, tls_config};
+use kabi_wire::auth::{PLUGIN, scramble};
+use kabi_wire::caps::{self, Caps};
+use kabi_wire::command::Command;
+use kabi_wire::handshake::{Handshake, Hello, Response, decode_more_data};
+use kabi_wire::packet::{Framer, write_message};
+use kabi_wire::reply::Reply;
+use kabi_wire::value::decode_text_row;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const PW: &str = "correct horse battery";
+const CLIENT: u32 = caps::PROTOCOL_41
+    | caps::PLUGIN_AUTH
+    | caps::SECURE_CONNECTION
+    | caps::PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | caps::TRANSACTIONS
+    | caps::DEPRECATE_EOF;
+
+/// Directorio temporal que se borra al terminar.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("kabid-server-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Dir(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Un servidor en marcha en su hilo.
+struct Running {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    dir: PathBuf,
+}
+
+impl Running {
+    fn start(dir: &Path, tune: impl FnOnce(&mut Config)) -> Running {
+        let mut config = Config::default_for(dir);
+        config.listen = "127.0.0.1:0".parse().unwrap();
+        config.memory = MIN_MEMORY;
+        tune(&mut config);
+        let node = Node::open(dir, config.memory).unwrap();
+        let server = Server::start(node, config).unwrap();
+        let (addr, stop) = (server.local_addr(), server.stop_handle());
+        let thread = thread::spawn(move || server.run().unwrap());
+        Running {
+            addr,
+            stop,
+            thread: Some(thread),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum Io {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+/// Cliente TCP.
+struct Client {
+    io: Io,
+    caps: Caps,
+    seq: u8,
+    framer: Framer,
+    nonce: [u8; 20],
+}
+
+type Rows = Vec<Vec<Option<String>>>;
+
+impl Client {
+    /// Conecta y lee el primer mensaje: el saludo, o el error de un servidor lleno.
+    fn connect(addr: SocketAddr) -> Result<Client, u16> {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c = Client {
+            io: Io::Plain(stream),
+            caps: Caps(CLIENT),
+            seq: 0,
+            framer: Framer::new(1 << 26),
+            nonce: [0; 20],
+        };
+        let first = c.read().expect("saludo");
+        if first[0] == 0xFF {
+            let Reply::Error(e) = Reply::decode(&first, c.caps).unwrap() else {
+                unreachable!()
+            };
+            return Err(e.code);
+        }
+        let hello = Handshake::decode(&first).unwrap();
+        assert!(hello.caps.has(caps::SSL));
+        c.nonce = hello.nonce;
+        Ok(c)
+    }
+
+    /// El siguiente mensaje del servidor; `None` si cerró.
+    fn read(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(m) = self.framer.next(&mut self.seq).unwrap() {
+                return Some(m);
+            }
+            let mut buf = [0u8; 8192];
+            let n = match &mut self.io {
+                Io::Plain(s) => s.read(&mut buf),
+                Io::Tls(s) => s.read(&mut buf),
+            };
+            match n {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.framer.feed(&buf[..n]),
+            }
+        }
+    }
+
+    fn write(&mut self, message: &[u8]) {
+        let mut wire = Vec::new();
+        write_message(message, &mut self.seq, &mut wire);
+        let r = match &mut self.io {
+            Io::Plain(s) => s.write_all(&wire),
+            Io::Tls(s) => s.write_all(&wire).and_then(|()| s.flush()),
+        };
+        // Si el servidor ya cerró, se ve al leer.
+        let _ = r;
+    }
+
+    /// Pasa a TLS, verificando el certificado del nodo. El `SSLRequest` y el saludo TLS
+    /// salen en la misma escritura, como puede llegarle a un servidor de verdad.
+    fn start_tls(&mut self, dir: &Path) {
+        self.caps = Caps(self.caps.0 | caps::SSL);
+        let mut ssl = Vec::new();
+        Hello {
+            caps: self.caps,
+            max_packet: 1 << 24,
+            charset: 255,
+        }
+        .encode_ssl_request(&mut ssl);
+        let mut wire = Vec::new();
+        write_message(&ssl, &mut self.seq, &mut wire);
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(dir.join("tls/server.crt")).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut tls = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        tls.write_tls(&mut wire).unwrap();
+        let Io::Plain(stream) = &mut self.io else {
+            panic!("ya hay TLS");
+        };
+        stream.write_all(&wire).unwrap();
+        let stream = stream.try_clone().unwrap();
+        self.io = Io::Tls(Box::new(rustls::StreamOwned::new(tls, stream)));
+    }
+
+    /// Entra con la respuesta al reto y, si el servidor la pide, la contraseña. Devuelve
+    /// qué camino fue (3 la rápida, 4 la completa, 0 sin contraseña) o el error.
+    fn login(&mut self, user: &str, password: &str) -> Result<u8, u16> {
+        let r = Response {
+            hello: Hello {
+                caps: self.caps,
+                max_packet: 1 << 24,
+                charset: 255,
+            },
+            user: user.to_string(),
+            auth: scramble(password.as_bytes(), &self.nonce),
+            database: None,
+            plugin: Some(PLUGIN.to_string()),
+            attrs: Vec::new(),
+            zstd_level: None,
+        };
+        let mut m = Vec::new();
+        r.encode(&mut m);
+        self.write(&m);
+        let mut path = 0;
+        loop {
+            let got = self.read().ok_or(0u16)?;
+            if let Ok(data) = decode_more_data(&got) {
+                path = data[0];
+                if path == 4 {
+                    let mut pw = password.as_bytes().to_vec();
+                    pw.push(0);
+                    self.write(&pw);
+                }
+                continue;
+            }
+            return match Reply::decode(&got, self.caps).unwrap() {
+                Reply::Ok(_) => Ok(path),
+                Reply::Error(e) => Err(e.code),
+                other => panic!("{other:?}"),
+            };
+        }
+    }
+
+    /// Envía una sentencia sin esperar la respuesta.
+    fn send_query(&mut self, sql: &str) {
+        let mut m = Vec::new();
+        Command::Query {
+            sql: sql.to_string(),
+            attrs: Vec::new(),
+        }
+        .encode(self.caps, &mut m);
+        self.seq = 0;
+        self.write(&m);
+    }
+
+    /// Lee la respuesta a una sentencia: sus filas (ninguna si no las da) o su error.
+    fn result(&mut self) -> Result<Rows, u16> {
+        let first = self.read().ok_or(0u16)?;
+        match first[0] {
+            0x00 => return Ok(Vec::new()),
+            0xFF => {
+                let Reply::Error(e) = Reply::decode(&first, self.caps).unwrap() else {
+                    unreachable!()
+                };
+                return Err(e.code);
+            }
+            _ => {}
+        }
+        let columns = usize::from(first[0]);
+        for _ in 0..columns {
+            self.read().ok_or(0u16)?;
+        }
+        let mut rows = Vec::new();
+        loop {
+            let m = self.read().ok_or(0u16)?;
+            if m[0] == 0xFE && m.len() < 9 {
+                return Ok(rows);
+            }
+            let row = decode_text_row(&m, columns).unwrap();
+            rows.push(
+                row.into_iter()
+                    .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                    .collect(),
+            );
+        }
+    }
+
+    fn query(&mut self, sql: &str) -> Result<Rows, u16> {
+        self.send_query(sql);
+        self.result()
+    }
+
+    fn ok(&mut self, sql: &str) {
+        self.query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: error {e}"));
+    }
+
+    fn one(&mut self, sql: &str) -> String {
+        self.query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: error {e}"))[0][0]
+            .clone()
+            .unwrap_or_else(|| "NULL".to_string())
+    }
+}
+
+/// Un nodo recién inicializado y un servidor sobre él.
+fn server(tune: impl FnOnce(&mut Config)) -> (Dir, Running) {
+    let dir = Dir::new();
+    node::init(&dir.0, Some(PW)).unwrap();
+    let running = Running::start(&dir.0, tune);
+    (dir, running)
+}
+
+/// Cliente de `root` con TLS.
+fn root(s: &Running) -> Client {
+    let mut c = Client::connect(s.addr).unwrap();
+    c.start_tls(&s.dir);
+    c.login("root", PW).unwrap();
+    c
+}
+
+#[test]
+fn clients_connect_with_and_without_tls() {
+    let (_dir, s) = server(|_| {});
+    // Sin TLS y sin haber entrado antes: la contraseña no se acepta.
+    let mut plain = Client::connect(s.addr).unwrap();
+    assert_eq!(plain.login("root", PW), Err(3159));
+    assert_eq!(plain.read(), None);
+    // Con TLS, la primera vez va la contraseña.
+    let mut c = Client::connect(s.addr).unwrap();
+    c.start_tls(&s.dir);
+    assert_eq!(c.login("root", PW), Ok(4));
+    assert_eq!(c.one("select current_user()"), "root@localhost");
+    c.ok("create database app");
+    c.ok("use app");
+    c.ok("create table t (id int primary key, v varchar(20))");
+    c.ok("insert into t values (1, 'uno'), (2, null)");
+    assert_eq!(
+        c.query("select id, v from t order by id").unwrap(),
+        [
+            [Some("1".to_string()), Some("uno".to_string())],
+            [Some("2".to_string()), None]
+        ]
+    );
+    assert_eq!(c.query("select * from nope"), Err(1146));
+    // Un resultado grande cruza muchos registros de TLS.
+    c.ok("create table big (id int primary key, v varchar(3000))");
+    let long = "x".repeat(3000);
+    for i in 0..100 {
+        c.ok(&format!("insert into big values ({i}, '{long}')"));
+    }
+    let rows = c.query("select v from big").unwrap();
+    assert_eq!(rows.len(), 100);
+    assert!(rows.iter().all(|r| r[0].as_deref() == Some(long.as_str())));
+    // Desde ahora basta la respuesta al reto, también sin TLS.
+    let mut plain = Client::connect(s.addr).unwrap();
+    assert_eq!(plain.login("root", PW), Ok(3));
+    assert_eq!(plain.one("select count(*) from app.t"), "2");
+    let mut tls = Client::connect(s.addr).unwrap();
+    tls.start_tls(&s.dir);
+    assert_eq!(tls.login("root", PW), Ok(3));
+    // Contraseña equivocada, con TLS.
+    let mut bad = Client::connect(s.addr).unwrap();
+    bad.start_tls(&s.dir);
+    assert_eq!(bad.login("root", "no es esta, ni de lejos"), Err(1045));
+    assert_eq!(bad.read(), None);
+    // Las conexiones abiertas siguen bien.
+    assert_eq!(c.one("select 1 + 1"), "2");
+    assert_eq!(tls.one("select v from app.t where id = 1"), "uno");
+}
+
+#[test]
+fn bad_tls_closes_the_connection() {
+    let (_dir, s) = server(|_| {});
+    // Un SSLRequest y, detrás, algo que no es TLS: ni se interpreta ni tumba el servidor.
+    let mut c = Client::connect(s.addr).unwrap();
+    let mut ssl = Vec::new();
+    Hello {
+        caps: Caps(CLIENT | caps::SSL),
+        max_packet: 1 << 24,
+        charset: 255,
+    }
+    .encode_ssl_request(&mut ssl);
+    c.write(&ssl);
+    let mut query = Vec::new();
+    Command::Query {
+        sql: "create database colada".into(),
+        attrs: Vec::new(),
+    }
+    .encode(c.caps, &mut query);
+    c.write(&query);
+    // Lo que responde es una alerta de TLS, no un mensaje del protocolo, y cierra.
+    let Io::Plain(stream) = &mut c.io else {
+        unreachable!()
+    };
+    let mut alert = Vec::new();
+    stream.read_to_end(&mut alert).unwrap();
+    assert!(alert.first().is_none_or(|b| *b == 0x15), "{alert:?}");
+    // Un cliente que no se fía del certificado no llega a hablar.
+    let mut c = Client::connect(s.addr).unwrap();
+    let other = Dir::new();
+    node::init(&other.0, Some(PW)).unwrap();
+    c.start_tls(&other.0);
+    assert!(c.login("root", PW).is_err());
+    let mut ok = root(&s);
+    assert_eq!(
+        ok.one("select count(*) from information_schema.schemata"),
+        "1"
+    );
+}
+
+#[test]
+fn statements_wait_for_locks() {
+    let (_dir, s) = server(|c| c.lock_wait_timeout = Duration::from_millis(600));
+    let mut a = root(&s);
+    a.ok("create database app");
+    a.ok("create table app.t (id int primary key, v int)");
+    a.ok("insert into app.t values (1, 0)");
+    let mut b = root(&s);
+    a.ok("begin");
+    a.ok("update app.t set v = 1 where id = 1");
+    // B quiere la misma fila: espera, y al confirmar A termina.
+    b.send_query("update app.t set v = v + 10 where id = 1");
+    thread::sleep(Duration::from_millis(150));
+    a.ok("commit");
+    assert_eq!(b.result(), Ok(Vec::new()));
+    assert_eq!(a.one("select v from app.t"), "11");
+    // Si A no suelta la fila, B deja de esperar con el error 1205 y puede seguir.
+    a.ok("begin");
+    a.ok("update app.t set v = 2 where id = 1");
+    let before = Instant::now();
+    assert_eq!(b.query("update app.t set v = 99 where id = 1"), Err(1205));
+    let waited = before.elapsed();
+    assert!(
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(5),
+        "{waited:?}"
+    );
+    assert_eq!(b.one("select 1"), "1");
+    // Y si A se va sin confirmar, su transacción se deshace y B pasa.
+    b.send_query("update app.t set v = 50 where id = 1");
+    thread::sleep(Duration::from_millis(100));
+    drop(a);
+    assert_eq!(b.result(), Ok(Vec::new()));
+    assert_eq!(b.one("select v from app.t"), "50");
+}
+
+#[test]
+fn limits_and_timeouts() {
+    let (_dir, s) = server(|c| {
+        c.max_connections = 3;
+        c.max_unauthenticated = 2;
+        c.handshake_timeout = Duration::from_millis(400);
+    });
+    // Dos que no se autentican ocupan el cupo de los que aún no han entrado, aunque
+    // quede sitio en el total.
+    let mut silent = Client::connect(s.addr).unwrap();
+    let _other = Client::connect(s.addr).unwrap();
+    assert_eq!(Client::connect(s.addr).err(), Some(1040));
+    // Quien no se autentica a tiempo se queda sin conexión.
+    assert_eq!(silent.read(), None);
+    thread::sleep(Duration::from_millis(200));
+    // Ya hay sitio: hasta tres en total.
+    let mut a = root(&s);
+    let mut b = root(&s);
+    let mut c = root(&s);
+    assert_eq!(Client::connect(s.addr).err(), Some(1040));
+    assert_eq!(b.one("select 1"), "1");
+    drop(b);
+    thread::sleep(Duration::from_millis(200));
+    let mut d = root(&s);
+    assert_eq!(d.one("select 2"), "2");
+    // `wait_timeout`: una conexión que calla más de ese tiempo se cierra.
+    c.ok("set wait_timeout = 1");
+    thread::sleep(Duration::from_millis(1600));
+    assert_eq!(c.query("select 1"), Err(0));
+    assert_eq!(a.one("select 3"), "3");
+}
+
+#[test]
+fn shutdown_and_restart() {
+    let (dir, mut s) = server(|_| {});
+    let mut a = root(&s);
+    a.ok("create database app");
+    a.ok("create table app.t (id int primary key)");
+    a.ok("insert into app.t values (1)");
+    a.ok("begin");
+    a.ok("insert into app.t values (2)");
+    s.stop();
+    // La conexión se cerró y lo que no se confirmó no está.
+    assert_eq!(a.query("select 1"), Err(0));
+    let mut s = Running::start(&dir.0, |_| {});
+    let mut b = root(&s);
+    assert_eq!(b.one("select count(*) from app.t"), "1");
+    // Tras reiniciar, la vía rápida vuelve a necesitar una entrada con TLS.
+    drop(b);
+    let mut plain = Client::connect(s.addr).unwrap();
+    assert_eq!(plain.login("root", PW), Ok(3));
+    s.stop();
+    let s = Running::start(&dir.0, |_| {});
+    let mut plain = Client::connect(s.addr).unwrap();
+    assert_eq!(plain.login("root", PW), Err(3159));
+    // Mientras hay un servidor, el directorio está tomado.
+    assert!(Node::open(&dir.0, MIN_MEMORY).is_err());
+}
+
+#[test]
+fn configuration_file() {
+    let dir = Dir::new();
+    node::init(&dir.0, Some(PW)).unwrap();
+    // El fichero con el que nace un nodo es todo comentarios: los valores por defecto.
+    let default = Config::default_for(&dir.0);
+    assert_eq!(Config::load(&dir.0), Ok(default.clone()));
+    assert_eq!(default.listen.to_string(), "127.0.0.1:3306");
+    assert_eq!((default.max_connections, default.memory), (151, 256 << 20));
+    let conf = dir.0.join("kabid.conf");
+    fs::write(
+        &conf,
+        "# comentario\n listen = 0.0.0.0:4000 # abierto\nmemory_mb=64\n\nmax_connections = 10\ntls_cert = /etc/x.crt\ntls_key = mi.key\n",
+    )
+    .unwrap();
+    let c = Config::load(&dir.0).unwrap();
+    assert_eq!(c.listen.to_string(), "0.0.0.0:4000");
+    assert_eq!((c.memory, c.max_connections), (64 << 20, 10));
+    assert_eq!(c.tls_cert, PathBuf::from("/etc/x.crt"));
+    // Un fichero de certificado sin ningún certificado no vale.
+    let empty = dir.0.join("vacio.crt");
+    fs::write(&empty, "").unwrap();
+    let e = kabi_server::server::tls_config(&empty, &default.tls_key)
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("ningún certificado"), "{e}");
+    assert_eq!(c.tls_key, dir.0.join("mi.key"));
+    // Nada se ignora: una clave desconocida o un valor que no vale es un error.
+    for bad in [
+        "port = 3306",
+        "listen = localhost",
+        "memory_mb = 2",
+        "memory_mb = mucha",
+        "max_connections = 0",
+        "listen 127.0.0.1:1",
+    ] {
+        fs::write(&conf, bad).unwrap();
+        let e = Config::load(&dir.0).unwrap_err();
+        assert!(e.contains("kabid.conf:1"), "{bad}: {e}");
+    }
+    // Sin fichero, los valores por defecto.
+    fs::remove_file(&conf).unwrap();
+    assert_eq!(Config::load(&dir.0), Ok(default.clone()));
+    // El certificado y su clave tienen que existir y valer.
+    assert!(tls_config(&default.tls_cert, &default.tls_key).is_ok());
+    assert!(tls_config(&dir.0.join("nope.crt"), &default.tls_key).is_err());
+    assert!(tls_config(&default.tls_cert, &default.tls_cert).is_err());
+    assert!(tls_config(&default.tls_key, &default.tls_key).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&default.tls_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

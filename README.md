@@ -76,6 +76,12 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   sin ningún permiso sobre una tabla el error es el de tabla inexistente. La
 >   contraseña se guarda derivada (PBKDF2-HMAC-SHA-512 con sal), y cinco fallos
 >   seguidos bloquean la cuenta quince minutos.
+> - Servidor (`kabid run`): escucha en la red y un cliente de MySQL de verdad se conecta,
+>   con TLS 1.2 o 1.3 y un certificado que `kabid init` genera. Sale escuchando solo en
+>   `127.0.0.1`. Límites de conexiones (también de las que aún no se han autenticado),
+>   tiempo máximo para autenticarse, para esperar un bloqueo y de inactividad
+>   (`wait_timeout`), y parada ordenada con `Ctrl-C` o `SIGTERM`. Se configura en
+>   `kabid.conf`, donde una clave desconocida es un error.
 > - Nodo en disco (`kabid init`): un directorio con los datos cifrados y, aparte, la
 >   clave maestra, solo legible por su dueño. `root` sale de la inicialización con
 >   contraseña. Dos servidores no abren el mismo directorio, y sin la clave no arranca.
@@ -83,7 +89,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   `caching_sha2_password` (la contraseña solo viaja por un canal seguro; después basta
 >   la respuesta a un reto) y las órdenes `COM_QUERY`, `COM_STMT_PREPARE`,
 >   `COM_STMT_EXECUTE` y las de sesión. Es una máquina de estados sin E/S: los sockets y
->   TLS llegan con el servidor.
+>   TLS los pone el servidor.
 > - Mensajes del protocolo de cliente de MySQL (`kabi-wire`): paquetes, saludo,
 >   respuestas `OK`, `ERR` y `EOF`, definiciones de columna, filas de texto y binarias, y
 >   las órdenes (`COM_QUERY`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`...). Aún sin
@@ -128,7 +134,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
 | `kabi-client` | Driver Rust y API de administración del clúster |
-| `kabi-server` | El nodo en disco, la conexión de un cliente y el binario `kabid` |
+| `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red y el binario `kabid` |
 | `kabi-tests` | Compatibilidad, Jepsen/Elle y benchmarks |
 
 ## Compilar
@@ -136,6 +142,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 ```bash
 cargo build                 # todo el workspace
 cargo run -p kabi-server -- init --dir ./nodo   # inicializa un nodo (kabid)
+cargo run -p kabi-server -- run --dir ./nodo    # lo arranca: escucha en 127.0.0.1:3306
 cargo test                  # pruebas
 cargo clippy --all-targets  # lints
 ```
@@ -360,6 +367,10 @@ La conexión (`kabi-server`) se prueba con muchas conexiones contra el mismo mot
 cargo test -p kabi-server --test conn_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim
 ```
+
+El servidor se prueba con sockets de verdad (`cargo test -p kabi-server --test server`) y,
+a mano, contra un cliente real de MySQL: `crates/kabi-server/tests/compat/pymysql_check.py`
+usa PyMySQL contra un `kabid run` recién arrancado.
 
 ## Licencia
 
