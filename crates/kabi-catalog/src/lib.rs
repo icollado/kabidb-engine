@@ -33,10 +33,10 @@ mod dialect;
 pub mod export;
 
 pub use db::{
-    AUTO_CHUNK, BinEntry, Bucket, CATALOG_ROOT, CheckSpec, ColumnSpec, ColumnStats, Database,
-    DbError, ForeignKeySpec, IndexSpec, MAX_CHECK_DEPTH, MAX_FK_DEPTH, PurgeKind, PurgeReport,
-    PurgeState, PurgeStatus, Result, Rows, STATS_BUCKETS, STATS_PREFIX, TableSpec, TableStats,
-    Validate, VerifyReport, stats_key,
+    AUTO_ANALYZE_MAX_ROWS, AUTO_ANALYZE_MIN, AUTO_CHUNK, BinEntry, Bucket, CATALOG_ROOT, CheckSpec,
+    ColumnSpec, ColumnStats, Database, DbError, ForeignKeySpec, IndexSpec, MAX_CHECK_DEPTH,
+    MAX_FK_DEPTH, PurgeKind, PurgeReport, PurgeState, PurgeStatus, Result, Rows, STATS_BUCKETS,
+    STATS_PREFIX, TableSpec, TableStats, Validate, VerifyReport, stats_key,
 };
 pub use db::{Account, Level, LoginState, MAX_HOST, MAX_USER, Password, Who, privs};
 pub use def::{Check, Column, FkAction, ForeignKey, Index, ObjectId, Referrer, TableDef};

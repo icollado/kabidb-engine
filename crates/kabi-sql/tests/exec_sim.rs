@@ -301,6 +301,7 @@ struct Totals {
     indexes: u64,
     queries: u64,
     analyzes: u64,
+    auto_analyzes: u64,
     plans: u64,
     prepared: u64,
     catalog: u64,
@@ -320,6 +321,7 @@ impl Totals {
         self.indexes += o.indexes;
         self.queries += o.queries;
         self.analyzes += o.analyzes;
+        self.auto_analyzes += o.auto_analyzes;
         self.plans += o.plans;
         self.prepared += o.prepared;
         self.catalog += o.catalog;
@@ -1141,6 +1143,22 @@ impl Sim {
         self.engine.as_mut().expect("motor").close(other);
     }
 
+    /// El servidor recalcula solo las estadísticas, entre dos sentencias cualesquiera y
+    /// con la transacción de la sesión abierta o no: nunca falla ni espera, y los
+    /// resultados no pueden cambiar.
+    fn background(&mut self) {
+        let min = self.rng.below(4);
+        let max = self.pick(&[0, 3, 1000]);
+        let db = self.engine.as_mut().expect("motor").database();
+        for _ in 0..3 {
+            match db.auto_analyze(min, max) {
+                Ok(Some(_)) => self.totals.auto_analyzes += 1,
+                Ok(None) => break,
+                Err(e) => panic!("estadísticas automáticas: {e}"),
+            }
+        }
+    }
+
     /// `ANALYZE TABLE`: desde aquí el optimizador decide con estadísticas, que se
     /// quedan viejas con las escrituras siguientes. Los resultados no pueden cambiar.
     fn analyze(&mut self) {
@@ -1385,7 +1403,8 @@ impl Sim {
 
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
-            match self.rng.below(132) {
+            match self.rng.below(135) {
+                132..=134 => self.background(),
                 126..=128 => self.grant(),
                 129..=131 => self.as_other(),
                 124..=125 => self.catalog(),
@@ -1490,7 +1509,9 @@ fn exec_sim() {
     if seeds.len() >= 32 {
         assert!(total.selects > 0 && total.rows > 0 && total.writes > 0);
         assert!(total.duplicates > 0 && total.reopens > 0 && total.indexes > 0);
-        assert!(total.queries > 0 && total.analyzes > 0 && total.plans > 0);
+        assert!(
+            total.queries > 0 && total.analyzes > 0 && total.auto_analyzes > 0 && total.plans > 0
+        );
         assert!(total.grants > 0 && total.allowed > 0 && total.denied > 0);
         assert!(total.prepared > 0 && total.catalog > 0);
     }

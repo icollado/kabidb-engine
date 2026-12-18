@@ -6,5 +6,6 @@
 //! - [`server`]: la escucha TCP, TLS y el bucle que atiende las conexiones.
 
 pub mod conn;
+pub mod maintenance;
 pub mod node;
 pub mod server;

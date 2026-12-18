@@ -513,6 +513,40 @@ fn configuration_file() {
     let c = Config::load(&dir.0).unwrap();
     assert_eq!(c.listen.to_string(), "0.0.0.0:4000");
     assert_eq!((c.memory, c.max_connections), (64 << 20, 10));
+    // Las tareas de fondo: por defecto, y cambiadas.
+    assert_eq!(c.maintenance, default.maintenance);
+    fs::write(
+        &conf,
+        "checkpoint_seconds = 5\nretention_hours = 48\nauto_analyze = off\n",
+    )
+    .unwrap();
+    let m = Config::load(&dir.0).unwrap().maintenance;
+    assert_eq!(
+        (m.checkpoint_every, m.retention, m.auto_analyze),
+        (5000, 48 * 3_600_000, false)
+    );
+    assert_eq!((m.purge_every, m.analyze_every), (60_000, 10_000));
+    fs::write(
+        &conf,
+        "auto_analyze = on\ncheckpoint_seconds = 3600\nretention_hours = 8760\n",
+    )
+    .unwrap();
+    let m = Config::load(&dir.0).unwrap().maintenance;
+    assert_eq!(
+        (m.checkpoint_every, m.retention, m.auto_analyze),
+        (3_600_000, 8760 * 3_600_000, true)
+    );
+    for bad in [
+        "checkpoint_seconds = 0",
+        "checkpoint_seconds = 3601",
+        "retention_hours = 0",
+        "retention_hours = 8761",
+        "auto_analyze = 1",
+        "auto_analyze = ",
+    ] {
+        fs::write(&conf, bad).unwrap();
+        assert!(Config::load(&dir.0).is_err(), "{bad}");
+    }
     assert_eq!(c.tls_cert, PathBuf::from("/etc/x.crt"));
     // Un fichero de certificado sin ningún certificado no vale.
     let empty = dir.0.join("vacio.crt");
@@ -549,4 +583,33 @@ fn configuration_file() {
         let mode = fs::metadata(&default.tls_key).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+#[test]
+fn background_tasks_run_while_serving() {
+    let (_dir, s) = server(|c| {
+        c.maintenance.analyze_every = 100;
+        c.maintenance.checkpoint_every = 100;
+        c.maintenance.purge_every = 100;
+    });
+    let mut a = root(&s);
+    a.ok("create database app");
+    a.ok("create table app.t (id int auto_increment primary key, n int)");
+    let rows = "select table_rows from information_schema.tables where table_name = 't'";
+    let before = a.one(rows);
+    let values = vec!["(1)"; 300].join(",");
+    a.ok(&format!("insert into app.t (n) values {values}"));
+    a.ok(&format!("insert into app.t (n) values {values}"));
+    // Nadie pide un `ANALYZE`: las estadísticas llegan solas.
+    thread::sleep(Duration::from_millis(800));
+    assert_ne!(before, "600");
+    assert_eq!(a.one(rows), "600");
+    // Con una transacción abierta y sus bloqueos, las tareas siguen sin estorbar.
+    a.ok("begin");
+    a.ok("update app.t set n = 2");
+    thread::sleep(Duration::from_millis(500));
+    a.ok("commit");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(a.one("select count(*) from app.t where n = 2"), "600");
+    assert_eq!(a.one(rows), "600");
 }

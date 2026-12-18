@@ -35,7 +35,10 @@ mod fk;
 mod stats;
 pub use acl::{Account, Level, LoginState, MAX_HOST, MAX_USER, Password, Who, privs};
 use fk::child_index;
-pub use stats::{Bucket, ColumnStats, STATS_BUCKETS, STATS_PREFIX, TableStats, stats_key};
+pub use stats::{
+    AUTO_ANALYZE_MAX_ROWS, AUTO_ANALYZE_MIN, Bucket, ColumnStats, STATS_BUCKETS, STATS_PREFIX,
+    TableStats, stats_key,
+};
 
 /// Raíz del árbol del catálogo: la tercera página fija, tras las del gestor de
 /// transacciones (como el `bootstrap$` de Oracle o la página de arranque de SQL Server).
@@ -786,6 +789,12 @@ pub struct Database<D> {
     auto: BTreeMap<ObjectId, (u64, u64)>,
     /// Las escrituras comprueban las claves foráneas (`foreign_key_checks`).
     fk_checks: bool,
+    /// Filas insertadas, cambiadas o borradas en cada tabla desde su último `ANALYZE`
+    /// (o desde que se abrió la base de datos). En memoria y sin transacción: solo
+    /// decide cuándo recalcular las estadísticas.
+    mods: BTreeMap<ObjectId, u64>,
+    /// Tablas demasiado grandes para recalcular solas sus estadísticas.
+    too_big: BTreeSet<ObjectId>,
 }
 
 fn auto_key(id: ObjectId) -> Vec<u8> {
@@ -963,6 +972,8 @@ impl<D: Disk> Database<D> {
             savepoints: BTreeMap::new(),
             auto: BTreeMap::new(),
             fk_checks: true,
+            mods: BTreeMap::new(),
+            too_big: BTreeSet::new(),
         }
     }
 
@@ -2011,6 +2022,8 @@ impl<D: Disk> Database<D> {
             self.tm.delete(txn, CATALOG_ROOT, &ak)?;
         }
         self.auto.remove(&d.id);
+        self.mods.remove(&d.id);
+        self.too_big.remove(&d.id);
         self.drop_stats(txn, d.id)?;
         let keys = self.table_keys(d)?;
         for i in std::iter::once(&d.primary).chain(&d.secondary) {
@@ -2837,17 +2850,28 @@ impl<D: Disk> Database<D> {
         for (root, k) in entries {
             self.tm.put(txn, root, &k, &pk)?;
         }
+        self.touch(d.id);
         Ok(pk)
+    }
+
+    /// Apunta un cambio de fila en la tabla.
+    fn touch(&mut self, id: ObjectId) {
+        let n = self.mods.entry(id).or_insert(0);
+        *n = n.saturating_add(1);
     }
 
     /// `DELETE` de la fila con esa clave primaria codificada. Devuelve si existía. Si la
     /// tabla tiene hijas, sus acciones van en la misma sentencia atómica.
     pub fn delete(&mut self, txn: TxnId, d: &TableDef, pk: &[u8]) -> Result<bool> {
-        if d.referenced_by.is_empty() {
+        let deleted = if d.referenced_by.is_empty() {
             self.delete_at(txn, d, pk, 0)
         } else {
             self.statement(txn, |db| db.delete_at(txn, d, pk, 0))
+        }?;
+        if deleted {
+            self.touch(d.id);
         }
+        Ok(deleted)
     }
 
     fn delete_at(&mut self, txn: TxnId, d: &TableDef, pk: &[u8], depth: usize) -> Result<bool> {
@@ -2883,11 +2907,15 @@ impl<D: Disk> Database<D> {
         pk: &[u8],
         row_vals: &[Value],
     ) -> Result<Option<Vec<u8>>> {
-        if d.referenced_by.is_empty() {
+        let updated = if d.referenced_by.is_empty() {
             self.update_at(txn, d, pk, row_vals, 0)
         } else {
             self.statement(txn, |db| db.update_at(txn, d, pk, row_vals, 0))
+        }?;
+        if updated.is_some() {
+            self.touch(d.id);
         }
+        Ok(updated)
     }
 
     fn update_at(

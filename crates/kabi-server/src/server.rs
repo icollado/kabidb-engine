@@ -9,6 +9,7 @@
 //! entran en TLS y lo que sale en claro va a la conexión ([`crate::conn`]).
 
 use crate::conn::{Connection, Step};
+use crate::maintenance::{Maintenance, Settings};
 use crate::node::{DEFAULT_MEMORY, Node, NodeError, now_ms};
 use kabi_storage::Entropy;
 use kabi_wire::packet::write_message;
@@ -45,6 +46,8 @@ pub struct Config {
     pub handshake_timeout: Duration,
     /// Tiempo que una sentencia espera un bloqueo.
     pub lock_wait_timeout: Duration,
+    /// Las tareas de fondo: cada cuánto y con qué retención.
+    pub maintenance: Settings,
 }
 
 impl Config {
@@ -60,6 +63,7 @@ impl Config {
             tls_key: dir.join("tls").join("server.key"),
             handshake_timeout: Duration::from_secs(10),
             lock_wait_timeout: Duration::from_secs(50),
+            maintenance: Settings::default(),
         }
     }
 
@@ -88,6 +92,10 @@ impl Config {
                 Ok(v) if v >= min => Ok(v),
                 _ => Err(bad(&format!("{key} necesita un número de al menos {min}"))),
             };
+            let between = |min: u64, max: u64| match value.parse::<u64>() {
+                Ok(v) if (min..=max).contains(&v) => Ok(v),
+                _ => Err(bad(&format!("{key} necesita un número de {min} a {max}"))),
+            };
             let file = |v: &str| match Path::new(v).is_absolute() {
                 true => PathBuf::from(v),
                 false => dir.join(v),
@@ -102,6 +110,15 @@ impl Config {
                 "max_connections" => c.max_connections = number(1)?,
                 "tls_cert" => c.tls_cert = file(value),
                 "tls_key" => c.tls_key = file(value),
+                "checkpoint_seconds" => c.maintenance.checkpoint_every = between(1, 3600)? * 1000,
+                "retention_hours" => c.maintenance.retention = between(1, 8760)? * 3_600_000,
+                "auto_analyze" => {
+                    c.maintenance.auto_analyze = match value {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad("auto_analyze necesita on u off")),
+                    }
+                }
                 _ => return Err(bad(&format!("clave desconocida: {key}"))),
             }
         }
@@ -216,6 +233,8 @@ pub struct Server {
     sender: Sender<Event>,
     stop: Arc<AtomicBool>,
     next_id: u64,
+    started: Instant,
+    maintenance: Maintenance,
 }
 
 impl fmt::Debug for Server {
@@ -299,6 +318,8 @@ impl Server {
             }
         });
         Ok(Server {
+            started: Instant::now(),
+            maintenance: Maintenance::new(config.maintenance, 0),
             node,
             config,
             tls,
@@ -341,6 +362,13 @@ impl Server {
             }
             self.node.engine.set_now(now_ms());
             self.tick();
+            // Las tareas de fondo, entre sentencias. Lo que suelten (bloqueos de una
+            // purga, por ejemplo) puede dejar pasar a quien esperaba.
+            let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log = self.maintenance.run(&mut self.node.engine, now, now_ms());
+            for line in log {
+                eprintln!("kabid: {line}");
+            }
         }
         let ids: Vec<u64> = self.clients.keys().copied().collect();
         for id in ids {

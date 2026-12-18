@@ -82,6 +82,11 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   tiempo máximo para autenticarse, para esperar un bloqueo y de inactividad
 >   (`wait_timeout`), y parada ordenada con `Ctrl-C` o `SIGTERM`. Se configura en
 >   `kabid.conf`, donde una clave desconocida es un error.
+> - Tareas de fondo: el servidor hace solo un checkpoint cada minuto (si se ha escrito
+>   algo), purga las versiones viejas y la papelera pasadas 24 horas, y recalcula las
+>   estadísticas de una tabla cuando cambia la décima parte de sus filas (500 como
+>   mínimo; las de más de 200.000 filas esperan a un `ANALYZE TABLE`). Se ajusta con
+>   `checkpoint_seconds`, `retention_hours` y `auto_analyze` en `kabid.conf`.
 > - Nodo en disco (`kabid init`): un directorio con los datos cifrados y, aparte, la
 >   clave maestra, solo legible por su dueño. `root` sale de la inicialización con
 >   contraseña. Dos servidores no abren el mismo directorio, y sin la clave no arranca.
@@ -134,7 +139,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
 | `kabi-client` | Driver Rust y API de administración del clúster |
-| `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red y el binario `kabid` |
+| `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red, las tareas de fondo y el binario `kabid` |
 | `kabi-tests` | Compatibilidad, Jepsen/Elle y benchmarks |
 
 ## Compilar

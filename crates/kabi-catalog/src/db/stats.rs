@@ -6,10 +6,10 @@
 //! de la columna, y una estimación no necesita más. Contienen datos reales, así que se
 //! guardan en el catálogo, cifradas como todo lo demás.
 
-use super::{CATALOG_ROOT, Database, Result, Rows, corrupt};
+use super::{CATALOG_ROOT, Database, DbError, LockMode, Result, Rows, corrupt};
 use crate::def::{ObjectId, TableDef};
 use kabi_env::Disk;
-use kabi_txn::TxnId;
+use kabi_txn::{TxnError, TxnId};
 use kabi_types::{ColumnType, Value, key};
 
 /// Estadísticas de una tabla: `H` + identificador. (`T` es el prefijo de las
@@ -20,6 +20,12 @@ pub const STATS_BUCKETS: usize = 64;
 /// Bytes que se guardan del límite de un cubo.
 pub const STATS_PREFIX: usize = 32;
 const VERSION: u8 = 1;
+/// Cambios de fila a partir de los cuales una tabla recalcula sola sus estadísticas, si
+/// además son al menos la décima parte de sus filas.
+pub const AUTO_ANALYZE_MIN: u64 = 500;
+/// Filas hasta las que una tabla recalcula sola sus estadísticas: leerla entera para
+/// el motor, así que las mayores esperan a un `ANALYZE TABLE`.
+pub const AUTO_ANALYZE_MAX_ROWS: usize = 200_000;
 
 /// Cubo de un histograma: los valores mayores que el límite del anterior y hasta el suyo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,10 +279,84 @@ impl<D: Disk> Database<D> {
     /// guarda dentro de la transacción.
     pub fn analyze(&mut self, txn: TxnId, d: &TableDef) -> Result<TableStats> {
         let rows = self.scan(txn, d, &[], &[], usize::MAX)?;
-        let stats = TableStats::compute(d, &rows)?;
+        self.save_stats(txn, d, &rows)
+    }
+
+    fn save_stats(&mut self, txn: TxnId, d: &TableDef, rows: &Rows) -> Result<TableStats> {
+        let stats = TableStats::compute(d, rows)?;
         self.tm
             .put(txn, CATALOG_ROOT, &record_key(d.id), &encode(&stats))?;
+        self.mods.remove(&d.id);
+        self.too_big.remove(&d.id);
         Ok(stats)
+    }
+
+    /// Cambios de fila apuntados en la tabla desde su último `ANALYZE`.
+    pub fn modifications(&self, id: ObjectId) -> u64 {
+        self.mods.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Recalcula las estadísticas de una tabla, como mucho: la que más ha cambiado de
+    /// las que lo necesitan (cambios por al menos `min_changes` filas, que en el servidor
+    /// son [`AUTO_ANALYZE_MIN`], y la décima parte de las que tenía). Devuelve su esquema y su nombre. Va en una transacción
+    /// propia y no espera: una tabla con un DDL en curso queda para otra vez. Una tabla
+    /// de más de `max_rows` filas no se lee entera: queda para un `ANALYZE TABLE`.
+    pub fn auto_analyze(
+        &mut self,
+        min_changes: u64,
+        max_rows: usize,
+    ) -> Result<Option<(String, String)>> {
+        let mut due: Vec<(u64, ObjectId)> = self
+            .mods
+            .iter()
+            .filter(|(id, n)| **n >= min_changes && !self.too_big.contains(id))
+            .map(|(id, n)| (*n, *id))
+            .collect();
+        due.sort_by(|a, b| b.cmp(a));
+        for (changed, id) in due {
+            let txn = self.tm.begin()?;
+            match self.auto_analyze_one(txn, id, changed, max_rows) {
+                Ok(Some(name)) => {
+                    self.commit(txn)?;
+                    return Ok(Some(name));
+                }
+                Ok(None) | Err(DbError::Txn(TxnError::Wait(_))) => self.rollback(txn)?,
+                Err(e) => {
+                    if self.tm.read_ts(txn).is_some() {
+                        let _ = self.rollback(txn);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn auto_analyze_one(
+        &mut self,
+        txn: TxnId,
+        id: ObjectId,
+        changed: u64,
+        max_rows: usize,
+    ) -> Result<Option<(String, String)>> {
+        self.lock_meta(txn, id, LockMode::Shared)?;
+        let Some(d) = self.load(txn, id)? else {
+            // Ya no existe (su creación se deshizo, por ejemplo).
+            self.mods.remove(&id);
+            return Ok(None);
+        };
+        if let Some(old) = self.table_stats(txn, &d)?
+            && changed < old.rows / 10
+        {
+            return Ok(None);
+        }
+        let rows = self.scan(txn, &d, &[], &[], max_rows.saturating_add(1))?;
+        if rows.len() > max_rows {
+            self.too_big.insert(id);
+            return Ok(None);
+        }
+        self.save_stats(txn, &d, &rows)?;
+        Ok(Some((d.schema.clone(), d.name.clone())))
     }
 
     /// Estadísticas de la tabla que ve `txn`, si se ha analizado.

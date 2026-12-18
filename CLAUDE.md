@@ -130,6 +130,12 @@ de `kabi-env`.
   escucha). Una clave desconocida en `kabid.conf` es un error, no se ignora. Todo límite
   nuevo se comprueba en el hilo del motor. Un cambio aquí: las pruebas de `server` y, si
   toca el protocolo, `tests/compat/pymysql_check.py` contra un `kabid run`.
+- Las tareas de fondo (`kabi-server/src/maintenance.rs`) corren en el hilo del motor,
+  entre sentencias, y no tienen reloj propio: el servidor les dice la hora, y las pruebas
+  también. Una tarea nueva va ahí, nunca en un hilo aparte. No esperan bloqueos (lo que
+  no se puede hacer ahora queda para la siguiente vuelta) y un fallo suyo no para el
+  servidor. `Database::auto_analyze` lee la tabla entera con el motor parado para los
+  demás: por eso tiene un tope de filas.
 - El nodo en disco (`kabi-server/src/node.rs`): nunca se inicializa sobre un directorio
   con algo dentro, la clave maestra se crea ya con permisos de solo su dueño y no se
   abre si otros la pueden leer, y el directorio se bloquea mientras hay un servidor. La

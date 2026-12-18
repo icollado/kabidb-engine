@@ -50,6 +50,17 @@ const CONF: &str = "\
 # emitido por su autoridad.
 # tls_cert = tls/server.crt
 # tls_key = tls/server.key
+
+# Segundos entre checkpoints (de 1 a 3600). Tras una caída se repasa, como mucho, lo
+# escrito desde el último.
+# checkpoint_seconds = 60
+
+# Horas que se conservan las versiones viejas de las filas y las tablas borradas (de 1
+# a 8760): durante ese tiempo se puede leer el pasado y recuperar una tabla.
+# retention_hours = 24
+
+# Recalcular solas las estadísticas de las tablas que cambian (on u off).
+# auto_analyze = on
 ";
 
 /// Por qué no se pudo inicializar o abrir un nodo.

@@ -1291,7 +1291,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// LSN que llevará la próxima mini-transacción (dentro de un grupo, la del grupo).
-    pub(crate) fn next_lsn(&self) -> Lsn {
+    pub fn next_lsn(&self) -> Lsn {
         self.wal.next_lsn()
     }
 
