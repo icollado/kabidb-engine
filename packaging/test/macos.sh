@@ -31,7 +31,8 @@ sh packaging/macos/postinstall
 
 echo "== Se inicializa el nodo con el usuario del servicio"
 PW="clave de prueba $(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-PWFILE=$(mktemp)
+# En /tmp: la carpeta temporal de root no la puede atravesar otro usuario.
+PWFILE=$(mktemp /tmp/kabi-pw.XXXXXX)
 printf '%s\n' "$PW" >"$PWFILE"
 chown _kabidb "$PWFILE"
 cd /
