@@ -75,7 +75,7 @@ pub enum NodeError {
     /// Otro servidor tiene abierto el directorio.
     Locked(PathBuf),
     /// La clave maestra no vale: falta, no mide lo que debe o la pueden leer otros.
-    Key(PathBuf, &'static str),
+    Key(PathBuf, String),
     /// La contraseña de `root` no vale.
     Password(String),
     /// El almacén o el catálogo no se abren (también con una clave que no es la suya).
@@ -157,7 +157,7 @@ fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
     let mut f = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(NodeError::Key(path, "no existe"));
+            return Err(NodeError::Key(path, "no existe".to_string()));
         }
         Err(e) => return Err(NodeError::Io(path, e)),
     };
@@ -168,7 +168,7 @@ fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
         if mode & 0o077 != 0 {
             return Err(NodeError::Key(
                 path,
-                "la pueden leer otros usuarios (chmod 600)",
+                "la pueden leer otros usuarios (chmod 600)".to_string(),
             ));
         }
     }
@@ -181,7 +181,7 @@ fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
     bytes
         .as_slice()
         .try_into()
-        .map_err(|_| NodeError::Key(path, "no mide 32 bytes"))
+        .map_err(|_| NodeError::Key(path, "no mide 32 bytes".to_string()))
 }
 
 /// Un nodo abierto.

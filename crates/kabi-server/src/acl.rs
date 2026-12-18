@@ -87,15 +87,24 @@ pub fn parse(sddl: &str) -> Result<Vec<Ace>, &'static str> {
     Ok(aces)
 }
 
+/// `true` si `sid`, tal como lo escribe SDDL, es la cuenta `owner`. SDDL escribe la
+/// cuenta de administrador que trae Windows (la que termina en `-500`) como `LA`.
+fn is_owner(sid: &str, owner: &str) -> bool {
+    sid == owner || (sid == "LA" && owner.starts_with("S-1-5-21-") && owner.ends_with("-500"))
+}
+
 /// `Ok` si, según ese SDDL, solo pueden entrar `owner`, `SYSTEM` y los
-/// administradores.
-pub fn private(sddl: &str, owner: &str) -> Result<(), &'static str> {
+/// administradores. El error dice quién sobra.
+pub fn private(sddl: &str, owner: &str) -> Result<(), String> {
     let aces = parse(sddl)?;
-    let known = |sid: &str| sid == owner || sid == SYSTEM || sid == ADMINS;
-    if aces.iter().any(|a| a.allow && !known(&a.sid)) {
-        return Err("la pueden leer otros usuarios (icacls /inheritance:r)");
+    let known = |sid: &str| is_owner(sid, owner) || sid == SYSTEM || sid == ADMINS;
+    match aces.iter().find(|a| a.allow && !known(&a.sid)) {
+        Some(extra) => Err(format!(
+            "la pueden leer otros usuarios: {} (icacls /inheritance:r)",
+            extra.sid
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// El SDDL de lo que guarda `icacls /save`: texto en UTF-16, con el nombre del fichero
@@ -179,7 +188,7 @@ mod system {
 
     /// Comprueba que `path` solo lo pueden leer su dueño, `SYSTEM` y los
     /// administradores. El `Err` de dentro dice por qué no.
-    pub fn check(path: &Path) -> io::Result<Result<(), &'static str>> {
+    pub fn check(path: &Path) -> io::Result<Result<(), String>> {
         let me = current_sid()?;
         let saved = path.with_extension("acl");
         let _ = std::fs::remove_file(&saved);
@@ -195,7 +204,7 @@ mod system {
         }
         Ok(match saved_sddl(&bytes?) {
             Some(sddl) => private(&sddl, &me),
-            None => Err("no se pudo leer su lista de control de acceso"),
+            None => Err("no se pudo leer su lista de control de acceso".to_string()),
         })
     }
 }
@@ -289,8 +298,17 @@ mod tests {
         ] {
             let open = format!("{good}(A;;FR;;;{who})");
             let e = private(&open, ME).unwrap_err();
-            assert!(e.contains("otros usuarios"), "{who}: {e}");
+            assert!(
+                e.contains("otros usuarios") && e.contains(who),
+                "{who}: {e}"
+            );
         }
+        // SDDL llama `LA` a la cuenta de administrador que trae Windows.
+        let admin = "S-1-5-21-1004336348-1177238915-682003330-500";
+        assert_eq!(private("D:(A;;FA;;;LA)(A;;FA;;;SY)", admin), Ok(()));
+        assert!(private("D:(A;;FA;;;LA)", ME).is_err());
+        assert!(private("D:(A;;FA;;;LA)", "S-1-5-32-500").is_err());
+        assert!(private("D:(A;;FA;;;LG)", admin).is_err());
         // Lo que no se entiende no es privado.
         assert!(private("O:BAG:BA", ME).is_err());
         assert!(private("", ME).is_err());
