@@ -172,6 +172,12 @@ mod system {
     /// dentro de un directorio hereda esa misma lista.
     pub fn restrict(path: &Path, dir: bool) -> io::Result<()> {
         let me = current_sid()?;
+        // Primero se borra lo que la lista tuviera de suyo: `/grant:r` solo cambia las
+        // entradas de las cuentas que nombra y dejaría las de otras.
+        let out = tool("icacls.exe").arg(path).arg("/reset").output()?;
+        if !out.status.success() {
+            return Err(failed("icacls", &out.stdout));
+        }
         let rights = if dir { "(OI)(CI)F" } else { "F" };
         let grant = |sid: &str| format!("*{sid}:{rights}");
         let out = tool("icacls.exe")
