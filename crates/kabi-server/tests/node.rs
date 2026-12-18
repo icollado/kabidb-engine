@@ -228,6 +228,38 @@ fn the_master_key_is_required() {
         }
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     }
+    // En Windows manda la lista de control de acceso: si deja leer a todos, no arranca.
+    #[cfg(windows)]
+    {
+        use kabi_server::acl;
+        use std::process::Command;
+        fs::write(&key, &good).unwrap();
+        assert_eq!(acl::check(&key).unwrap(), Ok(()));
+        assert_eq!(acl::check(&dir.0.join("keys")).unwrap(), Ok(()));
+        let icacls = |args: &[&str]| {
+            let out = Command::new("icacls.exe")
+                .arg(&key)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        };
+        // `S-1-1-0` es «todos» y `S-1-5-32-545`, los usuarios de la máquina.
+        for who in ["*S-1-1-0:R", "*S-1-5-32-545:F"] {
+            icacls(&["/grant", who]);
+            assert!(acl::check(&key).unwrap().is_err(), "{who}");
+            assert!(
+                matches!(Node::open(&dir.0, MIN_MEMORY), Err(NodeError::Key(_, _))),
+                "{who}"
+            );
+            acl::restrict(&key, false).unwrap();
+            assert_eq!(acl::check(&key).unwrap(), Ok(()));
+        }
+    }
     fs::write(&key, &good).unwrap();
     // Con la suya, sí; y un fallo al abrir no dejó el directorio bloqueado.
     let mut node = Node::open(&dir.0, MIN_MEMORY).unwrap();

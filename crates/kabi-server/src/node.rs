@@ -124,6 +124,8 @@ fn private_dir(path: &Path) -> Res<()> {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
         )?;
     }
+    #[cfg(windows)]
+    io_at(path, crate::acl::restrict(path, true))?;
     Ok(())
 }
 
@@ -138,7 +140,12 @@ fn private_file(path: &Path, content: &[u8]) -> Res<()> {
     }
     let mut f = io_at(path, options.open(path))?;
     io_at(path, f.write_all(content))?;
-    io_at(path, f.sync_all())
+    io_at(path, f.sync_all())?;
+    // En Windows ya nace con la lista de su carpeta, que es privada; se fija también en
+    // el fichero para que no dependa de ella.
+    #[cfg(windows)]
+    io_at(path, crate::acl::restrict(path, false))?;
+    Ok(())
 }
 
 fn key_path(dir: &Path) -> PathBuf {
@@ -164,6 +171,10 @@ fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
                 "la pueden leer otros usuarios (chmod 600)",
             ));
         }
+    }
+    #[cfg(windows)]
+    if let Err(why) = io_at(&path, crate::acl::check(&path))? {
+        return Err(NodeError::Key(path, why));
     }
     let mut bytes = Vec::new();
     io_at(&path, f.read_to_end(&mut bytes))?;

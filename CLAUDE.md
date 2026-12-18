@@ -151,6 +151,14 @@ de `kabi-env`.
   abre si otros la pueden leer, y el directorio se bloquea mientras hay un servidor. La
   contraseña de `root` no se escribe en ningún fichero ni registro: solo se enseña, una
   vez, la que se genera.
+- En Windows no hay modos de fichero: lo privado se hace con la lista de control de
+  acceso (`kabi-server/src/acl.rs`), con `icacls` y `whoami` por su ruta completa en
+  `System32`, y se lee en SDDL. Todo lo que se añada con `#[cfg(unix)]` para proteger
+  un fichero necesita su pareja `#[cfg(windows)]`. El lector de SDDL trata lo que no
+  entiende como «no es privado».
+- El flujo de CI (`.github/workflows/ci.yml`) prueba en Ubuntu, macOS y Windows. Las
+  acciones de terceros se fijan por commit y el flujo solo tiene permiso de lectura.
+  Un cambio no está hecho hasta que pasa en los tres.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques
   (`AUTO_CHUNK`) en una transacción propia, y al abrir sigue después de lo reservado.
   Nunca debe repetir un valor.

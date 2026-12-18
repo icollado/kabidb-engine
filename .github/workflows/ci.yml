@@ -1,0 +1,55 @@
+name: CI
+
+# Compila y prueba el motor en los tres sistemas en los que se instala. Lo que no se
+# prueba en un sistema no funciona en él.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint:
+    name: Formato y clippy
+    runs-on: ubuntu-24.04
+    steps:
+      # Las acciones se fijan por su commit, no por una etiqueta que puede moverse.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Pruebas (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # aws-lc, la biblioteca criptográfica, se compila con NASM en Windows.
+      - name: NASM (solo Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
+      - name: Pruebas
+        run: cargo test --workspace
+      - name: Clippy en este sistema
+        run: cargo clippy --workspace --all-targets -- -D warnings

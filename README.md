@@ -97,6 +97,8 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - Nodo en disco (`kabid init`): un directorio con los datos cifrados y, aparte, la
 >   clave maestra, solo legible por su dueño. `root` sale de la inicialización con
 >   contraseña. Dos servidores no abren el mismo directorio, y sin la clave no arranca.
+>   En Windows la clave se protege con la lista de control de acceso de su carpeta, y
+>   el servidor tampoco arranca si alguien más la puede leer.
 > - Conexión de un cliente de MySQL (`kabi-server`): saludo, autenticación
 >   `caching_sha2_password` (la contraseña solo viaja por un canal seguro; después basta
 >   la respuesta a un reto) y las órdenes `COM_QUERY`, `COM_STMT_PREPARE`,
@@ -158,6 +160,9 @@ cargo run -p kabi-server -- run --dir ./nodo    # lo arranca: escucha en 127.0.0
 cargo test                  # pruebas
 cargo clippy --all-targets  # lints
 ```
+
+El motor se compila y se prueba en Ubuntu, macOS y Windows en cada cambio
+(`.github/workflows/ci.yml`). En Windows, compilar `aws-lc` necesita NASM.
 
 ## Simulación determinista
 
