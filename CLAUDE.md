@@ -13,7 +13,7 @@ Workspace de Cargo; un crate por capa en `crates/`. Las dependencias bajan de ca
 `kabi-expr` (expresiones) solo depende de `kabi-types`; lo usan `kabi-catalog` (para
 `CHECK`) y `kabi-sql`, que lo reexporta como `kabi_sql::expr`.
 
-`kabi-wire` y `kabi-client` solo dependen de `kabi-types`. `kabi-env` define las interfaces
+`kabi-wire` solo depende de `kabi-types`, y `kabi-client` de esos dos (más `rustls`). `kabi-env` define las interfaces
 de disco, reloj y aleatoriedad; `kabi-sim` y `kabi-runtime` las implementan y solo dependen
 de `kabi-env`.
 
@@ -136,6 +136,16 @@ de `kabi-env`.
   no se puede hacer ahora queda para la siguiente vuelta) y un fallo suyo no para el
   servidor. `Database::auto_analyze` lee la tabla entera con el motor parado para los
   demás: por eso tiene un tope de filas.
+- El driver (`kabi-client`) no se fía del servidor. Sus reglas están al principio de
+  `lib.rs` y cada una tiene su prueba en `tests/rules.rs`: nada se envía antes de TLS
+  salvo el `SSLRequest`; la contraseña solo viaja cifrada y como respuesta a un
+  `FULL_NEEDED`; solo `caching_sha2_password` (un `AuthSwitch` se rechaza siempre);
+  `LOCAL INFILE` no existe; todo lo que llega tiene límite; tras un error que no sea del
+  servidor o de uso la conexión queda rota. No existe un modo «TLS sin verificar»: el
+  verificador que acepta cualquier certificado solo lo usa `probe`, que no envía
+  credenciales. El protocolo (`client.rs`) es genérico sobre `Transport` para que la
+  simulación lo enfrente a la `Connection` del servidor: nada de sockets ahí. Una
+  capacidad nueva del protocolo se anuncia solo si el driver la implementa entera.
 - El nodo en disco (`kabi-server/src/node.rs`): nunca se inicializa sobre un directorio
   con algo dentro, la clave maestra se crea ya con permisos de solo su dueño y no se
   abre si otros la pueden leer, y el directorio se bloquea mientras hay un servidor. La

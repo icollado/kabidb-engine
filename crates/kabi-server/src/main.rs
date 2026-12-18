@@ -1,7 +1,7 @@
 //! Binario del nodo KabiDB (`kabid`).
 
 use kabi_server::node::{self, Node};
-use kabi_server::server::{Config, Server};
+use kabi_server::server::{self, Config, Server};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -15,7 +15,8 @@ kabid: servidor de KabiDB
 
   kabid run --dir <directorio>
       Arranca el servidor sobre un nodo inicializado. Lee su `kabid.conf`. Se para con
-      Ctrl-C, de forma ordenada.
+      Ctrl-C, de forma ordenada. Enseña la huella de su certificado TLS: es lo que un
+      cliente compara la primera vez que se conecta.
 
   kabid version
 ";
@@ -38,6 +39,9 @@ fn init(args: &[String]) -> Result<(), String> {
     let generated =
         node::init(&PathBuf::from(&dir), password.as_deref()).map_err(|e| e.to_string())?;
     println!("Nodo inicializado en {dir}");
+    let cert = Config::default_for(&PathBuf::from(&dir)).tls_cert;
+    let print = server::fingerprint(&cert).map_err(|e| e.to_string())?;
+    println!("Huella del certificado TLS: {print}");
     if let Some(p) = generated {
         println!("Contraseña de root@localhost (no se volverá a mostrar): {p}");
     }
@@ -47,11 +51,13 @@ fn init(args: &[String]) -> Result<(), String> {
 fn run(args: &[String]) -> Result<(), String> {
     let dir = PathBuf::from(option(args, "--dir").ok_or("falta --dir <directorio>")?);
     let config = Config::load(&dir)?;
+    let print = server::fingerprint(&config.tls_cert).map_err(|e| e.to_string())?;
     let node = Node::open(&dir, config.memory).map_err(|e| e.to_string())?;
     let server = Server::start(node, config).map_err(|e| e.to_string())?;
     let stop = server.stop_handle();
     ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
     println!("kabid escucha en {}", server.local_addr());
+    println!("Huella del certificado TLS: {print}");
     server.run().map_err(|e| e.to_string())?;
     println!("kabid parado");
     Ok(())

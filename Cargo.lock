@@ -261,8 +261,15 @@ dependencies = [
 name = "kabi-client"
 version = "0.0.1"
 dependencies = [
+ "kabi-catalog",
+ "kabi-server",
+ "kabi-sim",
+ "kabi-sql",
+ "kabi-storage",
  "kabi-types",
  "kabi-wire",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]

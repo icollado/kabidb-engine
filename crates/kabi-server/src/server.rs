@@ -14,6 +14,7 @@ use crate::node::{DEFAULT_MEMORY, Node, NodeError, now_ms};
 use kabi_storage::Entropy;
 use kabi_wire::packet::write_message;
 use kabi_wire::reply::Error;
+use kabi_wire::tls::Fingerprint;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::HashMap;
@@ -198,6 +199,18 @@ pub fn tls_config(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>, 
         .with_single_cert(certs, key_der)
         .map_err(|e| tls(key, e.to_string()))?;
     Ok(Arc::new(config))
+}
+
+/// Huella SHA-256 del certificado del servidor: lo que un cliente compara y fija la
+/// primera vez que se conecta, como la huella de una clave de SSH.
+pub fn fingerprint(cert: &Path) -> Result<Fingerprint, ServerError> {
+    let tls = |e: String| ServerError::Tls(format!("{}: {e}", cert.display()));
+    let first = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| tls(e.to_string()))?
+        .next()
+        .ok_or_else(|| tls("no contiene ningún certificado".to_string()))?
+        .map_err(|e| tls(e.to_string()))?;
+    Ok(Fingerprint::of(&first))
 }
 
 /// Lo que llega al hilo del motor.

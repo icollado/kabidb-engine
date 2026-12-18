@@ -18,6 +18,7 @@ pub mod command;
 pub mod handshake;
 pub mod packet;
 pub mod reply;
+pub mod tls;
 pub mod value;
 
 pub use codec::Malformed;

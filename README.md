@@ -87,6 +87,13 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   estadísticas de una tabla cuando cambia la décima parte de sus filas (500 como
 >   mínimo; las de más de 200.000 filas esperan a un `ANALYZE TABLE`). Se ajusta con
 >   `checkpoint_seconds`, `retention_hours` y `auto_analyze` en `kabid.conf`.
+> - Driver Rust (`kabi-client`): una conexión síncrona, sin hilos, con consultas,
+>   sentencias preparadas y cada valor en su tipo. Exige TLS verificado salvo que se
+>   pida lo contrario, y confía en un certificado raíz o en la huella SHA-256 del
+>   certificado del nodo, que `kabid` enseña al arrancar (como la huella de una clave
+>   de SSH). La contraseña nunca viaja sin cifrar, solo se admite
+>   `caching_sha2_password`, un servidor no puede pedir ficheros del cliente, y un
+>   resultado tiene un límite de memoria.
 > - Nodo en disco (`kabid init`): un directorio con los datos cifrados y, aparte, la
 >   clave maestra, solo legible por su dueño. `root` sale de la inicialización con
 >   contraseña. Dos servidores no abren el mismo directorio, y sin la clave no arranca.
@@ -138,7 +145,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-proc` | Procedimientos almacenados, funciones y triggers |
 | `kabi-agent` | Agente de tareas y planes de mantenimiento |
 | `kabi-wire` | Protocolo de cliente MySQL 8.4 |
-| `kabi-client` | Driver Rust y API de administración del clúster |
+| `kabi-client` | Driver Rust: conexión con TLS verificado, consultas y sentencias preparadas |
 | `kabi-server` | El nodo en disco, la conexión de un cliente, el servidor de red, las tareas de fondo y el binario `kabid` |
 | `kabi-tests` | Compatibilidad, Jepsen/Elle y benchmarks |
 
@@ -376,6 +383,26 @@ KABI_SIM_SEEDS=10000 cargo test --release -p kabi-server --test conn_sim
 El servidor se prueba con sockets de verdad (`cargo test -p kabi-server --test server`) y,
 a mano, contra un cliente real de MySQL: `crates/kabi-server/tests/compat/pymysql_check.py`
 usa PyMySQL contra un `kabid run` recién arrancado.
+
+El driver (`kabi-client`) se prueba sin red contra la conexión de verdad del servidor y
+contra un servidor malicioso:
+
+- con el servidor honrado, los bytes van y vienen en trozos de cualquier tamaño, se
+  entra por el camino que toca (con TLS, sin TLS o no se entra) y cada resultado es el
+  que da el motor directamente, con cada valor en su tipo;
+- al servidor malicioso se le hace responder lo mismo con bytes cambiados, cortados o
+  añadidos: el driver nunca entra en pánico, nunca escribe la contraseña sin cifrar, no
+  escribe nada antes de TLS salvo el `SSLRequest`, no guarda más de lo que su límite
+  permite y no vuelve a usar una conexión rota.
+
+```bash
+cargo test -p kabi-client --test client_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-client --test client_sim
+```
+
+Cada regla de seguridad del driver tiene además su prueba contra un servidor de guion
+(`--test rules`), y el driver entero se prueba contra un `kabid` de verdad en un puerto
+libre (`--test client`).
 
 ## Licencia
 

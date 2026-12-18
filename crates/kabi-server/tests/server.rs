@@ -613,3 +613,41 @@ fn background_tasks_run_while_serving() {
     assert_eq!(a.one("select count(*) from app.t where n = 2"), "600");
     assert_eq!(a.one(rows), "600");
 }
+
+#[test]
+fn the_certificate_has_a_fingerprint() {
+    let dir = Dir::new();
+    kabi_server::server::generate_certificate(&dir.0).unwrap();
+    let cert = dir.0.join("tls/server.crt");
+    let print = kabi_server::server::fingerprint(&cert).unwrap();
+    // Es el SHA-256 del certificado en DER: lo que ve un cliente al conectarse.
+    let der = CertificateDer::pem_file_iter(&cert)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(print, kabi_wire::tls::Fingerprint::of(&der));
+    assert_eq!(print.to_string().len(), 7 + 64);
+    // Otro certificado, otra huella.
+    let other = Dir::new();
+    kabi_server::server::generate_certificate(&other.0).unwrap();
+    let second = kabi_server::server::fingerprint(&other.0.join("tls/server.crt")).unwrap();
+    assert_ne!(print, second);
+    // Con una cadena, la huella es la del primero: el del servidor.
+    let chain = dir.0.join("cadena.crt");
+    let both = fs::read_to_string(&cert).unwrap()
+        + &fs::read_to_string(other.0.join("tls/server.crt")).unwrap();
+    fs::write(&chain, both).unwrap();
+    assert_eq!(kabi_server::server::fingerprint(&chain).unwrap(), print);
+    // Un fichero sin certificado, o que no existe.
+    let empty = dir.0.join("vacio.crt");
+    fs::write(&empty, "nada").unwrap();
+    let e = kabi_server::server::fingerprint(&empty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("ningún certificado") && e.contains("vacio.crt"),
+        "{e}"
+    );
+    assert!(kabi_server::server::fingerprint(&dir.0.join("no.crt")).is_err());
+}
