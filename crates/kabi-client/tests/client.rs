@@ -145,12 +145,16 @@ fn the_server_proves_who_it_is() {
 
     // Un nombre que el certificado no cubre: con raíces no se entra; con la huella
     // sí, porque la huella ya dice qué clave es.
-    let mut o = s.options(s.roots());
-    o.host = "::ffff:127.0.0.1".to_string();
-    let r = Client::connect(&o);
-    assert!(matches!(r, Err(Error::Tls(_))), "{r:?}");
-    o.tls = pinned.clone();
-    assert!(Client::connect(&o).unwrap().is_secure());
+    // Se llega por la forma IPv6 de 127.0.0.1, que Windows no encamina a un puerto IPv4.
+    #[cfg(not(windows))]
+    {
+        let mut o = s.options(s.roots());
+        o.host = "::ffff:127.0.0.1".to_string();
+        let r = Client::connect(&o);
+        assert!(matches!(r, Err(Error::Tls(_))), "{r:?}");
+        o.tls = pinned.clone();
+        assert!(Client::connect(&o).unwrap().is_secure());
+    }
 
     // Contraseña equivocada: lo dice el servidor.
     let mut o = s.options(pinned);
