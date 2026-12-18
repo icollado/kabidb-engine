@@ -50,6 +50,6 @@ jobs:
           choco install nasm --no-progress -y
           Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
       - name: Pruebas
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Clippy en este sistema
         run: cargo clippy --workspace --all-targets -- -D warnings

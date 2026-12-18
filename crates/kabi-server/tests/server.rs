@@ -505,9 +505,17 @@ fn configuration_file() {
     assert_eq!(default.listen.to_string(), "127.0.0.1:3306");
     assert_eq!((default.max_connections, default.memory), (151, 256 << 20));
     let conf = dir.0.join("kabid.conf");
+    // Una ruta completa, como se escribe en cada sistema.
+    let absolute = if cfg!(windows) {
+        r"C:\etc\x.crt"
+    } else {
+        "/etc/x.crt"
+    };
     fs::write(
         &conf,
-        "# comentario\n listen = 0.0.0.0:4000 # abierto\nmemory_mb=64\n\nmax_connections = 10\ntls_cert = /etc/x.crt\ntls_key = mi.key\n",
+        format!(
+            "# comentario\n listen = 0.0.0.0:4000 # abierto\nmemory_mb=64\n\nmax_connections = 10\ntls_cert = {absolute}\ntls_key = mi.key\n"
+        ),
     )
     .unwrap();
     let c = Config::load(&dir.0).unwrap();
@@ -547,7 +555,7 @@ fn configuration_file() {
         fs::write(&conf, bad).unwrap();
         assert!(Config::load(&dir.0).is_err(), "{bad}");
     }
-    assert_eq!(c.tls_cert, PathBuf::from("/etc/x.crt"));
+    assert_eq!(c.tls_cert, PathBuf::from(absolute));
     // Un fichero de certificado sin ningún certificado no vale.
     let empty = dir.0.join("vacio.crt");
     fs::write(&empty, "").unwrap();
