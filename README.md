@@ -180,6 +180,23 @@ contraseña de `root`: mientras no exista, el servicio no arranca.
   nodo solo para ella, `SYSTEM` y los administradores. Su registro es `kabid.log`,
   dentro del nodo.
 
+### Paquetes
+
+Cada sistema tiene su paquete, que instala `kabid` y su servicio pero no inicializa el
+nodo:
+
+| Sistema | Paquete | Después de instalar |
+| --- | --- | --- |
+| Ubuntu 22.04 o posterior | `kabidb_X.Y.Z_amd64.deb` | `sudo -u kabidb kabid init --dir /var/lib/kabidb` y `sudo systemctl enable --now kabid` |
+| macOS | `kabidb-X.Y.Z-macos-arm64.pkg` | `sudo -u _kabidb /usr/local/bin/kabid init --dir /usr/local/var/kabidb` y `sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist` |
+| Windows | `kabidb-X.Y.Z-windows-x64.msi` | como administrador, `kabid init --dir C:\ProgramData\KabiDB` y `kabid service install --dir C:\ProgramData\KabiDB` |
+
+Desinstalar para el servicio y quita el programa. Los datos del nodo no se borran nunca.
+
+Los paquetes se construyen con `packaging/build/` y salen de GitHub Actions al publicar
+una etiqueta `vX.Y.Z` (`.github/workflows/release.yml`), en un borrador de versión con
+sus sumas SHA-256 y su certificado de procedencia. Aún no están firmados.
+
 Para comprobar una instalación, con la huella que enseña `kabid` al arrancar:
 
 ```bash

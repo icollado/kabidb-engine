@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Instalador de KabiDB para Windows (WiX 3). Copia kabid.exe y lo pone en el PATH.
+  No inicializa el nodo ni registra el servicio: eso lo hace quien administra, con
+  "kabid init" y "kabid service install", para ver la contraseña de root.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="KabiDB" Language="3082" Codepage="1252" Version="$(var.Version)"
+           Manufacturer="KabiDB" UpgradeCode="06B48245-3303-4414-BB21-B3757D7BDFC4">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Description="KabiDB, servidor de base de datos" />
+    <MajorUpgrade DowngradeErrorMessage="Ya hay instalada una versión más nueva de KabiDB." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="KabiDB">
+          <Component Id="Kabid" Guid="6031773D-1231-45EE-955E-2B9A6DE9DAE9" Win64="yes">
+            <File Id="KabidExe" Source="$(var.Bin)\kabid.exe" KeyPath="yes" />
+            <Environment Id="KabidPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last"
+                         Action="set" System="yes" Permanent="no" />
+            <!-- Al actualizar o desinstalar, el servicio se para antes de tocar el ejecutable. -->
+            <ServiceControl Id="StopKabiDB" Name="KabiDB" Stop="both" Wait="yes" />
+          </Component>
+          <Component Id="Docs" Guid="EF61FA23-FCD5-4926-945C-05090C122FE6" Win64="yes">
+            <File Id="License" Name="LICENSE.txt" Source="LICENSE" KeyPath="yes" />
+            <File Id="Notice" Name="NOTICE.txt" Source="NOTICE" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="KabiDB" Level="1">
+      <ComponentRef Id="Kabid" />
+      <ComponentRef Id="Docs" />
+    </Feature>
+
+    <!-- Al desinstalar del todo se elimina el servicio. El directorio del nodo no se toca. -->
+    <CustomAction Id="RemoveService" FileKey="KabidExe" ExeCommand="service uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveService" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

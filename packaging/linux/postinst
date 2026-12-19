@@ -15,6 +15,10 @@ install -d -o kabidb -g kabidb -m 0700 /var/lib/kabidb
 
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
     systemctl daemon-reload
+    # Tras una actualización, el servicio que estaba activado vuelve a arrancar.
+    if [ -e /var/lib/kabidb/data/control.kdb ] && systemctl is-enabled --quiet kabid 2>/dev/null; then
+        systemctl restart kabid
+    fi
 fi
 
 if [ ! -e /var/lib/kabidb/data/control.kdb ]; then

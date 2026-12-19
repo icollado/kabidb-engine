@@ -1,9 +1,11 @@
 #!/bin/sh
-# Instala kabid como servicio de systemd, igual que lo hará el paquete, y comprueba que
-# arranca, que atiende por TLS, que corre con su usuario y que se para de forma ordenada.
-# Se ejecuta como root, en una máquina de usar y tirar: sudo sh linux.sh <carpeta de binarios>
+# Instala el paquete .deb y comprueba que el servicio arranca, que atiende por TLS, que
+# corre con su usuario, que se para de forma ordenada y que desinstalar no toca los datos.
+# Se ejecuta como root, en una máquina de usar y tirar:
+#   sudo sh linux.sh <carpeta de binarios> <paquete .deb>
 set -eu
 BIN=$1
+DEB=$(realpath "$2")
 PORT=33906
 ZEROS=SHA256:0000000000000000000000000000000000000000000000000000000000000000
 
@@ -22,9 +24,10 @@ wait_for() {
     done
 }
 
-install -m 0755 "$BIN/kabid" /usr/bin/kabid
-install -m 0644 packaging/systemd/kabid.service /etc/systemd/system/kabid.service
-sh packaging/linux/postinst
+echo "== Se instala el paquete"
+dpkg-deb --info "$DEB"
+apt-get install -y "$DEB"
+getent passwd kabidb
 
 echo "== Sin nodo inicializado, el servicio no arranca"
 systemctl start kabid
@@ -68,7 +71,17 @@ KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
 
 echo "== Lo que systemd deja al descubierto"
 systemd-analyze security kabid --no-pager | tail -4
-systemd-analyze security kabid --no-pager --threshold=25 >/dev/null
+# El umbral existe desde systemd 250.
+if [ "$(systemctl --version | awk 'NR == 1 {print $2}')" -ge 250 ]; then
+    systemd-analyze security kabid --no-pager --threshold=25 >/dev/null
+fi
 
-systemctl stop kabid
+echo "== Se desinstala: el servicio se para y los datos siguen ahí"
+apt-get remove -y kabidb
+if systemctl is-active --quiet kabid; then
+    echo "el servicio sigue en marcha" >&2
+    exit 1
+fi
+[ ! -e /usr/bin/kabid ] || { echo "queda el binario" >&2; exit 1; }
+[ -e /var/lib/kabidb/data/control.kdb ] || { echo "se borraron los datos" >&2; exit 1; }
 echo "== Bien"

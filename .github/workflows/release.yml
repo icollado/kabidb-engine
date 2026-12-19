@@ -1,0 +1,101 @@
+name: Release
+
+# Al publicar una etiqueta vX.Y.Z construye los paquetes de los tres sistemas con los
+# binarios optimizados, los instala y prueba igual que el CI, y los deja en un borrador
+# de versión con sus sumas SHA-256 y su certificado de procedencia.
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  package:
+    name: Paquete (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 22.04: el binario pide la glibc de esa versión y sirve en las siguientes.
+        os: [ubuntu-22.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: La etiqueta es la versión del código
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "La etiqueta $GITHUB_REF_NAME no es la versión v$version de Cargo.toml" >&2
+            exit 1
+          fi
+      - name: NASM (solo Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
+      - name: Pruebas
+        run: cargo test --workspace --release
+      - name: Binarios
+        run: cargo build --release -p kabi-server --bin kabid && cargo build --release -p kabi-client --example ping
+      - name: Paquete .deb
+        if: runner.os == 'Linux'
+        run: |
+          sh packaging/build/deb.sh target/release dist
+          sudo sh packaging/test/linux.sh target/release dist/*.deb
+      - name: Paquete .pkg
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/build/pkg.sh target/release dist
+          sudo sh packaging/test/macos.sh target/release dist/*.pkg
+      - name: Instalador .msi
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/build/msi.ps1 -Bin target\release -Out dist
+          ./packaging/test/windows.ps1 -Bin target\release -Msi (Get-ChildItem dist\*.msi).FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paquete-${{ matrix.os }}
+          path: |
+            dist/*.deb
+            dist/*.pkg
+            dist/*.msi
+          if-no-files-found: error
+
+  publish:
+    name: Borrador de la versión
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sumas SHA-256
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # Certifica que estos ficheros salieron de este flujo y de este commit.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Borrador en GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft \
+            --title "KabiDB $GITHUB_REF_NAME" \
+            --notes "Paquetes de KabiDB para Ubuntu, macOS y Windows. Aún sin firmar: comprueba el fichero SHA256SUMS."

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Antes de quitar o actualizar el paquete: se para el servicio, de forma ordenada. Los
+# datos de /var/lib/kabidb no se tocan nunca, tampoco al purgar.
+set -eu
+
+if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl stop kabid 2>/dev/null || true
+    if [ "${1:-}" = remove ]; then
+        systemctl disable kabid 2>/dev/null || true
+    fi
+fi

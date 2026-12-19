@@ -1,8 +1,11 @@
-# Instala kabid como servicio de Windows, igual que lo hará el instalador, y comprueba
-# que arranca, que atiende por TLS, que corre con su cuenta y que se para de forma
-# ordenada. Se ejecuta como administrador, en una máquina de usar y tirar:
-#   pwsh windows.ps1 <carpeta de binarios>
-param([Parameter(Mandatory = $true)][string]$Bin)
+# Instala el .msi y comprueba que el servicio se registra con su cuenta, que arranca,
+# que atiende por TLS, que se para de forma ordenada y que desinstalar quita el servicio
+# sin tocar los datos. Se ejecuta como administrador, en una máquina de usar y tirar:
+#   pwsh windows.ps1 -Bin <carpeta de binarios> -Msi <instalador>
+param(
+    [Parameter(Mandatory = $true)][string]$Bin,
+    [Parameter(Mandatory = $true)][string]$Msi
+)
 $ErrorActionPreference = 'Stop'
 $Port = 33906
 $Dir = 'C:\ProgramData\KabiDB'
@@ -23,9 +26,21 @@ function Wait-For([string]$Text) {
     throw "no apareció «$Text» en el registro"
 }
 
-New-Item -ItemType Directory -Force 'C:\Program Files\KabiDB' | Out-Null
-Copy-Item "$Bin\kabid.exe" 'C:\Program Files\KabiDB\kabid.exe' -Force
+function Run-Msi([string[]]$Arguments, [string]$What) {
+    $p = Start-Process msiexec.exe -ArgumentList $Arguments -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        if (Test-Path "$env:TEMP\kabidb-msi.log") { Get-Content "$env:TEMP\kabidb-msi.log" -Tail 60 | Write-Host }
+        throw "$What falló con código $($p.ExitCode)"
+    }
+}
+
+Write-Host '== Se instala el .msi'
+$Msi = (Resolve-Path $Msi).Path
+Run-Msi @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$env:TEMP\kabidb-msi.log`"") 'la instalación'
 $Kabid = 'C:\Program Files\KabiDB\kabid.exe'
+if (-not (Test-Path $Kabid)) { throw 'el instalador no dejó kabid.exe' }
+$MachinePath = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
+if ($MachinePath -notlike '*KabiDB*') { throw 'el instalador no puso kabid en el PATH' }
 
 Write-Host '== Se inicializa el nodo'
 $Pw = 'clave de prueba ' + [guid]::NewGuid().ToString('N')
@@ -63,9 +78,13 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if ((Get-Service KabiDB).Status -ne 'Stopped') { throw 'el servicio no llegó a pararse' }
 
-Write-Host '== Se elimina el servicio y el nodo sigue ahí'
-& $Kabid service uninstall
-Check 'kabid service uninstall'
+Write-Host '== Se desinstala: el servicio desaparece y el nodo sigue ahí'
+sc.exe start KabiDB | Out-Null
+Check 'sc start'
+Start-Sleep -Seconds 3
+Run-Msi @('/x', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$env:TEMP\kabidb-msi.log`"") 'la desinstalación'
+if (Test-Path $Kabid) { throw 'queda kabid.exe' }
+if (Get-Service KabiDB -ErrorAction SilentlyContinue) { throw 'queda el servicio' }
 if (-not (Test-Path "$Dir\data\control.kdb")) { throw 'se borró el nodo' }
 $global:LASTEXITCODE = 0
 Write-Host '== Bien'

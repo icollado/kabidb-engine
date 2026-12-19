@@ -1,9 +1,11 @@
 #!/bin/sh
-# Instala kabid como servicio de launchd, igual que lo hará el paquete, y comprueba que
-# arranca, que atiende por TLS, que corre con su usuario y que se para de forma ordenada.
-# Se ejecuta como root, en una máquina de usar y tirar: sudo sh macos.sh <carpeta de binarios>
+# Instala el paquete .pkg y comprueba que el servicio arranca, que atiende por TLS, que
+# corre con su usuario y que se para de forma ordenada.
+# Se ejecuta como root, en una máquina de usar y tirar:
+#   sudo sh macos.sh <carpeta de binarios> <paquete .pkg>
 set -eu
 BIN=$1
+PKG=$2
 PORT=33906
 ZEROS=SHA256:0000000000000000000000000000000000000000000000000000000000000000
 DIR=/usr/local/var/kabidb
@@ -24,10 +26,10 @@ wait_for() {
     done
 }
 
-install -d /usr/local/bin
-install -m 0755 "$BIN/kabid" /usr/local/bin/kabid
-install -m 0644 -o root -g wheel packaging/launchd/com.kabidb.kabid.plist "$PLIST"
-sh packaging/macos/postinstall
+echo "== Se instala el paquete"
+installer -pkg "$PKG" -target /
+dscl . -read /Users/_kabidb UniqueID
+ls -l /usr/local/bin/kabid "$PLIST"
 
 echo "== Se inicializa el nodo con el usuario del servicio"
 PW="clave de prueba $(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
@@ -57,6 +59,14 @@ WHO=$(ps -o user= -p "$PID" | tr -d ' ')
 [ "$WHO" = _kabidb ] || { echo "corre como $WHO" >&2; exit 1; }
 
 echo "== Se para de forma ordenada"
+launchctl bootout system/com.kabidb.kabid
+wait_for "kabid parado"
+
+echo "== Al reinstalar, el servicio vuelve a arrancar con sus datos"
+: >"$LOG"
+installer -pkg "$PKG" -target /
+wait_for "kabid escucha"
+KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
 launchctl bootout system/com.kabidb.kabid
 wait_for "kabid parado"
 echo "== Bien"

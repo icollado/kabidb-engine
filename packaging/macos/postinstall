@@ -32,7 +32,10 @@ fi
 install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 /usr/local/var/kabidb
 install -d -o "$USER_NAME" -g "$USER_NAME" -m 0750 /usr/local/var/log/kabidb
 
-if [ ! -e /usr/local/var/kabidb/data/control.kdb ]; then
+if [ -e /usr/local/var/kabidb/data/control.kdb ]; then
+    # Tras una actualización, el servicio vuelve a arrancar.
+    launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist || true
+else
     cat <<'TEXT'
 KabiDB está instalado. Falta inicializar el nodo y arrancar el servicio:
 
