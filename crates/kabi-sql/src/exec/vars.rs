@@ -22,6 +22,8 @@ pub(crate) enum Kind {
     Hint,
     /// Segundos (un entero positivo) que aún no cambian nada: igual.
     Seconds,
+    /// Milisegundos, o 0 para «sin límite»; cambia el comportamiento de la sesión.
+    Millis,
     /// No se puede cambiar.
     ReadOnly,
 }
@@ -74,6 +76,7 @@ pub(crate) const VARS: &[Var] = &[
     var("license", Kind::ReadOnly, Def::Str("Apache-2.0")),
     var("lower_case_table_names", Kind::ReadOnly, Def::Int(0)),
     var("max_allowed_packet", Kind::ReadOnly, Def::Int(64 << 20)),
+    var("max_execution_time", Kind::Millis, Def::Int(0)),
     var("net_read_timeout", Kind::Seconds, Def::Int(30)),
     var("net_write_timeout", Kind::Seconds, Def::Int(60)),
     var("sql_mode", Kind::Fixed(&[SQL_MODE]), Def::Str(SQL_MODE)),
@@ -203,6 +206,17 @@ pub(crate) fn check(
                 return Err(fail(
                     1232,
                     format!("{} necesita un entero positivo", v.name),
+                ));
+            }
+        },
+        Kind::Millis => match value {
+            Value::Int(n) if n >= 0 => Value::Int(n),
+            Value::UInt(n) if i64::try_from(n).is_ok() => Value::Int(n as i64),
+            // `ER_WRONG_TYPE_FOR_VAR`.
+            _ => {
+                return Err(fail(
+                    1232,
+                    format!("{} necesita un entero que no sea negativo", v.name),
                 ));
             }
         },

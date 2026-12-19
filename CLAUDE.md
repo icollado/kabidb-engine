@@ -136,6 +136,28 @@ de `kabi-env`.
   no se puede hacer ahora queda para la siguiente vuelta) y un fallo suyo no para el
   servidor. `Database::auto_analyze` lee la tabla entera con el motor parado para los
   demás: por eso tiene un tope de filas.
+- Cortar una sentencia (`KILL`, `max_execution_time`): todo bucle del ejecutor que
+  recorre filas llama a `Cx::tick` con su trabajo; cada `QUANTUM` filas se pregunta al
+  vigilante (`kabi_sql::Watch`). Un bucle nuevo sin `tick` no se puede cortar: entra
+  con su caso en `every_loop_counts_its_work` (`kabi-sql/tests/watch.rs`). Una
+  sentencia cortada falla como cualquier otra y se deshace con su punto de guardado.
+  El motor no tiene las conexiones: `KILL` sale como `Outcome::Kill` y lo resuelve el
+  servidor, que pregunta a `Engine::may_kill` (misma cuenta, o `CREATE USER` global
+  leído en una transacción nueva). Lo que no se puede cortar se dice igual que lo que
+  no existe (1094).
+- Mientras el motor ejecuta una sentencia, el servidor (`Front` en `server.rs`) solo
+  descifra y guarda lo que llega de las demás conexiones ya autenticadas
+  (`Connection::feed`) y mira si su siguiente orden es un `KILL` para la que ejecuta
+  (`Connection::peek_kill`). Nada se ejecuta a destiempo ni se adelanta: lo guardado
+  se atiende después, antes que lo que quedó en la cola (`backlog`). De una conexión
+  sin autenticar no se guarda nada. Si la conexión que ejecuta cierra su socket, la
+  sentencia se corta (`Watch::abandoned`). Un cambio aquí:
+  `crates/kabi-server/tests/compat/pymysql_check.py` contra un `kabid run`.
+- El identificador de una conexión es el del saludo: la conexión se lo pone a su
+  sesión (`Session::set_id`) y es el que ven `CONNECTION_ID()` y `KILL`.
+- La procedencia de una columna (`ResultColumn::origin`) solo la lleva una referencia
+  directa a una columna de una tabla sobre la que la sesión tiene `SELECT`; nunca una
+  expresión ni una tabla derivada. `NOT NULL` no se envía.
 - El driver (`kabi-client`) no se fía del servidor. Sus reglas están al principio de
   `lib.rs` y cada una tiene su prueba en `tests/rules.rs`: nada se envía antes de TLS
   salvo el `SSLRequest`; la contraseña solo viaja cifrada y como respuesta a un

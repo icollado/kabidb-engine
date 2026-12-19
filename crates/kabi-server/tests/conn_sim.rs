@@ -10,13 +10,19 @@
 //!   órdenes con bytes cambiados, cortados o añadidos. La conexión nunca entra en
 //!   pánico, nunca los da por autenticados y nunca ejecuta nada suyo.
 //!
+//! - **Cortes** (hito 12). Un cliente honrado a veces envía un `KILL`: la conexión no lo
+//!   resuelve, lo pide y espera el veredicto. Y a veces alguien pide cortar su
+//!   sentencia mientras se ejecuta: si es de su cuenta o tiene el permiso, da el error
+//!   1317 y no deja nada; si no, el resultado es el de siempre. Un atacante nunca
+//!   llega a pedir un `KILL`.
+//!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una sola.
 
 use kabi_catalog::Database;
-use kabi_server::conn::{Connection, Step};
+use kabi_server::conn::{Connection, Step, Verdict};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::{Engine, Outcome, Session};
+use kabi_sql::{Engine, Outcome, Session, Unwatched, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use kabi_wire::auth::{PLUGIN, scramble};
@@ -51,6 +57,25 @@ struct Totals {
     rows: u64,
     attacks: u64,
     attack_bytes: u64,
+    /// Órdenes `KILL` de clientes honrados.
+    kills: u64,
+    /// Sentencias cortadas mientras se ejecutaban, y las que alguien sin permiso
+    /// quiso cortar.
+    cuts: u64,
+    spared: u64,
+}
+
+/// Quien vigila una sentencia: esa sesión pide cortarla.
+struct Killer(Session);
+
+impl Watch for Killer {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        Some(&self.0)
+    }
 }
 
 struct Sim {
@@ -87,6 +112,8 @@ impl Sim {
         let mut e = Engine::new(Database::create(store).unwrap());
         e.set_password_iterations(1);
         e.set_entropy(Entropy::seeded(rng.fork()));
+        // La tabla es pequeña: se pregunta al vigilante en cada fila.
+        e.set_quantum(1);
         let mut direct = e.session();
         for sql in [
             "create database app".to_string(),
@@ -133,12 +160,23 @@ impl Sim {
     /// Entrega unos bytes en trozos al azar y devuelve los mensajes de respuesta y el
     /// último paso.
     fn deliver(&mut self, c: &mut Connection, wire: &[u8], seq: &mut u8) -> (Vec<Vec<u8>>, Step) {
+        self.deliver_watched(c, wire, seq, &mut Unwatched)
+    }
+
+    /// Como [`Sim::deliver`], con quien vigila las sentencias que se ejecuten.
+    fn deliver_watched(
+        &mut self,
+        c: &mut Connection,
+        wire: &[u8],
+        seq: &mut u8,
+        watch: &mut dyn Watch,
+    ) -> (Vec<Vec<u8>>, Step) {
         let mut step = Step::Continue;
         let mut at = 0;
         let mut out = Vec::new();
         while at < wire.len() {
             let n = self.rng.range(1, 30).min((wire.len() - at) as u64) as usize;
-            step = c.receive(&mut self.e, &wire[at..at + n]);
+            step = c.receive_watched(&mut self.e, &wire[at..at + n], watch);
             at += n;
             out.extend(c.take_output());
             if step == Step::Close {
@@ -234,13 +272,75 @@ impl Sim {
         assert!(c.authenticated());
         self.t.honest += 1;
         for _ in 0..self.rng.range(1, 8) {
-            self.statement(&mut c, caps);
+            if self.rng.chance(0.15) {
+                self.kill(&mut c, caps);
+            } else {
+                self.statement(&mut c, caps, user);
+            }
         }
         c.close(&mut self.e);
     }
 
+    /// Un `KILL` por la conexión: no lo resuelve ella. Dice a quién quiere cortar,
+    /// espera el veredicto y responde según sea.
+    fn kill(&mut self, c: &mut Connection, caps: Caps) {
+        let id = self.rng.below(1000);
+        let query = self.rng.chance(0.5);
+        let sql = format!("kill {}{id}", if query { "query " } else { "" });
+        let mut m = Vec::new();
+        Command::Query {
+            sql,
+            attrs: Vec::new(),
+        }
+        .encode(caps, &mut m);
+        let mut wire = Vec::new();
+        write_message(&m, &mut 0, &mut wire);
+        let mut seq = 1;
+        let (got, step) = if self.rng.chance(0.5) {
+            // Llega mientras el motor ejecuta la sentencia de otro: se guarda sin
+            // ejecutar, y se puede mirar qué es cuando está entera.
+            let cut = self.rng.range(1, wire.len() as u64) as usize;
+            c.feed(&wire[..cut]);
+            if cut < wire.len() {
+                assert_eq!(c.peek_kill(), None);
+                c.feed(&wire[cut..]);
+            }
+            assert_eq!(c.peek_kill(), Some((id, query)));
+            assert!(c.take_output().is_empty());
+            (Vec::new(), c.receive(&mut self.e, &[]))
+        } else {
+            self.deliver(c, &wire, &mut seq)
+        };
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(step, Step::Kill { id, query });
+        assert!(c.take_output().is_empty());
+        let (verdict, code) = [
+            (Verdict::Done, None),
+            (Verdict::Unknown, Some(1094)),
+            (Verdict::Own, Some(1317)),
+        ][self.rng.below(3) as usize];
+        assert_eq!(
+            c.killed(&mut self.e, verdict, &mut Unwatched),
+            Step::Continue
+        );
+        let mut f = Framer::new(1 << 16);
+        f.feed(&c.take_output());
+        let reply = f
+            .next(&mut seq)
+            .expect("paquete")
+            .expect("la respuesta al KILL");
+        assert_eq!(f.pending(), 0);
+        match (Reply::decode(&reply, caps), code) {
+            (Ok(Reply::Ok(_)), None) => {}
+            (Ok(Reply::Error(e)), Some(code)) if e.code == code => {}
+            other => panic!("respuesta a un KILL: {other:?}"),
+        }
+        assert!(c.authenticated());
+        self.t.kills += 1;
+    }
+
     /// Una orden por la conexión, y lo mismo por el motor directamente.
-    fn statement(&mut self, c: &mut Connection, caps: Caps) {
+    fn statement(&mut self, c: &mut Connection, caps: Caps, user: &str) {
         let n = self.rng.below(6) as i64;
         let sql = match self.rng.below(6) {
             0 => "select id, name, price, born from t order by id".to_string(),
@@ -259,6 +359,27 @@ impl Sim {
         let writes = sql.starts_with("insert");
         let binary = !writes && self.rng.chance(0.4);
         let mut seq = 0;
+        // A veces alguien pide cortarla mientras se ejecuta. Puede si es de la misma
+        // cuenta o es `root`, que tiene `CREATE USER`.
+        let by = self
+            .rng
+            .chance(0.25)
+            .then(|| USERS[self.rng.below(2) as usize]);
+        let cut = by.is_some_and(|(k, _)| k == user || k == "root");
+        let mut watch: Box<dyn Watch> = match by {
+            Some((k, password)) => Box::new(Killer(
+                self.e
+                    .authenticate(k, "localhost", password)
+                    .expect("quien corta entra"),
+            )),
+            None => Box::new(Unwatched),
+        };
+        // Quien corta entró con su contraseña: desde ahora su cuenta entra por la
+        // vía rápida.
+        if let Some((k, _)) = by {
+            self.cached.insert(k);
+        }
+        let watch = watch.as_mut();
         let got = if binary {
             let mut m = Vec::new();
             Command::StmtPrepare(sql.clone()).encode(caps, &mut m);
@@ -268,7 +389,9 @@ impl Sim {
             let body = Execute::encode(&[], caps).unwrap();
             Command::StmtExecute { id: ok.id, body }.encode(caps, &mut m);
             seq = 0;
-            let (got, _) = self.send(c, &m, &mut seq);
+            let mut wire = Vec::new();
+            write_message(&m, &mut seq, &mut wire);
+            let (got, _) = self.deliver_watched(c, &wire, &mut seq, watch);
             let mut m = Vec::new();
             Command::StmtClose(ok.id).encode(caps, &mut m);
             seq = 0;
@@ -281,9 +404,25 @@ impl Sim {
                 attrs: Vec::new(),
             }
             .encode(caps, &mut m);
-            self.send(c, &m, &mut seq).0
+            let mut wire = Vec::new();
+            write_message(&m, &mut seq, &mut wire);
+            self.deliver_watched(c, &wire, &mut seq, watch).0
         };
         self.t.statements += 1;
+        if cut {
+            // Cortada: el error 1317 y nada más. Si escribía, no escribió.
+            assert!(
+                matches!(Reply::decode(&got[0], caps), Ok(Reply::Error(e)) if e.code == 1317),
+                "{sql}: {got:?}"
+            );
+            assert_eq!(got.len(), 1);
+            if writes {
+                self.inserted -= 1;
+            }
+            self.t.cuts += 1;
+            return;
+        }
+        self.t.spared += u64::from(by.is_some());
         if writes {
             // Lo escribió la conexión: el motor directo lo ve.
             assert!(matches!(Reply::decode(&got[0], caps), Ok(Reply::Ok(ok)) if ok.affected == 1));
@@ -368,8 +507,14 @@ impl Sim {
                 [&b"una que no es, larga\0"[..], &[2], b"", b"\0"][self.rng.below(4) as usize];
             write_message(guess, &mut seq, &mut wire);
         }
-        // Y, por si cuela, órdenes que cambiarían algo.
-        for sql in ["delete from app.t", "drop database app", "create user x"] {
+        // Y, por si cuela, órdenes que cambiarían algo o cortarían a otros.
+        for sql in [
+            "delete from app.t",
+            "drop database app",
+            "create user x",
+            "kill 1",
+            "kill query 2",
+        ] {
             let mut m = Vec::new();
             Command::Query {
                 sql: sql.to_string(),
@@ -388,11 +533,16 @@ impl Sim {
             at += n;
             c.take_output();
             assert!(!c.authenticated(), "un atacante se autenticó");
+            // Tampoco se le guarda nada para luego, ni se mira qué pide.
+            if self.rng.chance(0.2) {
+                c.feed(&[7, 0, 0, 0, 3, b'k', b'i', b'l', b'l', b' ', b'1']);
+            }
+            assert_eq!(c.peek_kill(), None);
             match step {
                 Step::Close => break,
                 Step::StartTls if self.rng.chance(0.7) => c.tls_started(),
-                Step::Wait(_) => panic!("un atacante ejecutó algo"),
-                _ => {}
+                Step::Wait(_) | Step::Kill { .. } => panic!("un atacante ejecutó algo"),
+                Step::StartTls | Step::Continue => {}
             }
         }
         assert!(c.session().is_none());
@@ -455,6 +605,9 @@ fn connections_serve_honest_clients_and_resist_the_rest() {
                         total.rows += t.rows;
                         total.attacks += t.attacks;
                         total.attack_bytes += t.attack_bytes;
+                        total.kills += t.kills;
+                        total.cuts += t.cuts;
+                        total.spared += t.spared;
                     }
                     total
                 })
@@ -475,10 +628,14 @@ fn connections_serve_honest_clients_and_resist_the_rest() {
         total.rows += t.rows;
         total.attacks += t.attacks;
         total.attack_bytes += t.attack_bytes;
+        total.kills += t.kills;
+        total.cuts += t.cuts;
+        total.spared += t.spared;
     }
     eprintln!("semillas: {}, {total:?}", seeds.len());
     if seeds.len() >= 32 {
         assert!(total.fast > 0 && total.full > 0 && total.refused > 0);
         assert!(total.statements > 0 && total.rows > 0 && total.attacks > 0);
+        assert!(total.kills > 0 && total.cuts > 0 && total.spared > 0);
     }
 }

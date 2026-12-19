@@ -751,3 +751,33 @@ fn a_statement_has_a_maximum_size() {
     let big = " ".repeat(kabi_sql::MAX_STATEMENT + 1);
     assert_eq!(err(&big).code, 1153);
 }
+
+/// Hito 12: `KILL`.
+#[test]
+fn kill_statements() {
+    let cases = [
+        ("kill 7", "KILL CONNECTION 7", false, 7),
+        ("KILL CONNECTION 7", "KILL CONNECTION 7", false, 7),
+        ("kill query 12", "KILL QUERY 12", true, 12),
+        ("kill query 0;", "KILL QUERY 0", true, 0),
+    ];
+    for (sql, text, query, id) in cases {
+        assert_eq!(norm(sql), text);
+        assert_eq!(ok(sql).statement, Statement::Kill { query, id }, "{sql}");
+    }
+    // Sin número no es una sentencia; con otra cosa que un número, aún no se admite.
+    for sql in ["kill", "kill query", "kill connection ;"] {
+        assert_eq!(err(sql).code, 1064, "{sql}");
+    }
+    for sql in [
+        "kill @id",
+        "kill query connection_id()",
+        "kill -1",
+        "kill 'x'",
+    ] {
+        assert_eq!(err(sql).code, 1235, "{sql}");
+    }
+    // Detrás del número no puede venir nada.
+    assert_eq!(err("kill 7 8").code, 1064);
+    assert_eq!(err("kill query 7 query").code, 1064);
+}

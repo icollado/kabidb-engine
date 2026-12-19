@@ -446,8 +446,15 @@ impl Sim {
             let n = self.rng.range(1, 40).min((wire.len() - at) as u64) as usize;
             f.feed(&wire[at..at + n]);
             at += n;
-            while let Some(m) = f.next(&mut rseq).expect("paquetes bien formados") {
-                got.push(m);
+            loop {
+                // Mirar el siguiente mensaje dice lo mismo que leerlo, sin consumirlo.
+                let peeked = f.peek(rseq).map(<[u8]>::to_vec);
+                let next = f.next(&mut rseq).expect("paquetes bien formados");
+                assert_eq!(peeked, next);
+                match next {
+                    Some(m) => got.push(m),
+                    None => break,
+                }
             }
         }
         assert_eq!(got, messages);
@@ -458,7 +465,17 @@ impl Sim {
         let mut f = Framer::new(1 << 16);
         let mut rseq = start;
         f.feed(&wire);
-        while let Ok(Some(_)) = f.next(&mut rseq) {}
+        loop {
+            let peeked = f.peek(rseq).map(<[u8]>::to_vec);
+            match f.next(&mut rseq) {
+                // Lo que se vio al mirar es lo que se lee.
+                Ok(Some(m)) => assert!(peeked.is_none_or(|p| p == m)),
+                Ok(None) | Err(_) => {
+                    assert_eq!(peeked, None);
+                    break;
+                }
+            }
+        }
     }
 
     fn run(mut self) -> Totals {

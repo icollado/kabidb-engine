@@ -719,10 +719,28 @@ fn statement(p: &mut P) -> Res<Statement> {
             }
             Ok(Statement::UnlockTables)
         }
+        "KILL" => {
+            p.bump();
+            let query = p.eat_kw("QUERY");
+            if !query {
+                p.eat_kw("CONNECTION");
+            }
+            // MySQL admite una expresión; aquí, el número.
+            match p.peek() {
+                Tok::Lit(Lit::Int(n)) if *n >= 0 => {
+                    let id = *n as u64;
+                    p.bump();
+                    Ok(Statement::Kill { query, id })
+                }
+                Tok::End | Tok::Op(";") => Err(p.syntax("se esperaba el número de una conexión")),
+                _ => Err(unsupported(p, "KILL con una expresión")),
+            }
+        }
         "WITH" => Err(unsupported(p, "WITH (expresiones de tabla comunes)")),
         "CALL" | "TRUNCATE" | "RENAME" | "OPTIMIZE" | "LOAD" | "HANDLER" | "DO" | "TABLE"
-        | "VALUES" | "KILL" | "FLUSH" | "RESET" | "CHECK" | "REPAIR" | "XA" | "INSTALL"
-        | "UNINSTALL" => Err(unsupported(p, &format!("la sentencia {w}"))),
+        | "VALUES" | "FLUSH" | "RESET" | "CHECK" | "REPAIR" | "XA" | "INSTALL" | "UNINSTALL" => {
+            Err(unsupported(p, &format!("la sentencia {w}")))
+        }
         _ => Err(p.syntax("se esperaba una sentencia")),
     }
 }

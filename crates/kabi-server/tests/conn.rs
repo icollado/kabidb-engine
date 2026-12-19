@@ -1,14 +1,14 @@
 //! La conexión, con un cliente de prueba hecho con el mismo códec (hito 7c).
 
 use kabi_catalog::Database;
-use kabi_server::conn::{Connection, MAX_HANDSHAKE, Step, VERSION};
+use kabi_server::conn::{Cancel, Connection, MAX_HANDSHAKE, PEEK, Step, VERSION, Verdict};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::Engine;
+use kabi_sql::{Engine, Session, Unwatched, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use kabi_wire::auth::{PLUGIN, scramble};
 use kabi_wire::caps::{self, Caps, status};
-use kabi_wire::column::{Column, ty};
+use kabi_wire::column::{Column, flag, ty};
 use kabi_wire::command::{Command, Execute, PrepareOk};
 use kabi_wire::handshake::{AuthSwitch, Handshake, Hello, Response, decode_more_data};
 use kabi_wire::packet::{Framer, write_message};
@@ -155,7 +155,12 @@ impl Client {
 
     /// Entra como `root`, que no tiene contraseña.
     fn root(e: &mut Engine<SimDisk>) -> Client {
-        let (mut c, _) = Client::connect(1, false);
+        Client::root_as(e, 1)
+    }
+
+    /// Entra como `root` en la conexión con ese identificador.
+    fn root_as(e: &mut Engine<SimDisk>, id: u32) -> Client {
+        let (mut c, _) = Client::connect(id, false);
         let m = c.response("root", Vec::new(), Some("app"));
         let got = c.send(e, &m);
         assert_eq!(c.ok(&got).status, status::AUTOCOMMIT);
@@ -934,4 +939,355 @@ fn a_statement_that_waits_is_resumed() {
         texts(&a.query(&mut e, "select name from t where id = 1").1),
         ["de b"]
     );
+}
+
+/// Una orden, en los bytes que viajan.
+fn wire(c: &Command, caps: Caps) -> Vec<u8> {
+    let mut m = Vec::new();
+    c.encode(caps, &mut m);
+    let mut out = Vec::new();
+    write_message(&m, &mut 0, &mut out);
+    out
+}
+
+fn q(sql: &str) -> Command {
+    Command::Query {
+        sql: sql.into(),
+        attrs: Vec::new(),
+    }
+}
+
+/// Los mensajes que hay en la salida.
+fn replies(out: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut rest = out;
+    while !rest.is_empty() {
+        let n = usize::from(rest[0]);
+        assert_eq!((rest[1], rest[2]), (0, 0));
+        assert_ne!(
+            rest[3], 0,
+            "una respuesta nunca lleva la secuencia de la orden"
+        );
+        all.push(rest[4..4 + n].to_vec());
+        rest = &rest[4 + n..];
+    }
+    all
+}
+
+/// Hito 12: el identificador de la conexión es el del saludo, y es el que ve
+/// `CONNECTION_ID()`.
+#[test]
+fn the_connection_id_is_the_one_in_the_greeting() {
+    let mut e = engine();
+    // Sesiones que no llegan a conexión no desplazan los identificadores.
+    let extra = e.session();
+    e.close(extra);
+    let (mut c, hello) = Client::connect(77, false);
+    assert_eq!(hello.connection_id, 77);
+    assert_eq!(c.c.id(), 77);
+    let m = c.response("root", Vec::new(), Some("app"));
+    let got = c.send(&mut e, &m);
+    c.ok(&got);
+    assert_eq!(c.c.session().unwrap().id(), 77);
+    assert_eq!(texts(&c.query(&mut e, "select connection_id()").1), ["77"]);
+}
+
+/// Hito 12: las columnas que salen tal cual de una tabla dicen de cuál.
+#[test]
+fn columns_carry_their_origin() {
+    let mut e = engine();
+    let mut c = Client::root(&mut e);
+    let (cols, _) = c.query(
+        &mut e,
+        "select id, name as n, price + 1, x.price from t as x where id = 1",
+    );
+    let names = |c: &Column| {
+        [
+            c.schema.clone(),
+            c.table.clone(),
+            c.org_table.clone(),
+            c.name.clone(),
+            c.org_name.clone(),
+        ]
+    };
+    assert_eq!(names(&cols[0]), ["app", "x", "t", "id", "id"]);
+    assert_eq!(names(&cols[1]), ["app", "x", "t", "n", "name"]);
+    let expr = "(`price` + 1)";
+    assert_eq!(names(&cols[2]), ["", "", "", expr, expr]);
+    assert_eq!(names(&cols[3]), ["app", "x", "t", "price", "price"]);
+    let keys = flag::PRI_KEY | flag::UNIQUE_KEY | flag::AUTO_INCREMENT;
+    assert_eq!(cols[0].flags & keys, flag::PRI_KEY | flag::AUTO_INCREMENT);
+    for c in &cols[1..] {
+        assert_eq!(c.flags & keys, 0, "{c:?}");
+    }
+    // `NOT NULL` no se dice nunca: un `JOIN` externo puede dejarla a `NULL`.
+    assert!(cols.iter().all(|c| c.flags & flag::NOT_NULL == 0));
+    // Un índice único de una sola columna la marca.
+    let got = c.command(&mut e, &q("create unique index by_name on t (name)"));
+    c.ok(&got);
+    let (cols, _) = c.query(&mut e, "select name, price from t");
+    assert_eq!(cols[0].flags & keys, flag::UNIQUE_KEY);
+    assert_eq!(cols[1].flags & keys, 0);
+}
+
+/// Hito 12: un `KILL` no lo resuelve la conexión: lo pide y espera el veredicto.
+#[test]
+fn kill_asks_whoever_owns_the_connections() {
+    let mut e = engine();
+    let mut b = Client::root_as(&mut e, 9);
+    let w = &mut Unwatched;
+    // La orden no responde todavía: dice a quién quiere cortar.
+    assert_eq!(b.command(&mut e, &q("kill query 7")), Vec::<Vec<u8>>::new());
+    assert_eq!(b.step, Step::Kill { id: 7, query: true });
+    // Lo que llegue mientras tanto espera su turno.
+    let ping = wire(&Command::Ping, b.caps);
+    assert_eq!(b.c.receive(&mut e, &ping), Step::Continue);
+    assert_eq!(b.c.take_output(), Vec::<u8>::new());
+    assert_eq!(b.c.peek_kill(), None);
+    // Con el veredicto llega la respuesta, y detrás la del ping.
+    assert_eq!(b.c.killed(&mut e, Verdict::Done, w), Step::Continue);
+    let got = replies(&b.c.take_output());
+    assert_eq!(got.len(), 2);
+    b.ok(&got[..1]);
+    b.ok(&got[1..]);
+    // Mientras espera un veredicto no ha leído lo siguiente, aunque sea otro `KILL`.
+    assert_eq!(b.command(&mut e, &q("kill 7")), Vec::<Vec<u8>>::new());
+    b.c.feed(&wire(&q("kill 8"), b.caps));
+    assert_eq!(b.c.peek_kill(), None);
+    assert_eq!(
+        b.c.killed(&mut e, Verdict::Done, w),
+        Step::Kill {
+            id: 8,
+            query: false
+        }
+    );
+    assert_eq!(b.c.killed(&mut e, Verdict::Done, w), Step::Continue);
+    assert_eq!(replies(&b.c.take_output()).len(), 2);
+    // Un veredicto que nadie esperaba no dice nada.
+    assert_eq!(b.c.killed(&mut e, Verdict::Unknown, w), Step::Continue);
+    assert_eq!(b.c.take_output(), Vec::<u8>::new());
+    // Sin `QUERY` es la conexión entera; y cada veredicto tiene su error.
+    for (sql, query, verdict, code) in [
+        ("kill 5", false, Verdict::Unknown, 1094),
+        ("kill connection 5", false, Verdict::Unknown, 1094),
+        ("kill query 9", true, Verdict::Own, 1317),
+    ] {
+        assert_eq!(b.command(&mut e, &q(sql)), Vec::<Vec<u8>>::new(), "{sql}");
+        let id = if sql.ends_with('9') { 9 } else { 5 };
+        assert_eq!(b.step, Step::Kill { id, query }, "{sql}");
+        assert_eq!(b.c.killed(&mut e, verdict, w), Step::Continue);
+        let got = replies(&b.c.take_output());
+        let err = b.error(&got);
+        assert_eq!(err.code, code, "{sql}");
+        if code != 1317 {
+            assert!(err.message.contains('5'), "{}", err.message);
+        }
+    }
+    // También por una sentencia preparada del protocolo.
+    let got = b.command(&mut e, &Command::StmtPrepare("kill query 3".into()));
+    let ok = PrepareOk::decode(&got[0]).unwrap();
+    let body = Execute::encode(&[], b.caps).unwrap();
+    let got = b.command(&mut e, &Command::StmtExecute { id: ok.id, body });
+    assert_eq!(got, Vec::<Vec<u8>>::new());
+    assert_eq!(b.step, Step::Kill { id: 3, query: true });
+    assert_eq!(b.c.killed(&mut e, Verdict::Done, w), Step::Continue);
+    let got = replies(&b.c.take_output());
+    b.ok(&got);
+}
+
+/// Hito 12: una espera de un bloqueo se corta con 1317 (y se agota con 1205).
+#[test]
+fn a_lock_wait_is_cancelled_with_its_reason() {
+    let mut e = engine();
+    let mut a = Client::root_as(&mut e, 1);
+    let mut b = Client::root_as(&mut e, 2);
+    let w = &mut Unwatched;
+    a.command(&mut e, &q("begin"));
+    let got = a.command(&mut e, &q("update t set name = 'de a' where id = 1"));
+    a.ok(&got);
+    assert!(!b.c.waiting());
+    for (why, code) in [(Cancel::Killed, 1317), (Cancel::Timeout, 1205)] {
+        let got = b.command(&mut e, &q("update t set name = 'de b' where id = 1"));
+        assert_eq!(got, Vec::<Vec<u8>>::new());
+        assert!(matches!(b.step, Step::Wait(_)));
+        assert!(b.c.waiting());
+        assert_eq!(b.c.cancel_wait(&mut e, why, w), Step::Continue);
+        assert!(!b.c.waiting());
+        let got = replies(&b.c.take_output());
+        assert_eq!(b.error(&got).code, code);
+    }
+    // Sin nada esperando, cancelar no dice nada.
+    assert_eq!(b.c.cancel_wait(&mut e, Cancel::Killed, w), Step::Continue);
+    assert_eq!(b.c.take_output(), Vec::<u8>::new());
+    // La sentencia cortada no cambió nada, y la conexión sigue.
+    let got = a.command(&mut e, &q("commit"));
+    a.ok(&got);
+    assert_eq!(
+        texts(&b.query(&mut e, "select name from t where id = 1").1),
+        ["de a"]
+    );
+}
+
+/// Hito 12: mirar la siguiente orden por si es un `KILL`, sin leerla ni ejecutarla.
+#[test]
+fn peeking_at_the_next_command() {
+    let mut e = engine();
+    let mut b = Client::root_as(&mut e, 2);
+    let caps = b.caps;
+    let cases: [(&str, Option<(u64, bool)>); 10] = [
+        ("kill query 7", Some((7, true))),
+        ("/* urgente */ kill 9", Some((9, false))),
+        ("  KiLl 3", Some((3, false))),
+        ("\n\tkill connection 12 ;", Some((12, false))),
+        ("select 1", None),
+        ("killer 7", None),
+        ("kill", None),
+        ("kill @x", None),
+        ("/* kill 7 */ select 1", None),
+        ("", None),
+    ];
+    for (sql, want) in cases {
+        let bytes = wire(&q(sql), caps);
+        // A medias no se sabe qué es.
+        b.c.feed(&bytes[..bytes.len() - 1]);
+        assert_eq!(b.c.peek_kill(), None, "{sql:?}");
+        b.c.feed(&bytes[bytes.len() - 1..]);
+        assert_eq!(b.c.peek_kill(), want, "{sql:?}");
+        // Mirar no consume ni responde.
+        assert_eq!(b.c.peek_kill(), want, "{sql:?}");
+        assert_eq!(b.c.take_output(), Vec::<u8>::new());
+        // Al leerla de verdad se ejecuta como siempre.
+        let step = b.c.receive(&mut e, &[]);
+        match want {
+            Some((id, query)) => {
+                assert_eq!(step, Step::Kill { id, query });
+                b.c.killed(&mut e, Verdict::Done, &mut Unwatched);
+            }
+            None => assert_eq!(step, Step::Continue),
+        }
+        assert!(!replies(&b.c.take_output()).is_empty(), "{sql:?}");
+        assert_eq!(b.c.peek_kill(), None);
+    }
+    // Una orden larga no se mira: no es así un `KILL`. Si lo fuera, se atiende cuando
+    // le toca, como cualquier otra.
+    let long = format!("kill{}7", " ".repeat(200));
+    b.c.feed(&wire(&q(&long), caps));
+    assert_eq!(b.c.peek_kill(), None);
+    assert_eq!(
+        b.c.receive(&mut e, &[]),
+        Step::Kill {
+            id: 7,
+            query: false
+        }
+    );
+    b.c.killed(&mut e, Verdict::Done, &mut Unwatched);
+    b.c.take_output();
+    // Justo en el límite sí se mira.
+    for (spaces, seen) in [(PEEK - 6, true), (PEEK - 5, false)] {
+        let sql = format!("kill{}7", " ".repeat(spaces));
+        b.c.feed(&wire(&q(&sql), caps));
+        assert_eq!(b.c.peek_kill().is_some(), seen, "{spaces}");
+        b.c.receive(&mut e, &[]);
+        b.c.killed(&mut e, Verdict::Done, &mut Unwatched);
+        b.c.take_output();
+    }
+    // Un cliente que envía atributos con sus consultas (el de MySQL lo hace): el
+    // texto no empieza donde en los demás.
+    let (mut m, _) = Client::connect(4, false);
+    m.caps = Caps(CLIENT | caps::QUERY_ATTRIBUTES);
+    let hello = m.response("root", Vec::new(), Some("app"));
+    let got = m.send(&mut e, &hello);
+    m.ok(&got);
+    m.c.feed(&wire(&q("kill query 2"), m.caps));
+    assert_eq!(m.c.peek_kill(), Some((2, true)));
+    // Solo cuenta la siguiente: un `KILL` detrás de otra orden espera.
+    let mut both = wire(&Command::Ping, caps);
+    both.extend(wire(&q("kill 7"), caps));
+    b.c.feed(&both);
+    assert_eq!(b.c.peek_kill(), None);
+    assert_eq!(
+        b.c.receive(&mut e, &[]),
+        Step::Kill {
+            id: 7,
+            query: false
+        }
+    );
+    b.c.killed(&mut e, Verdict::Done, &mut Unwatched);
+    b.c.take_output();
+    // Otra orden que lleve ese texto no es un `KILL`.
+    b.c.feed(&wire(&Command::StmtPrepare("kill 7".into()), caps));
+    assert_eq!(b.c.peek_kill(), None);
+    b.c.receive(&mut e, &[]);
+    b.c.take_output();
+    // Una conexión que espera un bloqueo aún no ha leído lo siguiente.
+    let mut a = Client::root_as(&mut e, 1);
+    a.command(&mut e, &q("begin"));
+    a.command(&mut e, &q("update t set name = 'x' where id = 1"));
+    b.command(&mut e, &q("update t set name = 'y' where id = 1"));
+    assert!(b.c.waiting());
+    b.c.feed(&wire(&q("kill 7"), caps));
+    assert_eq!(b.c.peek_kill(), None);
+    // Antes de autenticarse no se guarda nada: no hay orden que mirar.
+    let (mut c, _) = Client::connect(3, false);
+    c.c.feed(&wire(&q("kill 7"), caps));
+    assert_eq!(c.c.peek_kill(), None);
+    let m = c.response("root", Vec::new(), Some("app"));
+    let got = c.send(&mut e, &m);
+    c.ok(&got);
+    assert_eq!(c.c.peek_kill(), None);
+}
+
+/// Un vigilante que enseña a quien quiere cortar a la primera pregunta.
+struct Killer(Session);
+
+impl Watch for Killer {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        Some(&self.0)
+    }
+}
+
+/// Hito 12: quien vigila corta la sentencia que la conexión está ejecutando.
+#[test]
+fn a_watched_connection_is_interrupted() {
+    let mut e = engine();
+    let mut a = Client::root_as(&mut e, 1);
+    let values: Vec<String> = (0..40).map(|i| format!("({i})")).collect();
+    a.command(&mut e, &q("create table big (x int primary key)"));
+    let got = a.command(
+        &mut e,
+        &q(&format!("insert into big values {}", values.join(","))),
+    );
+    assert_eq!(a.ok(&got).affected, 40);
+    let slow = "select count(*) from big a join big b join big c where a.x + b.x + c.x < 0";
+    let mut w = Killer(e.session());
+    for binary in [false, true] {
+        let bytes = match binary {
+            false => wire(&q(slow), a.caps),
+            true => {
+                let got = a.command(&mut e, &Command::StmtPrepare(slow.into()));
+                let ok = PrepareOk::decode(&got[0]).unwrap();
+                let body = Execute::encode(&[], a.caps).unwrap();
+                wire(&Command::StmtExecute { id: ok.id, body }, a.caps)
+            }
+        };
+        assert_eq!(a.c.receive_watched(&mut e, &bytes, &mut w), Step::Continue);
+        let got = replies(&a.c.take_output());
+        assert_eq!(a.error(&got).code, 1317, "binario: {binary}");
+    }
+    // Sin vigilante acaba, y la conexión sigue como si nada.
+    assert_eq!(texts(&a.query(&mut e, slow).1), ["0"]);
+    // Quien no puede cortarla no la corta.
+    let mut ana = e.authenticate("ana", "localhost", PW).unwrap();
+    ana.set_id(50);
+    let mut w = Killer(ana);
+    assert_eq!(
+        a.c.receive_watched(&mut e, &wire(&q(slow), a.caps), &mut w),
+        Step::Continue
+    );
+    let got = replies(&a.c.take_output());
+    assert!(got.len() > 1, "un resultado, no un error: {got:?}");
 }

@@ -18,12 +18,17 @@
 //! - **`AUTO_INCREMENT`.** El contador no retrocede con un `ROLLBACK` ni se repite tras
 //!   reabrir la base de datos.
 //!
+//! - **Cortes.** Una de cada varias sentencias se ejecuta antes con alguien que pide
+//!   cortarla en un punto al azar (hito 12). Si quien lo pide puede, la sentencia da el
+//!   error 1317 y no deja nada: se repite entera y tiene que dar lo mismo que el
+//!   modelo. Si no puede, no se entera.
+//!
 //! `KABI_SIM_SEEDS` fija cuántas semillas se prueban (64 por defecto) y `KABI_SIM_SEED`
 //! repite una.
 
 use kabi_catalog::{AUTO_CHUNK, Database};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::{Engine, Failure, Outcome, Session};
+use kabi_sql::{Engine, Failure, INTERRUPTED, Outcome, Session, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use std::collections::BTreeMap;
@@ -308,6 +313,33 @@ struct Totals {
     grants: u64,
     allowed: u64,
     denied: u64,
+    /// Sentencias cortadas, y peticiones de corte de quien no podía.
+    interrupted: u64,
+    refused_kills: u64,
+}
+
+/// Quien vigila una sentencia de la simulación: alguien pide cortarla a partir de la
+/// pregunta número `after`.
+struct Cut {
+    killer: Session,
+    after: usize,
+    asks: usize,
+    shown: usize,
+}
+
+impl Watch for Cut {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        self.asks += 1;
+        if self.asks <= self.after {
+            return None;
+        }
+        self.shown += 1;
+        Some(&self.killer)
+    }
 }
 
 impl Totals {
@@ -328,6 +360,8 @@ impl Totals {
         self.grants += o.grants;
         self.allowed += o.allowed;
         self.denied += o.denied;
+        self.interrupted += o.interrupted;
+        self.refused_kills += o.refused_kills;
     }
 }
 
@@ -367,6 +401,8 @@ impl Sim {
         engine.set_now(1_797_502_830_123);
         engine.set_password_iterations(1);
         engine.set_entropy(Entropy::seeded(store_rng.fork()));
+        // Las tablas son pequeñas: se pregunta al vigilante en cada fila.
+        engine.set_quantum(1);
         let session = engine.session();
         let auto = rng.chance(0.5).then_some(Auto {
             next: 1,
@@ -419,6 +455,44 @@ impl Sim {
     fn run(&mut self, sql: &str) -> Result<Outcome, Failure> {
         self.log.push(sql.to_string());
         self.totals.statements += 1;
+        // Un `INSERT` cortado gasta valores `AUTO_INCREMENT`, que no vuelven: el
+        // modelo no los sabría. Lo demás no deja nada.
+        let cuttable = ["select", "update", "delete", "explain analyze"]
+            .iter()
+            .any(|w| sql.starts_with(w));
+        if cuttable && self.rng.chance(0.2) {
+            // La otra cuenta no puede cortar a esta. Solo fuera de una transacción:
+            // entrar lee su cuenta, y podría tener que esperar a la abierta.
+            let denied = !self.in_txn && self.rng.chance(0.3);
+            let after = self.rng.below(60) as usize;
+            let engine = self.engine.as_mut().expect("motor");
+            let killer = match denied {
+                true => engine
+                    .authenticate("otra", "localhost", OTHER_PASSWORD)
+                    .expect("la otra cuenta entra"),
+                false => engine.session(),
+            };
+            let mut w = Cut {
+                killer,
+                after,
+                asks: 0,
+                shown: 0,
+            };
+            let r = engine.execute_watched(&mut self.session, sql, &[], &mut w);
+            let cut = matches!(&r, Err(Failure::Error(e)) if e.code == INTERRUPTED);
+            match (cut, denied, w.shown) {
+                // Cortada: no ha dejado nada. Ahora se ejecuta de verdad.
+                (true, false, 1) => self.totals.interrupted += 1,
+                (false, false, 0) => return r,
+                (false, true, shown) => {
+                    self.totals.refused_kills += shown as u64;
+                    return r;
+                }
+                other => self.fail(format!(
+                    "corte mal resuelto (cortada, sin permiso, peticiones) = {other:?}: {r:?}"
+                )),
+            }
+        }
         self.engine
             .as_mut()
             .expect("motor")
@@ -936,6 +1010,7 @@ impl Sim {
         engine.set_now(1_797_502_830_123);
         engine.set_password_iterations(1);
         engine.set_entropy(Entropy::seeded(rng.fork()));
+        engine.set_quantum(1);
         self.session = engine.session();
         self.engine = Some(engine);
         self.in_txn = false;
@@ -1514,5 +1589,6 @@ fn exec_sim() {
         );
         assert!(total.grants > 0 && total.allowed > 0 && total.denied > 0);
         assert!(total.prepared > 0 && total.catalog > 0);
+        assert!(total.interrupted > 0 && total.refused_kills > 0);
     }
 }

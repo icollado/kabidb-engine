@@ -11,8 +11,12 @@
 //! [`MAX_HANDSHAKE`] bytes.
 
 use kabi_env::Disk;
+use kabi_sql::ast::Statement;
 use kabi_sql::expr::Ty;
-use kabi_sql::{Engine, ExecError, Failure, MAX_STATEMENT, Outcome, ResultColumn, Session};
+use kabi_sql::{
+    Engine, ExecError, Failure, INTERRUPTED, MAX_STATEMENT, Outcome, ResultColumn, Session,
+    Unwatched, Watch,
+};
 use kabi_txn::TxnId;
 use kabi_types::{Collation, Value};
 use kabi_wire::auth::{FAST_OK, FULL_NEEDED, PLUGIN};
@@ -29,6 +33,9 @@ use std::collections::HashMap;
 pub const MAX_HANDSHAKE: usize = 64 << 10;
 /// Tamaño máximo de un mensaje de un cliente autenticado: una sentencia y algo más.
 pub const MAX_MESSAGE: usize = MAX_STATEMENT + (1 << 10);
+/// Tamaño máximo de una orden que se mira por si es un `KILL` mientras el motor está
+/// ocupado ([`Connection::peek_kill`]).
+pub const PEEK: usize = 128;
 /// Versión que se anuncia: la de MySQL con la que es compatible.
 pub const VERSION: &str = "8.4.0-kabidb";
 
@@ -55,8 +62,38 @@ pub enum Step {
     /// La orden espera a esa transacción: llamar a [`Connection::resume`] cuando
     /// termine.
     Wait(TxnId),
+    /// La orden es un `KILL` y espera su respuesta: buscar esa conexión, cortarla si
+    /// [`Engine::may_kill`] lo permite y llamar a [`Connection::killed`].
+    Kill {
+        /// Identificador de la conexión que se quiere cortar.
+        id: u64,
+        /// Solo su sentencia en curso; si no, la conexión entera.
+        query: bool,
+    },
     /// Enviar la salida y cerrar.
     Close,
+}
+
+/// Qué pasó con un `KILL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Hecho (o no había nada que cortar).
+    Done,
+    /// No hay una conexión con ese identificador que pueda cortar
+    /// (`ER_NO_SUCH_THREAD`, 1094). Una que no existe y una de otra cuenta se dicen
+    /// igual: no se revela qué conexiones hay.
+    Unknown,
+    /// Se cortó a sí misma: su propia sentencia es la interrumpida (1317).
+    Own,
+}
+
+/// Por qué deja de esperar un bloqueo una orden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancel {
+    /// Se agotó la espera (`ER_LOCK_WAIT_TIMEOUT`, 1205).
+    Timeout,
+    /// Alguien la cortó con `KILL` (`ER_QUERY_INTERRUPTED`, 1317).
+    Killed,
 }
 
 /// Lo que el cliente dijo de sí mismo, a la espera de autenticarse.
@@ -81,6 +118,15 @@ enum State {
     Closed,
 }
 
+/// Lo que le falta a una sentencia que aún no tiene respuesta.
+#[derive(Debug, Clone, Copy)]
+enum Rest {
+    /// Esperar a esa transacción y repetirla.
+    Wait(TxnId),
+    /// Cortar esa conexión.
+    Kill { id: u64, query: bool },
+}
+
 /// Sentencia preparada de la conexión.
 #[derive(Debug)]
 struct Stmt {
@@ -92,6 +138,7 @@ struct Stmt {
 /// Conexión de un cliente.
 #[derive(Debug)]
 pub struct Connection {
+    id: u32,
     host: String,
     nonce: [u8; NONCE],
     /// El transporte puede pasar a TLS.
@@ -107,6 +154,8 @@ pub struct Connection {
     stmts: HashMap<u32, Stmt>,
     /// Orden que espera a otra transacción.
     pending: Option<Command>,
+    /// `KILL` enviado que espera su respuesta: la conexión que quiere cortar.
+    asking: Option<u64>,
 }
 
 /// Definición de la columna de un resultado.
@@ -151,7 +200,7 @@ fn column(c: &ResultColumn) -> Column {
             fsp,
         ),
     };
-    Column {
+    let mut def = Column {
         name: c.name.clone(),
         org_name: c.name.clone(),
         charset,
@@ -160,7 +209,26 @@ fn column(c: &ResultColumn) -> Column {
         flags,
         decimals,
         ..Column::default()
+    };
+    // Si sale tal cual de una tabla, dice de cuál: con eso un cliente sabe qué fila y
+    // qué columna cambiar. `NOT NULL` no se dice: un `JOIN` externo la puede dejar a
+    // `NULL`.
+    if let Some(o) = &c.origin {
+        def.schema = o.schema.clone();
+        def.table = o.alias.clone();
+        def.org_table = o.table.clone();
+        def.org_name = o.column.clone();
+        for (on, bit) in [
+            (o.primary, flag::PRI_KEY),
+            (o.unique, flag::UNIQUE_KEY),
+            (o.auto_increment, flag::AUTO_INCREMENT),
+        ] {
+            if on {
+                def.flags |= bit;
+            }
+        }
     }
+    def
 }
 
 impl Connection {
@@ -169,6 +237,7 @@ impl Connection {
     /// transporte puede pasar a TLS. Deja el saludo en la salida.
     pub fn new(id: u32, nonce: [u8; NONCE], host: &str, tls: bool) -> Self {
         let mut c = Connection {
+            id,
             host: host.to_string(),
             nonce,
             tls,
@@ -181,6 +250,7 @@ impl Connection {
             session: None,
             stmts: HashMap::new(),
             pending: None,
+            asking: None,
         };
         let hello = Handshake {
             version: VERSION.to_string(),
@@ -200,6 +270,11 @@ impl Connection {
     /// Bytes para el cliente. Vacía la salida.
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Identificador de la conexión: el del saludo y el de `CONNECTION_ID()`.
+    pub fn id(&self) -> u32 {
+        self.id
     }
 
     /// `true` si el cliente ya se autenticó.
@@ -315,37 +390,126 @@ impl Connection {
     /// La orden que esperaba a otra transacción deja de esperar: responde con el error
     /// 1205 (`ER_LOCK_WAIT_TIMEOUT`) y sigue con lo que haya llegado después. La
     /// sentencia ya se había deshecho al empezar a esperar.
-    pub fn cancel_wait<D: Disk>(&mut self, engine: &mut Engine<D>) -> Step {
+    pub fn cancel_wait<D: Disk>(
+        &mut self,
+        engine: &mut Engine<D>,
+        why: Cancel,
+        watch: &mut dyn Watch,
+    ) -> Step {
         if self.pending.take().is_some() {
-            self.send_error(1205, "se agotó la espera de un bloqueo");
+            match why {
+                Cancel::Timeout => self.send_error(1205, "se agotó la espera de un bloqueo"),
+                Cancel::Killed => {
+                    self.send_error(INTERRUPTED, "se interrumpió la ejecución de la sentencia");
+                }
+            }
         }
-        self.pump(engine)
+        self.pump(engine, watch)
+    }
+
+    /// `true` si su orden en curso espera a otra transacción.
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// La respuesta al `KILL` que esperaba ([`Step::Kill`]); después sigue con lo que
+    /// haya llegado.
+    pub fn killed<D: Disk>(
+        &mut self,
+        engine: &mut Engine<D>,
+        verdict: Verdict,
+        watch: &mut dyn Watch,
+    ) -> Step {
+        if let Some(id) = self.asking.take() {
+            match verdict {
+                Verdict::Done => self.send_ok(0, 0, false),
+                Verdict::Unknown => self.send_error(
+                    1094,
+                    format!(
+                        "no hay una conexión {id} que puedas cortar: las de otra cuenta \
+                         necesitan el permiso CREATE USER en *.*"
+                    ),
+                ),
+                Verdict::Own => {
+                    self.send_error(INTERRUPTED, "se interrumpió la ejecución de la sentencia");
+                }
+            }
+        }
+        self.pump(engine, watch)
     }
 
     /// Bytes recibidos del cliente.
     pub fn receive<D: Disk>(&mut self, engine: &mut Engine<D>, bytes: &[u8]) -> Step {
+        self.receive_watched(engine, bytes, &mut Unwatched)
+    }
+
+    /// Como [`Connection::receive`], con quien vigila las sentencias que se ejecuten.
+    pub fn receive_watched<D: Disk>(
+        &mut self,
+        engine: &mut Engine<D>,
+        bytes: &[u8],
+        watch: &mut dyn Watch,
+    ) -> Step {
         if matches!(self.state, State::Closed) {
             return Step::Close;
         }
         self.framer.feed(bytes);
-        self.pump(engine)
+        self.pump(engine, watch)
+    }
+
+    /// Guarda bytes recibidos sin ejecutar nada: los leerá la siguiente llamada a
+    /// [`Connection::receive`]. Solo para una conexión ya autenticada, mientras el motor
+    /// está ocupado con la sentencia de otra.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if matches!(self.state, State::Ready) {
+            self.framer.feed(bytes);
+        }
+    }
+
+    /// Si la siguiente orden de esta conexión, aún sin leer, es un `KILL`: a qué
+    /// conexión y si es solo a su sentencia. No consume ni ejecuta nada.
+    pub fn peek_kill(&self) -> Option<(u64, bool)> {
+        if !matches!(self.state, State::Ready) || self.pending.is_some() || self.asking.is_some() {
+            return None;
+        }
+        let message = self.framer.peek(0)?;
+        // Un `KILL` es corto: lo demás ni se decodifica ni se analiza.
+        if message.len() > PEEK || message.first() != Some(&0x03) {
+            return None;
+        }
+        let Ok(Command::Query { sql, .. }) = Command::decode(message, self.caps) else {
+            return None;
+        };
+        match kabi_sql::parse(&sql).ok()?.statement {
+            Statement::Kill { query, id } => Some((id, query)),
+            _ => None,
+        }
     }
 
     /// Vuelve a intentar la orden que esperaba a otra transacción y sigue con lo que
     /// haya llegado después.
     pub fn resume<D: Disk>(&mut self, engine: &mut Engine<D>) -> Step {
+        self.resume_watched(engine, &mut Unwatched)
+    }
+
+    /// Como [`Connection::resume`], con quien vigila las sentencias.
+    pub fn resume_watched<D: Disk>(
+        &mut self,
+        engine: &mut Engine<D>,
+        watch: &mut dyn Watch,
+    ) -> Step {
         if let Some(c) = self.pending.take() {
-            match self.command(engine, c) {
+            match self.command(engine, c, watch) {
                 Step::Continue => {}
                 step => return step,
             }
         }
-        self.pump(engine)
+        self.pump(engine, watch)
     }
 
-    fn pump<D: Disk>(&mut self, engine: &mut Engine<D>) -> Step {
+    fn pump<D: Disk>(&mut self, engine: &mut Engine<D>, watch: &mut dyn Watch) -> Step {
         loop {
-            if self.pending.is_some() {
+            if self.pending.is_some() || self.asking.is_some() {
                 // Las órdenes van en orden: la siguiente espera a esta.
                 return Step::Continue;
             }
@@ -374,7 +538,7 @@ impl Connection {
                 State::Ready => {
                     self.state = State::Ready;
                     match Command::decode(&message, self.caps) {
-                        Ok(c) => self.command(engine, c),
+                        Ok(c) => self.command(engine, c, watch),
                         // `ER_MALFORMED_PACKET`: la conexión sigue.
                         Err(e) => {
                             self.send_error(1835, e.to_string());
@@ -507,6 +671,7 @@ impl Connection {
                 };
             }
         }
+        s.set_id(u64::from(self.id));
         self.session = Some(s);
         self.state = State::Ready;
         self.framer.set_limit(MAX_MESSAGE);
@@ -545,21 +710,27 @@ impl Connection {
         self.send_end(true);
     }
 
-    /// Envía el resultado de una sentencia. `Some` si hay que esperar.
-    fn reply(&mut self, r: Result<Outcome, Failure>, binary: bool) -> Option<TxnId> {
+    /// Envía el resultado de una sentencia. Devuelve lo que falta para acabarla.
+    fn reply(&mut self, r: Result<Outcome, Failure>, binary: bool) -> Option<Rest> {
         match r {
             Ok(Outcome::Rows { columns, rows }) => self.send_rows(&columns, &rows, binary),
             Ok(Outcome::Done { affected }) => {
                 let id = self.session.as_ref().map_or(0, Session::last_insert_id);
                 self.send_ok(affected, id, false);
             }
+            Ok(Outcome::Kill { query, id }) => return Some(Rest::Kill { id, query }),
             Err(Failure::Error(e)) => self.send_failure(&e),
-            Err(Failure::Wait(t)) => return Some(t),
+            Err(Failure::Wait(t)) => return Some(Rest::Wait(t)),
         }
         None
     }
 
-    fn command<D: Disk>(&mut self, engine: &mut Engine<D>, c: Command) -> Step {
+    fn command<D: Disk>(
+        &mut self,
+        engine: &mut Engine<D>,
+        c: Command,
+        watch: &mut dyn Watch,
+    ) -> Step {
         let Some(mut s) = self.session.take() else {
             unreachable!("solo se ejecuta con una sesión");
         };
@@ -576,17 +747,17 @@ impl Connection {
                 return Step::Continue;
             }
             Command::Query { sql, .. } => {
-                let r = engine.execute(&mut s, sql, &[]);
+                let r = engine.execute_watched(&mut s, sql, &[], watch);
                 self.session = Some(s);
-                wait = self.reply(r, false);
-                return self.finish(c, wait);
+                let rest = self.reply(r, false);
+                return self.finish(c, rest);
             }
             Command::InitDb(db) => {
                 let quoted = db.replace('`', "``");
                 let r = engine.execute(&mut s, &format!("USE `{quoted}`"), &[]);
                 self.session = Some(s);
-                wait = self.reply(r, false);
-                return self.finish(c, wait);
+                let rest = self.reply(r, false);
+                return self.finish(c, rest);
             }
             Command::StmtPrepare(sql) => match engine.prepare(&mut s, sql) {
                 Ok((id, params)) => {
@@ -652,10 +823,10 @@ impl Connection {
                     }
                 };
                 stmt.types = Some(e.types);
-                let r = engine.execute_prepared(&mut s, *id, &e.values);
+                let r = engine.execute_prepared_watched(&mut s, *id, &e.values, watch);
                 self.session = Some(s);
-                wait = self.reply(r, true);
-                return self.finish(c, wait);
+                let rest = self.reply(r, true);
+                return self.finish(c, rest);
             }
             Command::StmtClose(id) => {
                 // Sin respuesta.
@@ -719,12 +890,17 @@ impl Connection {
         }
     }
 
-    /// Tras una sentencia: si tiene que esperar, se guarda para repetirla.
-    fn finish(&mut self, c: Command, wait: Option<TxnId>) -> Step {
-        match wait {
-            Some(t) => {
+    /// Tras una sentencia: si tiene que esperar, se guarda para repetirla; si es un
+    /// `KILL`, su respuesta queda pendiente de quien tiene las conexiones.
+    fn finish(&mut self, c: Command, rest: Option<Rest>) -> Step {
+        match rest {
+            Some(Rest::Wait(t)) => {
                 self.pending = Some(c);
                 Step::Wait(t)
+            }
+            Some(Rest::Kill { id, query }) => {
+                self.asking = Some(id);
+                Step::Kill { id, query }
             }
             None => Step::Continue,
         }

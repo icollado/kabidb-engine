@@ -149,6 +149,19 @@ impl Client {
         }
     }
 
+    /// `true` si el servidor aún no le ha enviado nada que no haya leído.
+    fn silent(&mut self) -> bool {
+        let s = match &mut self.io {
+            Io::Plain(s) => &*s,
+            Io::Tls(s) => &s.sock,
+        };
+        s.set_nonblocking(true).unwrap();
+        let quiet =
+            matches!(s.peek(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        s.set_nonblocking(false).unwrap();
+        quiet
+    }
+
     fn write(&mut self, message: &[u8]) {
         let mut wire = Vec::new();
         write_message(message, &mut self.seq, &mut wire);
@@ -658,4 +671,225 @@ fn the_certificate_has_a_fingerprint() {
         "{e}"
     );
     assert!(kabi_server::server::fingerprint(&dir.0.join("no.crt")).is_err());
+}
+
+/// Una tabla de `n` filas y una consulta sobre ella que no acaba en mucho rato: tres
+/// veces la tabla, con una condición que no se puede resolver con un índice y que
+/// ninguna fila cumple.
+fn slow(c: &mut Client, n: usize) -> &'static str {
+    c.ok("create database if not exists app");
+    c.ok("create table app.big (x int primary key)");
+    let values: Vec<String> = (0..n).map(|i| format!("({i})")).collect();
+    c.ok(&format!("insert into app.big values {}", values.join(",")));
+    "select count(*) from app.big a join app.big b join app.big c where a.x + b.x + c.x < 0"
+}
+
+fn id_of(c: &mut Client) -> String {
+    c.one("select connection_id()")
+}
+
+/// Hito 12: una sentencia en curso se corta desde otra conexión, aunque el motor esté
+/// ocupado con ella.
+#[test]
+fn a_running_statement_is_killed_from_another_connection() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    let id = id_of(&mut a);
+    let mut b = root(&s);
+    assert_ne!(id_of(&mut b), id);
+    a.ok("begin");
+    a.ok("insert into app.big values (-1)");
+    a.send_query(sql);
+    // Lo que A envía con su consulta ya en curso espera a que acabe, y no se pierde.
+    thread::sleep(Duration::from_millis(150));
+    a.send_query("select 7");
+    thread::sleep(Duration::from_millis(150));
+    let before = Instant::now();
+    assert_eq!(b.query(&format!("kill query {id}")), Ok(Vec::new()));
+    // A recibe el error 1317 enseguida, no cuando la consulta habría acabado.
+    a.seq = 1;
+    assert_eq!(a.result(), Err(1317));
+    a.seq = 1;
+    assert_eq!(a.result(), Ok(vec![vec![Some("7".to_string())]]));
+    let waited = before.elapsed();
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    // Solo se deshizo esa sentencia: la conexión y su transacción siguen.
+    assert_eq!(a.one("select count(*) from app.big where x < 0"), "1");
+    a.ok("commit");
+    // Lo que B envió mientras tanto se atendió después, en su orden.
+    assert_eq!(b.one("select count(*) from app.big where x < 0"), "1");
+    // Cortar la sentencia de una conexión que no hace nada no cambia nada.
+    assert_eq!(b.query(&format!("kill query {id}")), Ok(Vec::new()));
+    assert_eq!(a.one("select 1"), "1");
+    // Y otra vez: la misma conexión corta a la misma, sin transacción de por medio.
+    a.send_query(sql);
+    thread::sleep(Duration::from_millis(300));
+    assert!(a.silent(), "la consulta sigue en curso");
+    assert_eq!(b.query(&format!("kill query {id}")), Ok(Vec::new()));
+    assert_eq!(a.result(), Err(1317));
+    assert_eq!(a.one("select count(*) from app.big"), "401");
+}
+
+/// Las órdenes que llegan mientras otra conexión ejecuta no se pierden ni se
+/// adelantan: solo un `KILL` para la que ejecuta tiene efecto antes de tiempo.
+#[test]
+fn other_connections_wait_their_turn_during_a_statement() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    let id = id_of(&mut a);
+    a.ok("create table app.log (n int primary key)");
+    let mut b = root(&s);
+    let mut c = root(&s);
+    // Para cortar hace falta una conexión ya abierta: mientras el motor ejecuta no
+    // entra nadie nuevo.
+    let mut d = root(&s);
+    let leaver = root(&s);
+    a.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    // Que otro cliente se vaya no corta la consulta de A.
+    drop(leaver);
+    // B escribe; C corta a una conexión que no existe.
+    b.send_query("insert into app.log values (1)");
+    c.send_query("kill query 999999");
+    thread::sleep(Duration::from_millis(200));
+    // Nada de eso ha parado a A, ni ha tenido aún respuesta: A sigue ejecutando hasta
+    // que D la corta.
+    assert!(a.silent() && b.silent() && c.silent());
+    d.send_query(&format!("kill query {id}"));
+    assert_eq!(a.result(), Err(1317));
+    assert_eq!(b.result(), Ok(Vec::new()));
+    assert_eq!(c.result(), Err(1094));
+    assert_eq!(d.result(), Ok(Vec::new()));
+    assert_eq!(a.one("select count(*) from app.log"), "1");
+}
+
+/// Quién puede cortar a quién: cada cuenta, a las suyas; a las de otra, solo con
+/// `CREATE USER` global. Y lo que no se puede cortar no se distingue de lo que no
+/// existe.
+#[test]
+fn killing_needs_the_same_account_or_a_privilege() {
+    let (dir, s) = server(|_| {});
+    let mut r = root(&s);
+    let sql = slow(&mut r, 400);
+    r.ok(&format!("create user ana identified by '{PW}'"));
+    r.ok(&format!("create user luis identified by '{PW}'"));
+    r.ok(&format!("create user jefa identified by '{PW}'"));
+    r.ok("grant select on app.* to ana");
+    r.ok("grant create user on *.* to jefa");
+    let login = |user: &str| {
+        let mut c = Client::connect(s.addr).unwrap();
+        c.start_tls(&dir.0);
+        c.login(user, PW).unwrap();
+        c
+    };
+    let mut ana = login("ana");
+    let mut luis = login("luis");
+    let mut jefa = login("jefa");
+    let id = id_of(&mut ana);
+    // Luis no puede: para él esa conexión no existe, haga algo o no.
+    assert_eq!(luis.query(&format!("kill query {id}")), Err(1094));
+    assert_eq!(luis.query(&format!("kill {id}")), Err(1094));
+    ana.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    luis.send_query(&format!("kill query {id}"));
+    thread::sleep(Duration::from_millis(300));
+    // La consulta de Ana sigue; la corta quien tiene el permiso.
+    assert!(ana.silent() && luis.silent());
+    jefa.send_query(&format!("kill query {id}"));
+    assert_eq!(ana.result(), Err(1317));
+    assert_eq!(luis.result(), Err(1094));
+    assert_eq!(jefa.result(), Ok(Vec::new()));
+    // Ana corta a otra conexión suya.
+    let mut ana2 = login("ana");
+    let id2 = id_of(&mut ana2);
+    ana2.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(ana.query(&format!("kill query {id2}")), Ok(Vec::new()));
+    assert_eq!(ana2.result(), Err(1317));
+}
+
+/// `KILL CONNECTION` cierra la conexión y deshace su transacción; `KILL QUERY` corta
+/// también una espera de un bloqueo; y una conexión se puede cortar a sí misma.
+#[test]
+fn kill_connection_lock_waits_and_oneself() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    a.ok("create database app");
+    a.ok("create table app.t (id int primary key, v int)");
+    a.ok("insert into app.t values (1, 0)");
+    let mut b = root(&s);
+    let mut c = root(&s);
+    let (ida, idb) = (id_of(&mut a), id_of(&mut b));
+    a.ok("begin");
+    a.ok("update app.t set v = 1 where id = 1");
+    // B espera la fila de A: cortar su sentencia la saca de la espera con 1317.
+    b.send_query("update app.t set v = 2 where id = 1");
+    thread::sleep(Duration::from_millis(150));
+    let before = Instant::now();
+    assert_eq!(c.query(&format!("kill query {idb}")), Ok(Vec::new()));
+    assert_eq!(b.result(), Err(1317));
+    assert!(before.elapsed() < Duration::from_secs(5));
+    assert_eq!(b.one("select 1"), "1");
+    // B vuelve a esperar y ahora se corta la conexión de A: su transacción se deshace
+    // y B pasa.
+    b.send_query("update app.t set v = 3 where id = 1");
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(c.query(&format!("kill connection {ida}")), Ok(Vec::new()));
+    assert_eq!(b.result(), Ok(Vec::new()));
+    assert_eq!(b.one("select v from app.t"), "3");
+    a.send_query("select 1");
+    assert_eq!(a.read(), None, "la conexión cortada está cerrada");
+    assert_eq!(c.query(&format!("kill {ida}")), Err(1094));
+    // A sí misma: su sentencia es la interrumpida; entera, además se cierra.
+    assert_eq!(b.query(&format!("kill query {idb}")), Err(1317));
+    assert_eq!(b.one("select 1"), "1");
+    assert_eq!(b.query(&format!("kill {idb}")), Err(1317));
+    b.send_query("select 1");
+    assert_eq!(b.read(), None);
+    // Una expresión en vez del número aún no se admite, y no se ignora.
+    assert_eq!(c.query("kill query connection_id()"), Err(1235));
+}
+
+/// `max_execution_time` corta las consultas que tardan más, y solo las consultas.
+#[test]
+fn max_execution_time_stops_long_selects() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    assert_eq!(a.one("select @@max_execution_time"), "0");
+    a.ok("set max_execution_time = 300");
+    let before = Instant::now();
+    assert_eq!(a.query(sql), Err(3024));
+    let took = before.elapsed();
+    assert!(
+        took >= Duration::from_millis(300) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    // La conexión sigue, y una consulta corta no se entera.
+    assert_eq!(a.one("select count(*) from app.big"), "400");
+    assert_eq!(a.query("set max_execution_time = -1"), Err(1232));
+    a.ok("set max_execution_time = default");
+    assert_eq!(a.one("select @@max_execution_time"), "0");
+}
+
+/// Si el cliente se va con su consulta en curso, nadie va a leer el resultado: se
+/// corta sola y el servidor atiende a los demás.
+#[test]
+fn a_statement_stops_when_its_client_leaves() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 1500);
+    let mut b = root(&s);
+    a.ok("begin");
+    a.ok("insert into app.big values (-1)");
+    a.send_query(sql);
+    thread::sleep(Duration::from_millis(300));
+    b.send_query("select count(*) from app.big");
+    thread::sleep(Duration::from_millis(200));
+    assert!(b.silent(), "el motor sigue con la consulta de A");
+    drop(a);
+    // Sin el corte, esa consulta tardaría mucho más que lo que espera B.
+    assert_eq!(b.result(), Ok(vec![vec![Some("1500".to_string())]]));
 }

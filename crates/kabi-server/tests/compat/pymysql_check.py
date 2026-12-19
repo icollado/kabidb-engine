@@ -59,6 +59,68 @@ c.rollback()
 cur.execute("select count(*) from t")
 assert cur.fetchone() == (3,)
 c.ping()
+
+# Hito 12. Las columnas dicen de qué tabla salen, y el identificador de la conexión es
+# el del saludo.
+cur.execute("select id, name as n, price + 1 from t as x where id = 1")
+fields = cur._result.fields
+assert (fields[0].db, fields[0].table_name, fields[0].org_table, fields[0].org_name) == (
+    b"compat",
+    "x",
+    "t",
+    "id",
+), vars(fields[0])
+assert (fields[1].name, fields[1].org_name, fields[1].org_table) == ("n", "name", "t")
+assert fields[2].org_table == "" and fields[2].table_name == ""
+cur.execute("select connection_id()")
+assert cur.fetchone() == (c.thread_id(),)
+
+# Otra conexión corta una consulta en curso: la conexión cortada sigue viva.
+import threading
+import time
+
+cur.execute("create table big (x int primary key)")
+cur.execute("insert into big values " + ",".join(f"({i})" for i in range(400)))
+c.commit()
+killer = connect()
+slow = "select count(*) from big a join big b join big c where a.x + b.x + c.x < 0"
+
+
+def kill_soon():
+    time.sleep(0.5)
+    killer.cursor().execute(f"kill query {c.thread_id()}")
+
+
+t = threading.Thread(target=kill_soon)
+t.start()
+started = time.time()
+try:
+    cur.execute(slow)
+    raise SystemExit("MAL: la consulta cortada acabó")
+except pymysql.err.OperationalError as e:
+    assert e.args[0] == 1317, e.args
+t.join()
+assert time.time() - started < 10
+cur.execute("select count(*) from big")
+assert cur.fetchone() == (400,)
+# Y `max_execution_time` la corta sola.
+cur.execute("set max_execution_time = 300")
+try:
+    cur.execute(slow)
+    raise SystemExit("MAL: la consulta no se cortó por tiempo")
+except pymysql.err.OperationalError as e:
+    assert e.args[0] == 3024, e.args
+cur.execute("set max_execution_time = 0")
+# `KILL` a secas cierra la conexión.
+victim = connect()
+killer.cursor().execute(f"kill {victim.thread_id()}")
+try:
+    victim.cursor().execute("select 1")
+    raise SystemExit("MAL: la conexión cortada sigue abierta")
+except (pymysql.err.OperationalError, pymysql.err.InterfaceError):
+    pass
+killer.close()
+cur.execute("drop table big")
 cur.execute("drop table t")
 c.close()
 

@@ -818,6 +818,13 @@ pub enum Statement {
     PurgeTable(ObjectName),
     /// `PURGE RECYCLEBIN`.
     PurgeRecycleBin,
+    /// `KILL [CONNECTION | QUERY] id`.
+    Kill {
+        /// `QUERY`: solo la sentencia en curso; si no, la conexión entera.
+        query: bool,
+        /// Identificador de la conexión (`CONNECTION_ID()`).
+        id: u64,
+    },
     /// `EXPORT SCHEMA`.
     Export(Export),
     /// `CREATE USER` o `CREATE ROLE`.

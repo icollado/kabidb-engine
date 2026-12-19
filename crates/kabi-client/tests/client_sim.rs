@@ -143,6 +143,7 @@ impl Transport for Pipe {
                 Step::StartTls => self.tls_asked = true,
                 Step::Close => break,
                 Step::Wait(_) => panic!("una sola sesión no espera a nadie"),
+                Step::Kill { .. } => panic!("nadie pide un KILL"),
             }
         }
         self.log.borrow_mut().cuts.push(served);
@@ -383,6 +384,7 @@ impl Sim {
             }),
             Err(kabi_sql::Failure::Error(e)) => Err(e.code),
             Err(kabi_sql::Failure::Wait(_)) => panic!("el motor directo no espera a nadie"),
+            Ok(kabi_sql::Outcome::Kill { .. }) => panic!("nadie pide un KILL"),
         }
     }
 

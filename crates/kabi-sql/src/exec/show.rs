@@ -576,10 +576,12 @@ fn result(names: &[&str], rows: Vec<Row>) -> (Vec<ResultColumn>, Vec<Row>) {
             Some(name) => ResultColumn {
                 name: name.to_string(),
                 ty: Ty::Int,
+                origin: None,
             },
             None => ResultColumn {
                 name: name.to_string(),
                 ty: Ty::Str(Collation::Utf8mb4AiCi, Coercibility::Implicit),
+                origin: None,
             },
         })
         .collect();

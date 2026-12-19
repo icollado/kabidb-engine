@@ -17,7 +17,7 @@
 
 use super::access::{self, Choice, Path, Probe, Source};
 use super::bind::{self, Scope};
-use super::{Cx, ResultColumn, Run, fail, pending};
+use super::{Cx, Origin, ResultColumn, Run, fail, pending};
 use crate::ast::{
     AggFunc, Expr, Ext, JoinKind, JoinOn, Lock, LockWait, OrderItem, PlainExpr, Query, Select,
     SelectItem, SetExpr, TableRef,
@@ -74,6 +74,8 @@ pub(crate) struct Field {
     ty: ColumnType,
     /// Columna repetida de un `USING`: no sale en `*` ni se ve sin calificar.
     hidden: bool,
+    /// Columna de una tabla de la que sale tal cual.
+    origin: Option<Rc<Origin>>,
 }
 
 /// Tipo de columna para un valor de tipo `ty`.
@@ -888,6 +890,7 @@ impl<D: Disk> Q<'_, '_, D> {
                 name: Some(n.clone()),
                 ty: *ty,
                 hidden: false,
+                origin: None,
             });
         }
         let plan = self.source(Src::Catalog, label, cols, fields);
@@ -911,8 +914,24 @@ impl<D: Disk> Q<'_, '_, D> {
         let scope = Scope::new(&schema, &d, alias);
         let label = alias.clone().unwrap_or_else(|| d.name.clone());
         let mut fields = Vec::with_capacity(scope.cols.len());
-        for (n, ty) in &scope.cols {
+        for ((n, ty), (pos, c)) in scope.cols.iter().zip(d.visible()) {
             let id = self.id();
+            let alone = |i: &kabi_catalog::Index| {
+                i.unique && i.columns.len() == 1 && usize::from(i.columns[0].0) == pos
+            };
+            let origin = Origin {
+                schema: schema.clone(),
+                table: d.name.clone(),
+                alias: label.clone(),
+                column: n.clone(),
+                primary: d
+                    .primary
+                    .columns
+                    .iter()
+                    .any(|(p, _)| usize::from(*p) == pos),
+                unique: d.secondary.iter().any(alone),
+                auto_increment: c.auto_increment,
+            };
             fields.push(Field {
                 id,
                 schema: alias.is_none().then(|| schema.clone()),
@@ -920,6 +939,7 @@ impl<D: Disk> Q<'_, '_, D> {
                 name: Some(n.clone()),
                 ty: *ty,
                 hidden: false,
+                origin: Some(Rc::new(origin)),
             });
         }
         Ok(self.source(Src::Table { d, stats }, label, scope.cols, fields))
@@ -976,6 +996,7 @@ impl<D: Disk> Q<'_, '_, D> {
                         name: Some(c.name.clone()),
                         ty: column_type(c.ty),
                         hidden: false,
+                        origin: None,
                     });
                 }
                 let cols = fields
@@ -1236,6 +1257,17 @@ impl<D: Disk> Q<'_, '_, D> {
         for (_, _, src) in &items {
             pend_items.push(item_expr(self, src, Some(&aggs))?);
         }
+        // Un elemento que es una columna de una tabla, tal cual, dice de cuál.
+        let origins: Vec<Option<Origin>> = pend_items
+            .iter()
+            .map(|p| match &p.plain {
+                PlainExpr::Col(n) if p.subs.is_empty() => match parse_syn(n) {
+                    Some((b'o', i)) => own.get(i).and_then(|f| f.origin.as_deref().cloned()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         // `HAVING` puede usar un alias de la lista de selección.
         let having = match &sel.having {
             None => None,
@@ -1344,6 +1376,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     name: named.and_then(|f| f.name.clone()),
                     ty: column_type(c.typed.ty()),
                     hidden: false,
+                    origin: None,
                 });
                 keys.push(c);
             }
@@ -1358,6 +1391,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     name: None,
                     ty,
                     hidden: false,
+                    origin: None,
                 });
                 specs.push(spec);
             }
@@ -1429,9 +1463,11 @@ impl<D: Disk> Q<'_, '_, D> {
         let columns = items
             .iter()
             .zip(&out_items)
-            .map(|((name, _, _), c)| ResultColumn {
+            .zip(origins)
+            .map(|(((name, _, _), c), origin)| ResultColumn {
                 name: name.clone(),
                 ty: c.typed.ty(),
+                origin,
             })
             .collect();
         Ok((
@@ -1549,6 +1585,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     columns.push(ResultColumn {
                         name: a.name.clone(),
                         ty: t.ty(),
+                        origin: None,
                     });
                     unify.push(t);
                 }
@@ -2071,6 +2108,7 @@ fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<
     };
     let mut out = Vec::new();
     let mut see = |q: &mut Q<'_, '_, D>, (pk, row): &(Vec<u8>, Row)| -> Run<()> {
+        q.cx.tick(q.db, 1)?;
         if !passes(q, row)? {
             return Ok(());
         }
@@ -2103,6 +2141,7 @@ fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<
 }
 
 fn run_plan<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<Row>> {
+    q.cx.tick(q.db, 1)?;
     let rows = run_node(q, p, env)?;
     let (loops, n) = p.stat.get();
     p.stat.set((loops + 1, n + rows.len() as u64));
@@ -2136,6 +2175,8 @@ fn run_node<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<R
                     out.push(row);
                     continue;
                 }
+                // Un producto en memoria también es trabajo.
+                q.cx.tick(q.db, rows.len())?;
                 for r in rows {
                     let mut row = l.clone();
                     row.extend(r);
@@ -2147,6 +2188,7 @@ fn run_node<D: Disk>(q: &mut Q<'_, '_, D>, p: &Plan, env: &[Value]) -> Run<Vec<R
         Node::Filter { input, cond } => {
             let mut out = Vec::new();
             for row in run_plan(q, input, env)? {
+                q.cx.tick(q.db, 1)?;
                 if cond.truth(q, &row, env)? {
                     out.push(row);
                 }
@@ -2243,6 +2285,7 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
     for f in &p.filters {
         let mut kept = Vec::with_capacity(rows.len());
         for row in rows {
+            q.cx.tick(q.db, 1)?;
             if f.truth(q, &row, env)? {
                 kept.push(row);
             }
@@ -2270,6 +2313,8 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
         }
         let mut post = Vec::with_capacity(n);
         for (g, members) in groups.iter().enumerate() {
+            // Agregar un grupo es recorrer sus filas.
+            q.cx.tick(q.db, members.len())?;
             let mut row = match firsts[g] {
                 Some(i) => key_rows[i].clone(),
                 None => Vec::new(),
@@ -2284,6 +2329,7 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
     if let Some(h) = &p.having {
         let mut kept = Vec::with_capacity(rows.len());
         for row in rows {
+            q.cx.tick(q.db, 1)?;
             if h.truth(q, &row, env)? {
                 kept.push(row);
             }
@@ -2293,6 +2339,7 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
     // Lista de selección y claves de orden.
     let mut out: Vec<(Row, Row)> = Vec::with_capacity(rows.len());
     for row in &rows {
+        q.cx.tick(q.db, 1)?;
         let mut vals = Vec::with_capacity(p.items.len());
         for c in &p.items {
             vals.push(c.eval(q, row, env)?);

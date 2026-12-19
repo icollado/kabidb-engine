@@ -749,6 +749,10 @@ impl Display for Statement {
             }
             Statement::PurgeTable(t) => write!(f, "PURGE TABLE {t}"),
             Statement::PurgeRecycleBin => f.write_str("PURGE RECYCLEBIN"),
+            Statement::Kill { query, id } => {
+                let what = if *query { "QUERY" } else { "CONNECTION" };
+                write!(f, "KILL {what} {id}")
+            }
             Statement::Export(e) => {
                 f.write_str("EXPORT SCHEMA ")?;
                 join(f, &e.schemas, ", ", |f, s| ident(f, s))?;

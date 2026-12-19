@@ -127,7 +127,66 @@ pub struct ResultColumn {
     pub name: String,
     /// Tipo.
     pub ty: Ty,
+    /// De qué columna sale, si es una columna de una tabla tal cual.
+    pub origin: Option<Origin>,
 }
+
+/// La columna de una tabla de la que sale, sin cambios, una columna de un resultado.
+/// Una expresión, o una columna de una tabla derivada o de una unión, no tiene.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// Esquema de la tabla.
+    pub schema: String,
+    /// Tabla.
+    pub table: String,
+    /// Alias con el que se leyó, o su nombre.
+    pub alias: String,
+    /// Columna.
+    pub column: String,
+    /// Es de la clave primaria.
+    pub primary: bool,
+    /// Tiene un índice único para ella sola.
+    pub unique: bool,
+    /// Es `AUTO_INCREMENT`.
+    pub auto_increment: bool,
+}
+
+/// Lo que el motor pregunta mientras ejecuta una sentencia, cada [`QUANTUM`] filas de
+/// trabajo ([`Engine::set_quantum`]). Ver "Diseño del hito 12".
+pub trait Watch {
+    /// Un reloj que solo avanza, en milisegundos: con él se mide `max_execution_time`.
+    fn now_ms(&mut self) -> u64;
+    /// La sesión de quien ha pedido que la sentencia pare (`KILL`), si alguien lo ha
+    /// pedido. Cada petición se enseña una vez. El motor comprueba si puede.
+    fn killer(&mut self) -> Option<&Session>;
+    /// `true` si quien lanzó la sentencia ya no está para recibir el resultado: se
+    /// corta, porque nadie lo va a leer.
+    fn abandoned(&mut self) -> bool {
+        false
+    }
+}
+
+/// El vigilante de quien no vigila: nadie pide parar y el tiempo no pasa.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unwatched;
+
+impl Watch for Unwatched {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        None
+    }
+}
+
+/// Filas de trabajo entre dos preguntas al vigilante.
+pub const QUANTUM: usize = 1024;
+
+/// `ER_QUERY_INTERRUPTED` (1317): alguien la canceló con `KILL`.
+pub const INTERRUPTED: u16 = 1317;
+/// `ER_QUERY_TIMEOUT` (3024): pasó de `max_execution_time`.
+pub const TIMED_OUT: u16 = 3024;
 
 /// Resultado de una sentencia.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +203,14 @@ pub enum Outcome {
         /// Filas afectadas, contadas como MySQL: las cambiadas de verdad en un
         /// `UPDATE`, y 2 por cada fila que `ON DUPLICATE KEY UPDATE` cambia.
         affected: u64,
+    },
+    /// `KILL`: el motor no tiene las conexiones. Quien las tiene busca esa, pregunta a
+    /// [`Engine::may_kill`] y la corta.
+    Kill {
+        /// Solo la sentencia en curso; si no, la conexión entera.
+        query: bool,
+        /// Identificador de la conexión.
+        id: u64,
     },
 }
 
@@ -193,6 +260,12 @@ impl Session {
     /// Identificador de la conexión (`CONNECTION_ID()`).
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Cambia el identificador: el servidor pone el de su saludo, para que
+    /// `CONNECTION_ID()` y `KILL` hablen del mismo número.
+    pub fn set_id(&mut self, id: u64) {
+        self.id = id;
     }
 
     /// Esquema actual (`USE`).
@@ -264,6 +337,14 @@ pub(crate) struct Cx<'a> {
     pub acl: std::cell::OnceCell<Vec<(Level, u16)>>,
     /// Con qué se derivan las contraseñas nuevas.
     pub kdf: Option<&'a RefCell<auth::Kdf>>,
+    /// Quien vigila la sentencia.
+    pub watch: RefCell<Option<&'a mut dyn Watch>>,
+    /// Trabajo hecho desde la última pregunta al vigilante.
+    pub work: std::cell::Cell<usize>,
+    /// Hora del vigilante a la que la sentencia tiene que haber acabado.
+    pub deadline: Option<u64>,
+    /// Trabajo entre dos preguntas al vigilante.
+    pub quantum: usize,
 }
 
 impl Cx<'_> {
@@ -277,6 +358,45 @@ impl Cx<'_> {
             s.full_scans += 1;
         }
         self.stats.set(s);
+    }
+
+    /// Apunta `work` filas de trabajo y, cada [`QUANTUM`], pregunta al vigilante si
+    /// la sentencia tiene que parar: por tiempo (3024) o porque alguien que puede lo
+    /// ha pedido (1317). Quien pide sin poder no cambia nada.
+    pub fn tick<D: Disk>(&self, db: &mut Database<D>, work: usize) -> Run<()> {
+        let done = self.work.get().saturating_add(work.max(1));
+        if done < self.quantum {
+            self.work.set(done);
+            return Ok(());
+        }
+        self.work.set(0);
+        let mut guard = self.watch.borrow_mut();
+        let Some(watch) = guard.as_mut() else {
+            return Ok(());
+        };
+        if let Some(deadline) = self.deadline
+            && watch.now_ms() >= deadline
+        {
+            return Err(fail(
+                TIMED_OUT,
+                "la consulta se interrumpió: pasó de max_execution_time",
+            ));
+        }
+        if watch.abandoned() {
+            return Err(fail(
+                INTERRUPTED,
+                "la sentencia se interrumpió: su cliente cerró la conexión",
+            ));
+        }
+        if let Some(by) = watch.killer()
+            && auth::may_kill(db, by, self.s)
+        {
+            return Err(fail(
+                INTERRUPTED,
+                "se interrumpió la ejecución de la sentencia",
+            ));
+        }
+        Ok(())
     }
 
     /// Derivación de contraseñas.
@@ -318,6 +438,8 @@ pub struct Engine<D> {
     kdf: RefCell<auth::Kdf>,
     /// Cuentas que pueden usar la autenticación rápida.
     fast: auth::Fast,
+    /// Filas de trabajo entre dos preguntas al vigilante.
+    quantum: usize,
 }
 
 impl<D: Disk> Engine<D> {
@@ -333,7 +455,14 @@ impl<D: Disk> Engine<D> {
                 iterations: auth::KDF_ITERATIONS,
             }),
             fast: auth::Fast::new(),
+            quantum: QUANTUM,
         }
+    }
+
+    /// Filas de trabajo entre dos preguntas al vigilante de una sentencia. Menos de
+    /// [`QUANTUM`] solo tiene sentido en pruebas: preguntar cuesta.
+    pub fn set_quantum(&mut self, rows: usize) {
+        self.quantum = rows.max(1);
     }
 
     /// Fuente de aleatoriedad para las sales de las contraseñas (en producción, la del
@@ -458,8 +587,25 @@ impl<D: Disk> Engine<D> {
         Ok(())
     }
 
+    /// `true` si la sesión `by` puede cortar con `KILL` a la sesión `target`: es de la
+    /// misma cuenta o tiene `CREATE USER` global. Se mira en lo último confirmado.
+    pub fn may_kill(&mut self, by: &Session, target: &Session) -> bool {
+        auth::may_kill(&mut self.db, by, target)
+    }
+
     /// Ejecuta una sentencia con los valores de sus marcadores `?`.
     pub fn execute(&mut self, s: &mut Session, sql: &str, params: &[Value]) -> Run<Outcome> {
+        self.execute_watched(s, sql, params, &mut Unwatched)
+    }
+
+    /// Como [`Engine::execute`], con quien vigila la sentencia: puede cortarla.
+    pub fn execute_watched(
+        &mut self,
+        s: &mut Session,
+        sql: &str,
+        params: &[Value],
+        watch: &mut dyn Watch,
+    ) -> Run<Outcome> {
         let parsed = match parse(sql) {
             Ok(p) => p,
             Err(e) => {
@@ -467,7 +613,8 @@ impl<D: Disk> Engine<D> {
                 return Err(e.into());
             }
         };
-        self.run_statement(s, &parsed.statement, parsed.params, params, parsed.warnings)
+        let (statement, wanted) = (&parsed.statement, parsed.params);
+        self.run_statement(s, statement, wanted, params, parsed.warnings, watch)
     }
 
     /// Prepara una sentencia (el `COM_STMT_PREPARE` del protocolo): la analiza una vez y
@@ -485,10 +632,21 @@ impl<D: Disk> Engine<D> {
 
     /// Ejecuta una sentencia preparada con [`Engine::prepare`].
     pub fn execute_prepared(&mut self, s: &mut Session, id: u32, params: &[Value]) -> Run<Outcome> {
+        self.execute_prepared_watched(s, id, params, &mut Unwatched)
+    }
+
+    /// Como [`Engine::execute_prepared`], con quien vigila la sentencia.
+    pub fn execute_prepared_watched(
+        &mut self,
+        s: &mut Session,
+        id: u32,
+        params: &[Value],
+        watch: &mut dyn Watch,
+    ) -> Run<Outcome> {
         let Some(stored) = s.handles.get(&id).cloned() else {
             return Err(unknown_statement(&id.to_string()));
         };
-        self.run_statement(s, &stored.0, stored.1, params, Vec::new())
+        self.run_statement(s, &stored.0, stored.1, params, Vec::new(), watch)
     }
 
     /// Olvida una sentencia preparada con [`Engine::prepare`]. `false` si no existía.
@@ -516,6 +674,7 @@ impl<D: Disk> Engine<D> {
         wanted: u32,
         params: &[Value],
         warnings: Vec<String>,
+        watch: &mut dyn Watch,
     ) -> Run<Outcome> {
         // `SHOW WARNINGS` enseña los de la sentencia anterior.
         if !matches!(statement, Statement::Show(Show::Warnings)) {
@@ -573,7 +732,7 @@ impl<D: Disk> Engine<D> {
                             .unwrap_or(Value::Null)
                     })
                     .collect();
-                self.run_statement(s, &stored.0, stored.1, &values, Vec::new())
+                self.run_statement(s, &stored.0, stored.1, &values, Vec::new(), watch)
             }
             Statement::Deallocate(name) => match s.prepared.remove(&name.to_lowercase()) {
                 Some(_) => done,
@@ -627,12 +786,22 @@ impl<D: Disk> Engine<D> {
                 );
                 done
             }
-            statement => self.in_txn(s, statement, params),
+            Statement::Kill { query, id } => Ok(Outcome::Kill {
+                query: *query,
+                id: *id,
+            }),
+            statement => self.in_txn(s, statement, params, watch),
         }
     }
 
     /// Ejecuta una sentencia dentro de la transacción de la sesión, o de una propia.
-    fn in_txn(&mut self, s: &mut Session, statement: &Statement, params: &[Value]) -> Run<Outcome> {
+    fn in_txn(
+        &mut self,
+        s: &mut Session,
+        statement: &Statement,
+        params: &[Value],
+        watch: &mut dyn Watch,
+    ) -> Run<Outcome> {
         let (txn, own) = match s.txn {
             Some(t) => (t, false),
             None => (self.db.begin()?, true),
@@ -641,6 +810,13 @@ impl<D: Disk> Engine<D> {
             .now()
             .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         let sp = self.db.txn_manager().savepoint(txn).map_err(DbError::Txn)?;
+        // `max_execution_time` solo corta consultas, como en MySQL.
+        let deadline = match (statement, vars::get(s, "max_execution_time")) {
+            (Statement::Select(_), Ok(Value::Int(ms))) if ms > 0 => {
+                Some(watch.now_ms().saturating_add(ms as u64))
+            }
+            _ => None,
+        };
         let mut cx = Cx {
             s,
             params,
@@ -648,6 +824,10 @@ impl<D: Disk> Engine<D> {
             stats: Default::default(),
             acl: Default::default(),
             kdf: Some(&self.kdf),
+            watch: RefCell::new(Some(watch)),
+            work: Default::default(),
+            deadline,
+            quantum: self.quantum,
         };
         let r = Self::run(&mut self.db, &mut cx, txn, statement);
         let read = cx.stats.get();
@@ -738,6 +918,7 @@ impl<D: Disk> Engine<D> {
                     .map(|n| ResultColumn {
                         name: n.to_string(),
                         ty,
+                        origin: None,
                     })
                     .collect();
                 Ok(Outcome::Rows { columns, rows })
@@ -772,6 +953,10 @@ impl<D: Disk> Engine<D> {
                         stats: Default::default(),
                         acl: Default::default(),
                         kdf: None,
+                        watch: RefCell::new(None),
+                        work: Default::default(),
+                        deadline: None,
+                        quantum: QUANTUM,
                     };
                     let t = bind::typed(&cx, value, None)?;
                     let mut ev = cx.eval(false);
@@ -799,6 +984,10 @@ impl<D: Disk> Engine<D> {
                                 stats: Default::default(),
                                 acl: Default::default(),
                                 kdf: None,
+                                watch: RefCell::new(None),
+                                work: Default::default(),
+                                deadline: None,
+                                quantum: QUANTUM,
                             };
                             let t = bind::typed(&cx, e, None)?;
                             Some(t.eval(&[], &mut cx.eval(false))?)
@@ -937,6 +1126,7 @@ fn export<D: Disk>(db: &mut Database<D>, cx: &mut Cx<'_>, txn: TxnId, e: &Export
     let column = ResultColumn {
         name: name.to_string(),
         ty: Ty::Str(kabi_types::Collation::Utf8mb4AiCi, Coercibility::Coercible),
+        origin: None,
     };
     let rows = lines
         .into_iter()

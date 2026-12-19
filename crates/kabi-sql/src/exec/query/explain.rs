@@ -462,6 +462,7 @@ pub(crate) fn explain<D: Disk>(
     let column = ResultColumn {
         name: "EXPLAIN".to_string(),
         ty: Ty::Str(Collation::Utf8mb4AiCi, Coercibility::Coercible),
+        origin: None,
     };
     Ok((vec![column], vec![vec![Value::Bytes(text.into_bytes())]]))
 }

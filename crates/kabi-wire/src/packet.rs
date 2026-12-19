@@ -75,6 +75,22 @@ impl Framer {
         self.buf.len() + self.message.len()
     }
 
+    /// El siguiente mensaje, sin sacarlo, si ya está entero en un solo paquete con la
+    /// secuencia `seq`. No consume ni comprueba nada: los errores los da [`Framer::next`]
+    /// cuando se lea de verdad.
+    pub fn peek(&self, seq: u8) -> Option<&[u8]> {
+        if !self.message.is_empty() || self.buf.len() < 4 {
+            return None;
+        }
+        let n = usize::from(self.buf[0])
+            | usize::from(self.buf[1]) << 8
+            | usize::from(self.buf[2]) << 16;
+        if self.buf[3] != seq || n >= MAX_PAYLOAD || n > self.limit {
+            return None;
+        }
+        self.buf.get(4..4 + n)
+    }
+
     /// El siguiente mensaje completo, si lo hay. Comprueba y avanza la secuencia. El
     /// tamaño se comprueba con la cabecera, antes de esperar el contenido.
     pub fn next(&mut self, seq: &mut u8) -> Result<Option<Vec<u8>>, FrameError> {

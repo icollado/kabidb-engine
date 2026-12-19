@@ -8,16 +8,17 @@
 //! TLS lo lleva el hilo del motor con `rustls`, que no hace E/S: los bytes del socket
 //! entran en TLS y lo que sale en claro va a la conexión ([`crate::conn`]).
 
-use crate::conn::{Connection, Step};
+use crate::conn::{Cancel, Connection, Step, Verdict};
 use crate::maintenance::{Maintenance, Settings};
 use crate::node::{DEFAULT_MEMORY, Node, NodeError, now_ms};
+use kabi_sql::{Session, Watch};
 use kabi_storage::Entropy;
 use kabi_wire::packet::write_message;
 use kabi_wire::reply::Error;
 use kabi_wire::tls::Fingerprint;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -233,6 +234,117 @@ struct Client {
     last: Instant,
     /// Desde cuándo espera a otra transacción.
     waiting: Option<Instant>,
+    /// Tiene bytes guardados sin leer: llegaron mientras el motor ejecutaba la
+    /// sentencia de otro.
+    fed: bool,
+    /// Su siguiente orden ya se miró por si era un `KILL` para esa conexión.
+    peeked: Option<u64>,
+    /// TLS falló con esos bytes: hay que cerrarla.
+    broken: bool,
+}
+
+/// Quien vigila una sentencia en curso (ver "Diseño del hito 12"). Mientras el motor
+/// la ejecuta nadie más atiende la cola, así que lo hace él cuando el motor le
+/// pregunta: descifra lo que llega de las demás conexiones ya autenticadas y lo deja
+/// en ellas **sin ejecutarlo**. Solo mira si su siguiente orden es un `KILL` para la
+/// conexión que está ejecutando. Todo lo demás espera su turno.
+struct Front<'a> {
+    events: &'a Receiver<Event>,
+    /// Lo que no se puede adelantar: se atiende después, en su orden.
+    backlog: &'a mut VecDeque<Event>,
+    /// Conexiones con algo en `backlog`: lo suyo ya no se adelanta.
+    held: &'a mut HashSet<u64>,
+    /// Las demás conexiones (la que ejecuta no está).
+    clients: &'a mut HashMap<u64, Client>,
+    /// Conexiones con bytes guardados, por orden de llegada.
+    fed: &'a mut VecDeque<u64>,
+    /// La conexión que ejecuta.
+    running: u64,
+    /// Su cliente ha cerrado el socket.
+    gone: bool,
+    epoch: Instant,
+}
+
+impl Front<'_> {
+    /// Vacía la cola sin esperar.
+    fn drain(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            if matches!(&event, Event::Closed(id) if *id == self.running) {
+                self.gone = true;
+            }
+            let id = match &event {
+                Event::Data(id, _) | Event::Closed(id) => *id,
+                Event::Accepted(..) => {
+                    self.backlog.push_back(event);
+                    continue;
+                }
+            };
+            let ahead = match &event {
+                Event::Data(..) if id != self.running && !self.held.contains(&id) => self
+                    .clients
+                    .get_mut(&id)
+                    .filter(|c| c.conn.authenticated() && !c.negotiating && !c.broken),
+                _ => None,
+            };
+            match (ahead, event) {
+                (Some(c), Event::Data(_, bytes)) => {
+                    absorb(c, &bytes);
+                    if !c.fed {
+                        c.fed = true;
+                        self.fed.push_back(id);
+                    }
+                }
+                (_, event) => {
+                    self.held.insert(id);
+                    self.backlog.push_back(event);
+                }
+            }
+        }
+    }
+}
+
+impl Watch for Front<'_> {
+    fn now_ms(&mut self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn abandoned(&mut self) -> bool {
+        self.drain();
+        self.gone
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        self.drain();
+        let target = self.running;
+        let mut found = None;
+        for id in self.fed.iter() {
+            let Some(c) = self.clients.get_mut(id) else {
+                continue;
+            };
+            if c.peeked == Some(target) {
+                continue;
+            }
+            // Cada orden se mira una vez por sentencia: si no puede cortarla, no vuelve
+            // a preguntar.
+            c.peeked = Some(target);
+            if c.conn.peek_kill().is_some_and(|(t, _)| t == target) {
+                found = Some(*id);
+                break;
+            }
+        }
+        self.clients.get(&found?)?.conn.session()
+    }
+}
+
+/// Bytes de una conexión que llegan mientras el motor ejecuta la sentencia de otra: se
+/// descifran y se guardan en ella, sin ejecutar nada.
+fn absorb(c: &mut Client, bytes: &[u8]) {
+    c.last = Instant::now();
+    match decrypt(c, bytes) {
+        Ok(plain) => c.conn.feed(&plain),
+        Err(()) => c.broken = true,
+    }
+    flush(c);
 }
 
 /// El servidor en marcha.
@@ -243,6 +355,11 @@ pub struct Server {
     addr: SocketAddr,
     clients: HashMap<u64, Client>,
     events: Receiver<Event>,
+    /// Lo que llegó durante una sentencia y no se pudo adelantar.
+    backlog: VecDeque<Event>,
+    held: HashSet<u64>,
+    /// Conexiones con bytes guardados durante una sentencia de otra.
+    fed: VecDeque<u64>,
     sender: Sender<Event>,
     stop: Arc<AtomicBool>,
     next_id: u64,
@@ -339,6 +456,9 @@ impl Server {
             addr,
             clients: HashMap::new(),
             events,
+            backlog: VecDeque::new(),
+            held: HashSet::new(),
+            fed: VecDeque::new(),
             sender,
             stop,
             next_id: 0,
@@ -360,18 +480,29 @@ impl Server {
     /// (sus transacciones se deshacen) y deja el nodo en disco con un checkpoint.
     pub fn run(mut self) -> Result<(), ServerError> {
         while !self.stop.load(Ordering::Relaxed) {
-            match self.events.recv_timeout(Duration::from_millis(50)) {
-                Ok(event) => {
-                    self.node.engine.set_now(now_ms());
-                    self.handle(event);
-                    // Lo que ya esté en la cola, antes de mirar los relojes.
-                    while let Ok(event) = self.events.try_recv() {
-                        self.handle(event);
+            self.node.engine.set_now(now_ms());
+            self.settle();
+            let first = match self.next_queued() {
+                Some(event) => Some(event),
+                None => match self.events.recv_timeout(Duration::from_millis(50)) {
+                    Ok(event) => Some(event),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+            };
+            if let Some(event) = first {
+                self.node.engine.set_now(now_ms());
+                self.handle(event);
+                // Lo que ya esté en la cola, antes de mirar los relojes.
+                loop {
+                    self.settle();
+                    match self.next_queued().or_else(|| self.events.try_recv().ok()) {
+                        Some(event) => self.handle(event),
+                        None => break,
                     }
-                    self.resume_waiters();
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                self.resume_waiters();
+                self.settle();
             }
             self.node.engine.set_now(now_ms());
             self.tick();
@@ -388,6 +519,94 @@ impl Server {
             self.close(id);
         }
         self.node.shutdown().map_err(ServerError::Node)
+    }
+
+    /// Lo siguiente de lo que una sentencia en curso dejó sin atender.
+    fn next_queued(&mut self) -> Option<Event> {
+        let event = self.backlog.pop_front();
+        if self.backlog.is_empty() {
+            self.held.clear();
+        }
+        event
+    }
+
+    /// Atiende a las conexiones cuyos bytes se guardaron mientras el motor ejecutaba
+    /// la sentencia de otra. Lo que ejecuten ahora puede guardar los de otras.
+    fn settle(&mut self) {
+        while let Some(id) = self.fed.pop_front() {
+            let Some(c) = self.clients.get_mut(&id) else {
+                continue;
+            };
+            c.fed = false;
+            match c.broken {
+                true => self.close(id),
+                false => self.data(id, &[]),
+            }
+        }
+    }
+
+    /// Hace algo con una conexión y el motor. Mientras dura, la conexión no está entre
+    /// las demás y un [`Front`] vigila las sentencias que ejecute.
+    fn drive(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut Client, &mut Node, &mut dyn Watch) -> Step,
+    ) -> Option<Step> {
+        let mut c = self.clients.remove(&id)?;
+        // Va a leer su siguiente orden: lo que se miró ya no vale.
+        c.peeked = None;
+        let mut front = Front {
+            events: &self.events,
+            backlog: &mut self.backlog,
+            held: &mut self.held,
+            clients: &mut self.clients,
+            fed: &mut self.fed,
+            running: id,
+            gone: false,
+            epoch: self.started,
+        };
+        let step = f(&mut c, &mut self.node, &mut front);
+        self.clients.insert(id, c);
+        Some(step)
+    }
+
+    /// Un `KILL` de la conexión `by` a la conexión `target`.
+    fn kill(&mut self, by: u64, target: u64, query: bool) {
+        let session = |id: u64| self.clients.get(&id).and_then(|c| c.conn.session());
+        let allowed = match (session(by), session(target)) {
+            (Some(b), Some(t)) => self.node.engine.may_kill(b, t),
+            _ => false,
+        };
+        // Una que no existe y una que no puede cortar se dicen igual: no se revela qué
+        // conexiones hay.
+        let verdict = match (allowed, by == target) {
+            (false, _) => Verdict::Unknown,
+            (true, true) => Verdict::Own,
+            (true, false) => Verdict::Done,
+        };
+        if verdict == Verdict::Done {
+            let waiting = self.clients.get(&target).is_some_and(|c| c.conn.waiting());
+            if !query {
+                self.close(target);
+            } else if waiting {
+                let step = self.drive(target, |c, node, watch| {
+                    c.conn.cancel_wait(&mut node.engine, Cancel::Killed, watch)
+                });
+                if let Some(step) = step {
+                    self.after(target, step);
+                }
+                self.resume_waiters();
+            }
+        }
+        let step = self.drive(by, |c, node, watch| {
+            c.conn.killed(&mut node.engine, verdict, watch)
+        });
+        match (step, verdict == Verdict::Own && !query) {
+            // Se cortó a sí misma entera: se le dice y se cierra.
+            (Some(_), true) => self.close(by),
+            (Some(step), false) => self.after(by, step),
+            (None, _) => {}
+        }
     }
 
     fn handle(&mut self, event: Event) {
@@ -457,21 +676,27 @@ impl Server {
             opened: now,
             last: now,
             waiting: None,
+            fed: false,
+            peeked: None,
+            broken: false,
         };
         flush(&mut client);
         self.clients.insert(id, client);
     }
 
     fn data(&mut self, id: u64, bytes: &[u8]) {
-        let Some(c) = self.clients.get_mut(&id) else {
-            return;
-        };
-        c.last = Instant::now();
-        let step = match c.tls.is_some() {
-            true => secure(c, &mut self.node, bytes),
-            false => c.conn.receive(&mut self.node.engine, bytes),
-        };
-        self.after(id, step);
+        let step = self.drive(id, |c, node, watch| {
+            if !bytes.is_empty() {
+                c.last = Instant::now();
+            }
+            match c.tls.is_some() {
+                true => secure(c, node, bytes, watch),
+                false => c.conn.receive_watched(&mut node.engine, bytes, watch),
+            }
+        });
+        if let Some(step) = step {
+            self.after(id, step);
+        }
     }
 
     /// Envía lo pendiente y hace lo que la conexión pide.
@@ -492,12 +717,17 @@ impl Server {
             tls.set_buffer_limit(None);
             c.tls = Some(Box::new(tls));
             c.negotiating = true;
-            step = secure(c, &mut self.node, &early);
+            // En el saludo no se ejecuta nada: no hay sentencia que vigilar.
+            step = secure(c, &mut self.node, &early, &mut kabi_sql::Unwatched);
             flush(c);
         }
         match step {
             Step::Wait(_) => c.waiting = Some(Instant::now()),
             Step::Close => self.close(id),
+            Step::Kill { id: target, query } => {
+                c.waiting = None;
+                self.kill(id, target, query);
+            }
             _ => c.waiting = None,
         }
     }
@@ -514,11 +744,14 @@ impl Server {
                 .map(|(id, _)| *id)
                 .collect();
             for id in ids {
-                let Some(c) = self.clients.get_mut(&id) else {
+                let Some(since) = self.clients.get(&id).map(|c| c.waiting) else {
                     continue;
                 };
-                let since = c.waiting;
-                let step = c.conn.resume(&mut self.node.engine);
+                let Some(step) = self.drive(id, |c, node, watch| {
+                    c.conn.resume_watched(&mut node.engine, watch)
+                }) else {
+                    continue;
+                };
                 progress |= !matches!(step, Step::Wait(_));
                 self.after(id, step);
                 // Sigue esperando desde que empezó, no desde ahora.
@@ -552,8 +785,12 @@ impl Server {
             }
             if let Some(since) = c.waiting {
                 if now.duration_since(since) > self.config.lock_wait_timeout {
-                    let step = c.conn.cancel_wait(&mut self.node.engine);
-                    self.after(id, step);
+                    let step = self.drive(id, |c, node, watch| {
+                        c.conn.cancel_wait(&mut node.engine, Cancel::Timeout, watch)
+                    });
+                    if let Some(step) = step {
+                        self.after(id, step);
+                    }
                     cancelled = true;
                 }
                 continue;
@@ -581,15 +818,33 @@ impl Server {
 
 /// Bytes cifrados que llegan del socket: pasan por TLS y lo que sale en claro va a la
 /// conexión.
-fn secure(c: &mut Client, node: &mut Node, mut bytes: &[u8]) -> Step {
-    let Some(tls) = &mut c.tls else {
+fn secure(c: &mut Client, node: &mut Node, bytes: &[u8], watch: &mut dyn Watch) -> Step {
+    let Ok(plain) = decrypt(c, bytes) else {
+        // Lo que TLS tenga que decir del error (una alerta) aún se envía.
         return Step::Close;
+    };
+    let Some(tls) = &c.tls else {
+        return Step::Close;
+    };
+    if c.negotiating && !tls.is_handshaking() {
+        c.negotiating = false;
+        c.conn.tls_started();
+    }
+    if c.negotiating {
+        return Step::Continue;
+    }
+    c.conn.receive_watched(&mut node.engine, &plain, watch)
+}
+
+/// Lo que traen en claro esos bytes del socket. Sin TLS, ellos mismos.
+fn decrypt(c: &mut Client, mut bytes: &[u8]) -> Result<Vec<u8>, ()> {
+    let Some(tls) = &mut c.tls else {
+        return Ok(bytes.to_vec());
     };
     let mut plain = Vec::new();
     while !bytes.is_empty() {
         if tls.read_tls(&mut bytes).is_err() || tls.process_new_packets().is_err() {
-            // Lo que TLS tenga que decir del error (una alerta) aún se envía.
-            return Step::Close;
+            return Err(());
         }
         let mut chunk = [0u8; 4096];
         loop {
@@ -599,14 +854,7 @@ fn secure(c: &mut Client, node: &mut Node, mut bytes: &[u8]) -> Step {
             }
         }
     }
-    if c.negotiating && !tls.is_handshaking() {
-        c.negotiating = false;
-        c.conn.tls_started();
-    }
-    if c.negotiating {
-        return Step::Continue;
-    }
-    c.conn.receive(&mut node.engine, &plain)
+    Ok(plain)
 }
 
 /// Envía al cliente lo que la conexión tenga para él, por TLS si ya lo hay.

@@ -129,6 +129,7 @@ fn read<D: Disk>(
     };
     let mut out = Vec::with_capacity(rows.len());
     for (pk, row) in rows {
+        cx.tick(db, 1)?;
         if passes(f, &row, ev)? {
             out.push((pk, row));
         }
@@ -395,6 +396,7 @@ pub(crate) fn insert<D: Disk>(
     let on_dup = bind_sets(cx, &t.scope, &i.on_duplicate)?;
     let mut affected = 0u64;
     for row in rows {
+        cx.tick(db, 1)?;
         // Un `REPLACE` puede chocar con una fila por cada índice único.
         let mut tries = d.secondary.len() + 2;
         loop {
@@ -504,6 +506,7 @@ pub(crate) fn update<D: Disk>(
             .and_then(|a| t.d.visible().position(|(p, _)| p == a));
     let mut affected = 0;
     for pk in pks {
+        cx.tick(db, 1)?;
         // Con la fila bloqueada se mira su última versión: si ya no cumple el `WHERE`,
         // no se toca.
         let Some(old) = db.get_for_update(txn, &t.d, &pk)? else {
@@ -544,6 +547,7 @@ pub(crate) fn delete<D: Disk>(
     let pks = victims(db, cx, txn, &t, &f, (&del.order_by, &del.limit), &mut ev)?;
     let mut affected = 0;
     for pk in pks {
+        cx.tick(db, 1)?;
         let Some(old) = db.get_for_update(txn, &t.d, &pk)? else {
             continue;
         };

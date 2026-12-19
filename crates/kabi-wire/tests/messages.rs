@@ -820,3 +820,57 @@ fn statement_execution() {
     assert_eq!(PrepareOk::decode(&out[..10]), Ok(ok));
     assert!(PrepareOk::decode(&out[..9]).is_err());
 }
+
+/// Hito 12: mirar el siguiente mensaje sin sacarlo.
+#[test]
+fn peeking_does_not_consume() {
+    let mut out = Vec::new();
+    let mut seq = 0;
+    write_message(b"abc", &mut seq, &mut out);
+    let mut second = Vec::new();
+    write_message(b"de", &mut 0, &mut second);
+    let mut f = Framer::new(10);
+    assert_eq!(f.peek(0), None);
+    // Hasta que no está entero no hay nada que mirar.
+    for cut in 0..out.len() {
+        f.feed(&out[cut..=cut]);
+        let whole = cut + 1 == out.len();
+        assert_eq!(f.peek(0).is_some(), whole, "{cut}");
+    }
+    f.feed(&second);
+    assert_eq!(f.peek(0), Some(&b"abc"[..]));
+    assert_eq!(f.peek(0), Some(&b"abc"[..]));
+    // Con otra secuencia no es el mensaje que se espera.
+    assert_eq!(f.peek(1), None);
+    assert_eq!(f.pending(), out.len() + second.len());
+    assert_eq!(f.next(&mut 0), Ok(Some(b"abc".to_vec())));
+    assert_eq!(f.peek(0), Some(&b"de"[..]));
+    assert_eq!(f.next(&mut 0), Ok(Some(b"de".to_vec())));
+    assert_eq!(f.peek(0), None);
+    // Un mensaje vacío también es un mensaje.
+    f.feed(&[0, 0, 0, 0]);
+    assert_eq!(f.peek(0), Some(&b""[..]));
+    // Uno que pasa del máximo no se enseña: el error lo da `next`. Justo en el
+    // máximo, sí.
+    let mut f = Framer::new(2);
+    f.feed(&[3, 0, 0, 0, 1, 2, 3]);
+    assert_eq!(f.peek(0), None);
+    assert_eq!(f.next(&mut 0), Err(FrameError::TooLarge));
+    let mut f = Framer::new(3);
+    f.feed(&[3, 0, 0, 0, 1, 2, 3]);
+    assert_eq!(f.peek(0), Some(&[1u8, 2, 3][..]));
+    // Uno que sigue en otro paquete tampoco: ni su primer trozo ni el resto.
+    let mut f = Framer::new(MAX_PAYLOAD + 10);
+    f.feed(&[0xFF, 0xFF, 0xFF, 0]);
+    f.feed(&vec![7u8; MAX_PAYLOAD]);
+    assert_eq!(f.peek(0), None);
+    // Leído ya el primer trozo, el que llega detrás es su final: no es un mensaje.
+    let mut seq = 0;
+    assert_eq!(f.next(&mut seq), Ok(None));
+    assert_eq!(seq, 1);
+    f.feed(&[1, 0, 0, 1, 9]);
+    assert_eq!(f.peek(0), None);
+    assert_eq!(f.peek(1), None);
+    assert_eq!(f.next(&mut seq).unwrap().unwrap().len(), MAX_PAYLOAD + 1);
+    assert_eq!(f.peek(seq), None);
+}

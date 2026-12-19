@@ -295,17 +295,40 @@ pub(crate) fn fast_authenticate<D: Disk>(
 
 /// Permisos de la sesión, por nivel: los de su cuenta y los de sus roles activos que
 /// aún tiene concedidos.
-fn load<D: Disk>(db: &mut Database<D>, cx: &Cx<'_>, txn: TxnId) -> Run<Vec<(Level, u16)>> {
-    let (user, host) = &cx.s.account;
+fn load<D: Disk>(db: &mut Database<D>, s: &Session, txn: TxnId) -> Run<Vec<(Level, u16)>> {
+    let (user, host) = &s.account;
     let Some(a) = db.account(txn, user, host)? else {
         // La cuenta se borró con la sesión abierta: ya no puede nada.
         return Ok(Vec::new());
     };
     let mut all = db.grants(txn, user, host)?;
-    for role in cx.s.roles.iter().filter(|r| a.roles.contains(r)) {
+    for role in s.roles.iter().filter(|r| a.roles.contains(r)) {
         all.extend(db.grants(txn, &role.0, &role.1)?);
     }
     Ok(all)
+}
+
+/// `true` si `by` puede cortar con `KILL` a `target`: a las conexiones de su misma
+/// cuenta, siempre; a las de otra, con `CREATE USER` global (quien puede bloquear o
+/// borrar una cuenta ya puede echarla). Los permisos se leen en una transacción nueva,
+/// que ve lo último confirmado: la sentencia que se va a cortar puede llevar horas con
+/// su instantánea. Si no se pueden leer, no puede.
+pub(crate) fn may_kill<D: Disk>(db: &mut Database<D>, by: &Session, target: &Session) -> bool {
+    if by.must_change {
+        return false;
+    }
+    if by.account == target.account {
+        return true;
+    }
+    let Ok(txn) = db.begin() else {
+        return false;
+    };
+    let all = load(db, by, txn);
+    let _ = db.rollback(txn);
+    all.is_ok_and(|all| {
+        all.iter()
+            .any(|(level, bits)| *level == Level::Global && bits & privs::CREATE_USER != 0)
+    })
 }
 
 fn grants<'c, D: Disk>(
@@ -314,7 +337,7 @@ fn grants<'c, D: Disk>(
     txn: TxnId,
 ) -> Run<&'c [(Level, u16)]> {
     if cx.acl.get().is_none() {
-        let all = load(db, cx, txn)?;
+        let all = load(db, cx.s, txn)?;
         let _ = cx.acl.set(all);
     }
     Ok(cx.acl.get().expect("recién cargados"))
@@ -845,6 +868,7 @@ pub(crate) fn show_grants<D: Disk>(
     let column = ResultColumn {
         name: format!("Grants for {}@{}", a.user, a.host),
         ty: Ty::Str(Collation::Utf8mb4AiCi, Coercibility::Implicit),
+        origin: None,
     };
     let rows = lines
         .into_iter()

@@ -82,6 +82,18 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   tiempo máximo para autenticarse, para esperar un bloqueo y de inactividad
 >   (`wait_timeout`), y parada ordenada con `Ctrl-C` o `SIGTERM`. Se configura en
 >   `kabid.conf`, donde una clave desconocida es un error.
+> - Cortar una sentencia: `KILL QUERY id` desde otra conexión corta la sentencia en
+>   curso (o su espera de un bloqueo) con el error 1317 y deshace solo esa sentencia;
+>   `KILL id` además cierra la conexión. Llega aunque el motor esté ocupado con ella.
+>   Cada cuenta corta sus propias conexiones; las de otra, solo con `CREATE USER`
+>   global. `max_execution_time` pone un límite en milisegundos a las consultas
+>   (error 3024), y una sentencia cuyo cliente cierra la conexión se corta sola. Para
+>   cortar hace falta una conexión ya abierta: mientras el motor ejecuta una sentencia
+>   no entra ninguna nueva.
+> - Procedencia de las columnas: cada columna de un resultado que sale tal cual de una
+>   tabla dice su esquema, su tabla, su alias y su nombre real, y si es de la clave
+>   primaria, única o `AUTO_INCREMENT`. Con eso un cliente sabe qué fila cambia al
+>   editar una celda.
 > - Tareas de fondo: el servidor hace solo un checkpoint cada minuto (si se ha escrito
 >   algo), purga las versiones viejas y la papelera pasadas 24 horas, y recalcula las
 >   estadísticas de una tabla cuando cambia la décima parte de sus filas (500 como
@@ -393,7 +405,10 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
   exactamente lo que el modelo dice, y lo demás da el error de permiso que toca;
 - las consultas se repiten preparadas (`PREPARE` y `EXECUTE`) y dan las mismas filas;
   `information_schema` cuenta los mismos índices y columnas que el modelo;
-- el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos.
+- el contador `AUTO_INCREMENT` no retrocede ni se repite tras reabrir la base de datos;
+- una de cada cinco sentencias se ejecuta antes con alguien que pide cortarla en un
+  punto al azar: si puede, da el error 1317 y no deja nada (se repite entera y tiene
+  que coincidir con el modelo); si no puede, no se entera.
 
 ```bash
 cargo test -p kabi-sql --test exec_sim
@@ -420,7 +435,10 @@ La conexión (`kabi-server`) se prueba con muchas conexiones contra el mismo mot
   entrado antes con la contraseña;
 - atacantes que no conocen ninguna contraseña y envían saludos, respuestas y órdenes con
   bytes cambiados, cortados o añadidos: la conexión nunca entra en pánico, nunca los da
-  por autenticados y nunca ejecuta nada suyo.
+  por autenticados y nunca ejecuta nada suyo, tampoco un `KILL`;
+- un cliente honrado a veces envía un `KILL` (la conexión lo pide y espera el
+  veredicto) y a veces alguien pide cortar su sentencia mientras se ejecuta: se corta
+  solo si quien lo pide es de su cuenta o tiene el permiso.
 
 ```bash
 cargo test -p kabi-server --test conn_sim

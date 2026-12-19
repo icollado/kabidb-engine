@@ -751,6 +751,10 @@ impl Sim {
                     using: (0..self.rng.below(3)).map(|_| self.name()).collect(),
                 },
                 8 => Statement::Deallocate(self.name()),
+                9 if self.rng.chance(0.5) => Statement::Kill {
+                    query: self.rng.chance(0.5),
+                    id: self.rng.below(1 << 20),
+                },
                 9 => Statement::PurgeRecycleBin,
                 10 => Statement::Show(Show::RecycleBin),
                 0 => Statement::Flashback {
