@@ -1,9 +1,9 @@
 //! La conexión, con un cliente de prueba hecho con el mismo códec (hito 7c).
 
 use kabi_catalog::Database;
-use kabi_server::conn::{Cancel, Connection, MAX_HANDSHAKE, PEEK, Step, VERSION, Verdict};
+use kabi_server::conn::{Cancel, Connection, MAX_HANDSHAKE, PEEK, Peek, Step, VERSION, Verdict};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::{Engine, Session, Unwatched, Watch};
+use kabi_sql::{Door, Engine, Process, Session, Unwatched, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use kabi_wire::auth::{PLUGIN, scramble};
@@ -767,8 +767,8 @@ fn the_initial_schema() {
     let (mut c, _) = Client::connect(1, false);
     let m = c.response("root", Vec::new(), Some("a`; drop database app; -- "));
     let got = c.send(&mut e, &m);
-    // `ER_WRONG_COLUMN_NAME`: no es un nombre válido, y no se ejecuta como texto.
-    assert_eq!(c.error(&got).code, 1166);
+    // El nombre nunca pasa por un texto SQL: es un esquema que no existe, sin más.
+    assert_eq!(c.error(&got).code, 1049);
     assert_eq!(c.step, Step::Close);
     let mut ok = Client::root(&mut e);
     assert_eq!(texts(&ok.query(&mut e, "select count(*) from t").1), ["2"]);
@@ -1290,4 +1290,324 @@ fn a_watched_connection_is_interrupted() {
     );
     let got = replies(&a.c.take_output());
     assert!(got.len() > 1, "un resultado, no un error: {got:?}");
+}
+
+/// Los bytes de un mensaje con esa secuencia.
+fn framed(message: &[u8], mut seq: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_message(message, &mut seq, &mut out);
+    out
+}
+
+/// Hito 14: con el motor ocupado, la conexión atiende el saludo y nada más.
+#[test]
+fn login_attends_the_handshake_and_nothing_else() {
+    let mut e = engine();
+    let count = |e: &mut Engine<SimDisk>| {
+        let mut c = Client::root(e);
+        texts(&c.query(e, "select count(*) from t").1)
+    };
+    // El saludo y, pegada detrás, una orden: entra, y la orden se queda sin leer.
+    let (mut c, _) = Client::connect(7, false);
+    let hello = c.response("root", Vec::new(), Some("app"));
+    let mut bytes = framed(&hello, 1);
+    bytes.extend(wire(&q("delete from t"), c.caps));
+    // A trozos: con medio saludo no pasa nada.
+    assert_eq!(c.c.login(&mut e, &bytes[..10]), Step::Continue);
+    assert!(!c.c.authenticated());
+    assert_eq!(c.c.take_output(), Vec::<u8>::new());
+    assert_eq!(c.c.login(&mut e, &bytes[10..]), Step::Continue);
+    assert!(c.c.authenticated());
+    assert_eq!(c.c.session().map(Session::id), Some(7));
+    c.seq = 2;
+    let got = c.read();
+    c.ok(&got);
+    assert_eq!(count(&mut e), ["2"]);
+    // Ya dentro, `login` solo guarda lo que llega.
+    assert_eq!(
+        c.c.login(&mut e, &wire(&q("select 1"), c.caps)),
+        Step::Continue
+    );
+    assert_eq!(c.c.take_output(), Vec::<u8>::new());
+    assert_eq!(count(&mut e), ["2"]);
+    // Cuando le toca, lo ejecuta todo y en su orden.
+    assert_eq!(c.c.receive(&mut e, &[]), Step::Continue);
+    let got = replies(&c.c.take_output());
+    assert_eq!(c.ok(&got[..1]).affected, 2);
+    assert!(got.len() > 1);
+    assert_eq!(count(&mut e), ["0"]);
+    // Con TLS y contraseña: el paso a TLS, la rápida que no vale y la completa.
+    let (mut c, hello) = Client::connect(8, true);
+    c.caps = Caps(c.caps.0 | caps::SSL);
+    let mut m = Vec::new();
+    Hello {
+        caps: c.caps,
+        max_packet: 1 << 24,
+        charset: 255,
+    }
+    .encode_ssl_request(&mut m);
+    assert_eq!(c.c.login(&mut e, &framed(&m, 1)), Step::StartTls);
+    // Hasta que el canal sea seguro no se lee nada.
+    let answer = c.response("ana", scramble(PW.as_bytes(), &hello.nonce), Some("app"));
+    assert_eq!(c.c.login(&mut e, &framed(&answer, 2)), Step::Continue);
+    assert_eq!(c.c.take_output(), Vec::<u8>::new());
+    c.c.tls_started();
+    assert_eq!(c.c.login(&mut e, &framed(&answer, 2)), Step::Continue);
+    c.seq = 3;
+    let got = c.read();
+    assert_eq!(decode_more_data(&got[0]), Ok(&[4u8][..]));
+    let mut pw = PW.as_bytes().to_vec();
+    pw.push(0);
+    assert_eq!(c.c.login(&mut e, &framed(&pw, 4)), Step::Continue);
+    c.seq = 5;
+    let got = c.read();
+    c.ok(&got);
+    assert!(c.c.authenticated());
+    assert_eq!(
+        texts(&c.query(&mut e, "select current_user(), database()").1),
+        ["ana@%|app"]
+    );
+    // Lo que no vale se rechaza igual que con el motor libre, y cierra.
+    let (plain, _) = Client::connect(10, false);
+    for (message, code) in [
+        (plain.response("ana", vec![1; 32], None), None),
+        (plain.response("root", Vec::new(), Some("nope")), Some(1049)),
+        (vec![3, b'x'], Some(1043)),
+    ] {
+        let (mut bad, _) = Client::connect(9, false);
+        let step = bad.c.login(&mut e, &framed(&message, 1));
+        bad.seq = 2;
+        let got = bad.read();
+        match code {
+            Some(code) => {
+                assert_eq!(step, Step::Close);
+                assert_eq!(bad.error(&got).code, code);
+                // Cerrada, ya no atiende nada.
+                assert_eq!(bad.c.login(&mut e, &framed(&message, 1)), Step::Close);
+            }
+            // Pide la contraseña, que sin TLS no se acepta.
+            None => {
+                assert_eq!(decode_more_data(&got[0]), Ok(&[4u8][..]));
+                assert_eq!(bad.c.login(&mut e, &framed(&pw, 3)), Step::Close);
+                bad.seq = 4;
+                let got = bad.read();
+                assert_eq!(bad.error(&got).code, 3159);
+            }
+        }
+        assert!(!bad.c.authenticated());
+    }
+    // Un mensaje fuera de orden, también.
+    let (mut bad, _) = Client::connect(9, false);
+    assert_eq!(bad.c.login(&mut e, &framed(&answer, 5)), Step::Close);
+}
+
+/// Un vigilante con otra conexión: le da sus bytes cuando el motor ofrece la puerta.
+struct Lobby {
+    conn: Connection,
+    /// Lo que llega en cada ofrecimiento de la puerta, por orden.
+    arrivals: Vec<Vec<u8>>,
+    offers: usize,
+    steps: Vec<Step>,
+    glanced: Vec<bool>,
+    others: Vec<Process>,
+}
+
+impl Watch for Lobby {
+    fn now_ms(&mut self) -> u64 {
+        // Tres segundos después de empezar.
+        if self.offers == 0 { 0 } else { 3_000 }
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        None
+    }
+
+    fn attend(&mut self, door: &mut dyn Door) {
+        self.offers += 1;
+        if self.arrivals.is_empty() {
+            return;
+        }
+        let bytes = self.arrivals.remove(0);
+        match self.conn.authenticated() {
+            false => self.steps.push(self.conn.login(door, &bytes)),
+            true => {
+                self.conn.feed(&bytes);
+                let others = self.others.clone();
+                self.glanced.push(self.conn.glance(door, others));
+            }
+        }
+    }
+}
+
+/// Hito 14: una conexión entra y ve qué tiene ocupado al motor mientras otra ejecuta.
+#[test]
+fn a_connection_enters_and_looks_while_another_executes() {
+    let mut e = engine();
+    let mut a = Client::root_as(&mut e, 1);
+    let values: Vec<String> = (0..40).map(|i| format!("({i})")).collect();
+    a.command(&mut e, &q("create table big (x int primary key)"));
+    a.command(
+        &mut e,
+        &q(&format!("insert into big values {}", values.join(","))),
+    );
+    let slow = "select count(*) from big a join big b join big c where a.x + b.x + c.x < 0";
+    let (mut b, _) = Client::connect(2, false);
+    let hello = framed(&b.response("root", Vec::new(), None), 1);
+    let caps = b.caps;
+    let idle = e.session();
+    let mut w = Lobby {
+        conn: std::mem::replace(&mut b.c, Connection::new(99, NONCE, "localhost", false)),
+        arrivals: vec![
+            hello,
+            wire(&q("show processlist"), caps),
+            // Una orden cualquiera no se atiende por la puerta, ni lo que venga detrás.
+            wire(&q("delete from app.t"), caps),
+            wire(&q("show full processlist"), caps),
+        ],
+        offers: 0,
+        steps: Vec::new(),
+        glanced: Vec::new(),
+        others: vec![Process::new(5, "10.0.0.5", Some(&idle), 9)],
+    };
+    assert_eq!(
+        a.c.receive_watched(&mut e, &wire(&q(slow), a.caps), &mut w),
+        Step::Continue
+    );
+    // La sentencia acaba como siempre.
+    let got = replies(&a.c.take_output());
+    assert!(got.len() > 1, "{got:?}");
+    assert_eq!(w.steps, [Step::Continue]);
+    assert_eq!(w.glanced, [true, false, false]);
+    b.c = w.conn;
+    assert!(b.c.authenticated());
+    // Lo que recibió entretanto: el OK de entrar y la lista, con la sentencia en curso.
+    let got = replies(&b.c.take_output());
+    b.ok(&got[..1]);
+    let (columns, rows) = b.resultset(&got[1..]);
+    assert_eq!(columns.len(), 8);
+    let rows: Vec<Vec<Option<String>>> = rows
+        .iter()
+        .map(|r| {
+            decode_text_row(r, 8)
+                .unwrap()
+                .into_iter()
+                .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                .collect()
+        })
+        .collect();
+    let shown = "SELECT COUNT(*) FROM ((`big` AS `a` INNER JOIN `big` AS `b`) INNER JOIN `big` AS \
+                 `c`) WHERE (((`a`.`x` + `b`.`x`) + `c`.`x`) < 0)";
+    let cut: String = shown.chars().take(100).collect();
+    assert_eq!(
+        texts(&rows),
+        [
+            format!("1|root|localhost|app|Query|3|ejecutando|{cut}"),
+            "2|root|localhost|NULL|Query|0|ejecutando|SHOW PROCESSLIST".to_string(),
+            "5|root|10.0.0.5|NULL|Sleep|9||NULL".to_string(),
+        ]
+    );
+    // Lo demás esperó su turno: ahora se ejecuta, en su orden.
+    let mut c = Client::root(&mut e);
+    assert_eq!(texts(&c.query(&mut e, "select count(*) from t").1), ["2"]);
+    assert_eq!(b.c.receive(&mut e, &[]), Step::Continue);
+    let got = replies(&b.c.take_output());
+    assert_eq!(b.ok(&got[..1]).affected, 2);
+    let (_, rows) = b.resultset(&got[1..]);
+    // Aquí nadie vigila: solo sale ella.
+    assert_eq!(rows.len(), 1);
+}
+
+/// Hito 14: qué órdenes se reconocen sin leerlas.
+#[test]
+fn peeking_at_show_processlist() {
+    let mut e = engine();
+    let mut b = Client::root_as(&mut e, 2);
+    let caps = b.caps;
+    for (sql, want) in [
+        ("show processlist", Peek::Processlist { full: false }),
+        ("SHOW FULL PROCESSLIST;", Peek::Processlist { full: true }),
+        ("kill query 7", Peek::Kill { id: 7, query: true }),
+        ("set names utf8mb4", Peek::Set),
+        ("SET autocommit = 1, @a = 7", Peek::Set),
+        ("set nope = 1", Peek::Set),
+        ("show processlists", Peek::Other),
+        ("show tables", Peek::Other),
+        ("select 'show processlist'", Peek::Other),
+    ] {
+        b.c.feed(&wire(&q(sql), caps));
+        assert_eq!(b.c.peek(), want, "{sql}");
+        // Solo la lista se responde por la puerta; lo demás ni se toca.
+        let answered = b.c.glance(&mut e, Vec::new());
+        assert_eq!(
+            answered,
+            matches!(want, Peek::Processlist { .. } | Peek::Set),
+            "{sql}"
+        );
+        if answered {
+            let got = replies(&b.c.take_output());
+            match (want, sql) {
+                (Peek::Set, "set nope = 1") => assert_eq!(b.error(&got).code, 1193),
+                (Peek::Set, _) => {
+                    b.ok(&got);
+                }
+                _ => assert_eq!(b.resultset(&got).1.len(), 1),
+            }
+            assert_eq!(b.c.peek(), Peek::Other);
+        } else {
+            assert_eq!(b.c.take_output(), Vec::<u8>::new());
+            assert_eq!(b.c.peek(), want);
+            b.c.receive(&mut e, &[]);
+            if let Peek::Kill { .. } = want {
+                b.c.killed(&mut e, Verdict::Done, &mut Unwatched);
+            }
+            b.c.take_output();
+        }
+    }
+    // El `SET` cambió la sesión.
+    assert_eq!(
+        texts(&b.query(&mut e, "select @a, @@autocommit").1),
+        ["7|1"]
+    );
+    // Un ping se responde sin más.
+    b.c.feed(&wire(&Command::Ping, caps));
+    assert_eq!(b.c.peek(), Peek::Ping);
+    assert!(b.c.glance(&mut e, Vec::new()));
+    let got = replies(&b.c.take_output());
+    b.ok(&got);
+    assert_eq!(b.c.peek(), Peek::Other);
+    // Con una transacción abierta, un `SET` espera su turno: podría confirmarla.
+    b.command(&mut e, &q("begin"));
+    b.command(&mut e, &q("insert into t (name) values ('x')"));
+    b.c.feed(&wire(&q("set autocommit = 1"), caps));
+    assert_eq!(b.c.peek(), Peek::Other);
+    assert!(!b.c.glance(&mut e, Vec::new()));
+    assert_eq!(b.c.take_output(), Vec::<u8>::new());
+    b.c.receive(&mut e, &[]);
+    b.c.take_output();
+    b.command(&mut e, &q("rollback"));
+    // La contraseña caducada recibe su error, también por la puerta.
+    let mut root = Client::root(&mut e);
+    root.command(
+        &mut e,
+        &q(&format!(
+            "create user vieja identified by '{PW}' password expire"
+        )),
+    );
+    let (mut v, hello) = Client::connect(3, true);
+    v.start_tls(&mut e);
+    let m = v.response("vieja", scramble(PW.as_bytes(), &hello.nonce), None);
+    v.send(&mut e, &m);
+    let mut pw = PW.as_bytes().to_vec();
+    pw.push(0);
+    let got = v.send(&mut e, &pw);
+    v.ok(&got);
+    v.c.feed(&wire(&q("show processlist"), v.caps));
+    assert!(v.c.glance(&mut e, Vec::new()));
+    let got = replies(&v.c.take_output());
+    assert_eq!(v.error(&got).code, 1820);
+    // Antes de autenticarse no hay nada que mirar ni que responder.
+    let (mut c, _) = Client::connect(4, false);
+    c.c.feed(&wire(&q("show processlist"), caps));
+    assert_eq!(c.c.peek(), Peek::Other);
+    assert!(!c.c.glance(&mut e, Vec::new()));
 }

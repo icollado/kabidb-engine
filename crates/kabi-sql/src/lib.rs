@@ -12,9 +12,9 @@ mod parse;
 mod print;
 
 pub use exec::{
-    DEFAULT_LOCK_MINUTES, DEFAULT_MAX_FAILURES, Engine, ExecError, ExecStats, Failure, INTERRUPTED,
-    KDF_ITERATIONS, MAX_PREPARED, MIN_PASSWORD, Notice, Origin, Outcome, QUANTUM, ResultColumn,
-    Session, TIMED_OUT, Unwatched, Watch,
+    DEFAULT_LOCK_MINUTES, DEFAULT_MAX_FAILURES, Door, Engine, ExecError, ExecStats, Failure,
+    INFO_SHOWN, INTERRUPTED, KDF_ITERATIONS, MAX_PREPARED, MIN_PASSWORD, Notice, Origin, Outcome,
+    Process, QUANTUM, ResultColumn, Session, TIMED_OUT, Unwatched, Watch, discreet,
 };
 pub use kabi_expr as expr;
 pub use parse::{

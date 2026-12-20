@@ -370,6 +370,8 @@ fn session_statements_normalize() {
         ("show variables", "SHOW SESSION VARIABLES"),
         ("show warnings", "SHOW WARNINGS"),
         ("show recyclebin", "SHOW RECYCLEBIN"),
+        ("show processlist", "SHOW PROCESSLIST"),
+        ("SHOW FULL PROCESSLIST;", "SHOW FULL PROCESSLIST"),
         ("explain select 1", "EXPLAIN FORMAT=TREE SELECT 1"),
         (
             "explain analyze select 1",

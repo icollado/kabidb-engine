@@ -87,9 +87,15 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   `KILL id` además cierra la conexión. Llega aunque el motor esté ocupado con ella.
 >   Cada cuenta corta sus propias conexiones; las de otra, solo con `CREATE USER`
 >   global. `max_execution_time` pone un límite en milisegundos a las consultas
->   (error 3024), y una sentencia cuyo cliente cierra la conexión se corta sola. Para
->   cortar hace falta una conexión ya abierta: mientras el motor ejecuta una sentencia
->   no entra ninguna nueva.
+>   (error 3024), y una sentencia cuyo cliente cierra la conexión se corta sola.
+> - Ver qué pasa y entrar siempre: `SHOW [FULL] PROCESSLIST` enseña las conexiones que
+>   la cuenta puede cortar (las suyas; todas, con `CREATE USER` global), qué ejecuta
+>   cada una, cuál espera un bloqueo y desde cuándo. El texto de una sentencia que
+>   lleva una contraseña no se enseña. Mientras el motor ejecuta una sentencia larga
+>   se puede seguir entrando (con TLS y contraseña, y con los mismos límites), y
+>   `SHOW PROCESSLIST`, `KILL`, el ping y los `SET` de sesión que un cliente envía al
+>   conectar se atienden sin esperar a que acabe: una consulta lenta no deja fuera a
+>   quien viene a cortarla. Cualquier otra orden espera su turno.
 > - Procedencia de las columnas: cada columna de un resultado que sale tal cual de una
 >   tabla dice su esquema, su tabla, su alias y su nombre real, y si es de la clave
 >   primaria, única o `AUTO_INCREMENT`. Con eso un cliente sabe qué fila cambia al
@@ -438,7 +444,10 @@ La conexión (`kabi-server`) se prueba con muchas conexiones contra el mismo mot
   por autenticados y nunca ejecuta nada suyo, tampoco un `KILL`;
 - un cliente honrado a veces envía un `KILL` (la conexión lo pide y espera el
   veredicto) y a veces alguien pide cortar su sentencia mientras se ejecuta: se corta
-  solo si quien lo pide es de su cuenta o tiene el permiso.
+  solo si quien lo pide es de su cuenta o tiene el permiso;
+- mientras una conexión ejecuta, a veces llega otra nueva, a trozos: entra por la
+  puerta del motor y ve la lista de conexiones, pero su consulta no se ejecuta hasta
+  que le toca. Llegue cada trozo cuando llegue, recibe lo mismo.
 
 ```bash
 cargo test -p kabi-server --test conn_sim

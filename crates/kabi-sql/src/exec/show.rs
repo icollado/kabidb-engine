@@ -734,6 +734,13 @@ pub(crate) fn show<D: Disk>(
             result(&["Level", "Code#", "Message"], rows)
         }
         Show::Grants(whom) => auth::show_grants(db, cx, txn, whom)?,
+        Show::Processlist { full } => {
+            let others = match cx.watch.borrow_mut().as_mut() {
+                Some(watch) => watch.processes(),
+                None => Vec::new(),
+            };
+            processlist(db, cx, txn, *full, others)?
+        }
         Show::RecycleBin => {
             // Lo que se puede recuperar o purgar: hace falta `DROP` en su esquema.
             let mut rows = Vec::new();
@@ -745,4 +752,87 @@ pub(crate) fn show<D: Disk>(
             result(&["Schema", "Table", "Dropped#"], rows)
         }
     })
+}
+
+/// `SHOW [FULL] PROCESSLIST`. Ver "Diseño del hito 14". Una sesión ve sus conexiones
+/// y, con `CREATE USER` en `*.*`, todas: lo mismo que puede cortar con `KILL`.
+pub(crate) fn processlist<D: Disk>(
+    db: &mut Database<D>,
+    cx: &Cx<'_>,
+    txn: TxnId,
+    full: bool,
+    others: Vec<super::Process>,
+) -> Run<(Vec<ResultColumn>, Vec<Row>)> {
+    let all = auth::have(db, cx, txn, None, None)? & privs::CREATE_USER != 0;
+    let text = |sql: &str| match full {
+        true => sql.to_string(),
+        false => sql.chars().take(super::INFO_SHOWN).collect(),
+    };
+    let own = if full {
+        "SHOW FULL PROCESSLIST"
+    } else {
+        "SHOW PROCESSLIST"
+    };
+    let host = cx.s.user.rsplit_once('@').map_or("", |(_, h)| h);
+    let mut rows = vec![(
+        cx.s.id,
+        vec![
+            Value::Int(cx.s.id as i64),
+            s(cx.s.account.0.clone()),
+            s(host),
+            cx.s.schema.clone().map_or(Value::Null, s),
+            s("Query"),
+            n(0),
+            s("ejecutando"),
+            s(own),
+        ],
+    )];
+    for p in others {
+        let seen = match &p.account {
+            Some(a) => all || *a == cx.s.account,
+            None => all,
+        };
+        if !seen || p.id == cx.s.id {
+            continue;
+        }
+        use super::Doing;
+        let (user, command, state, info) = match (&p.account, &p.doing) {
+            (None, _) => ("unauthenticated user", "Connect", "entrando", None),
+            (Some(a), Doing::Waiting(sql)) => (
+                a.0.as_str(),
+                "Query",
+                "esperando un bloqueo",
+                // Lo que lleva una contraseña no se enseña.
+                sql.as_deref().and_then(super::discreet).map(text),
+            ),
+            (Some(a), Doing::Running(sql)) => (
+                a.0.as_str(),
+                "Query",
+                "ejecutando",
+                sql.as_deref().map(text),
+            ),
+            (Some(a), Doing::Idle) => (a.0.as_str(), "Sleep", "", None),
+        };
+        rows.push((
+            p.id,
+            vec![
+                Value::Int(p.id as i64),
+                s(user),
+                s(p.host.clone()),
+                p.schema.clone().map_or(Value::Null, s),
+                s(command),
+                Value::Int(i64::try_from(p.seconds).unwrap_or(i64::MAX)),
+                s(state),
+                info.map_or(Value::Null, s),
+            ],
+        ));
+    }
+    rows.sort_by_key(|(id, _)| *id);
+    let rows = rows.into_iter().map(|(_, r)| r).collect();
+    Ok(result(
+        &[
+            "Id#", "User", "Host", "db", "Command", "Time#", "State", "Info",
+        ],
+        rows,
+    ))
 }

@@ -111,6 +111,38 @@ try:
 except pymysql.err.OperationalError as e:
     assert e.args[0] == 3024, e.args
 cur.execute("set max_execution_time = 0")
+# Hito 14: con el motor ocupado, una conexión nueva entra, ve en la lista qué lo tiene
+# ocupado y lo corta con el identificador que ha visto.
+found = []
+
+
+def look_and_kill():
+    time.sleep(0.5)
+    # PyMySQL envía `SET NAMES` y `SET AUTOCOMMIT` al conectar: se responden ya.
+    late = connect()
+    lc = late.cursor()
+    lc.execute("show processlist")
+    rows = lc.fetchall()
+    names = [d[0] for d in lc.description]
+    assert names == ["Id", "User", "Host", "db", "Command", "Time", "State", "Info"], names
+    busy = [r for r in rows if r[0] != late.thread_id() and r[4] == "Query"]
+    found.extend(busy)
+    lc.execute(f"kill query {busy[0][0]}")
+    late.close()
+
+
+t = threading.Thread(target=look_and_kill)
+t.start()
+started = time.time()
+try:
+    cur.execute(slow)
+    raise SystemExit("MAL: la consulta cortada desde una conexión nueva acabó")
+except pymysql.err.OperationalError as e:
+    assert e.args[0] == 1317, e.args
+t.join()
+assert time.time() - started < 10
+assert len(found) == 1 and found[0][0] == c.thread_id(), found
+assert found[0][7].startswith("SELECT COUNT(*)"), found
 # `KILL` a secas cierra la conexión.
 victim = connect()
 killer.cursor().execute(f"kill {victim.thread_id()}")

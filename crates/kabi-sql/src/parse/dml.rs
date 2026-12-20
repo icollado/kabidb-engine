@@ -509,6 +509,10 @@ pub(crate) fn show(p: &mut P) -> Res<Statement> {
             p.bump();
             Show::RecycleBin
         }
+        "PROCESSLIST" => {
+            p.bump();
+            Show::Processlist { full }
+        }
         "GRANTS" => {
             p.bump();
             Show::Grants(super::acl::show_grants(p)?)

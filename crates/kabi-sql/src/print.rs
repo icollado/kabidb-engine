@@ -580,6 +580,8 @@ impl Display for Show {
             }
             Show::Warnings => f.write_str("SHOW WARNINGS"),
             Show::RecycleBin => f.write_str("SHOW RECYCLEBIN"),
+            Show::Processlist { full: true } => f.write_str("SHOW FULL PROCESSLIST"),
+            Show::Processlist { full: false } => f.write_str("SHOW PROCESSLIST"),
             Show::Grants(None) => f.write_str("SHOW GRANTS"),
             Show::Grants(Some(a)) => write!(f, "SHOW GRANTS FOR {a}"),
         }

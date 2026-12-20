@@ -22,7 +22,7 @@
 use kabi_catalog::Database;
 use kabi_server::conn::{Connection, Step, Verdict};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::{Engine, Outcome, Session, Unwatched, Watch};
+use kabi_sql::{Door, Engine, Outcome, Session, Unwatched, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use kabi_wire::auth::{PLUGIN, scramble};
@@ -32,7 +32,7 @@ use kabi_wire::command::{Command, Execute, PrepareOk};
 use kabi_wire::handshake::{Hello, Response, decode_more_data};
 use kabi_wire::packet::{Framer, write_message};
 use kabi_wire::reply::Reply;
-use kabi_wire::value::{binary_row, text_row};
+use kabi_wire::value::{binary_row, decode_text_row, text_row};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -63,6 +63,63 @@ struct Totals {
     /// quiso cortar.
     cuts: u64,
     spared: u64,
+    /// Conexiones que entraron, y listas que vieron, mientras otra ejecutaba.
+    entered_inside: u64,
+    glances: u64,
+}
+
+/// Quien vigila una sentencia y, mientras, atiende a una conexión nueva por la puerta
+/// del motor (hito 14): le llegan a trozos el paso a TLS, la respuesta al saludo, la
+/// contraseña si hace falta, un `SHOW PROCESSLIST` y una consulta.
+struct Lobby {
+    conn: Connection,
+    user: &'static str,
+    units: Vec<Vec<u8>>,
+    /// Unidad que se está entregando y cuánto de ella ha llegado.
+    at: usize,
+    off: usize,
+    rng: Rng,
+    /// Entró, y vio la lista, con el motor ocupado.
+    entered: bool,
+    glanced: bool,
+}
+
+impl Watch for Lobby {
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    fn killer(&mut self) -> Option<&Session> {
+        None
+    }
+
+    fn attend(&mut self, door: &mut dyn Door) {
+        let Some(unit) = self.units.get(self.at) else {
+            return;
+        };
+        let left = (unit.len() - self.off) as u64;
+        let n = self.rng.range(1, left + 1) as usize;
+        let bytes = &unit[self.off..self.off + n];
+        if self.conn.authenticated() {
+            // Ya dentro, lo que llega se guarda; solo la lista se responde.
+            self.conn.feed(bytes);
+            // La lista es la tercera orden: antes van el `SET` y el ping.
+            let list = self.at == self.units.len() - 2;
+            self.glanced |= self.conn.glance(door, Vec::new()) && list;
+        } else {
+            match self.conn.login(door, bytes) {
+                Step::StartTls => self.conn.tls_started(),
+                Step::Continue => {}
+                other => panic!("entrar por la puerta: {other:?}"),
+            }
+            self.entered |= self.conn.authenticated();
+        }
+        self.off += n;
+        if self.off == unit.len() {
+            self.at += 1;
+            self.off = 0;
+        }
+    }
 }
 
 /// Quien vigila una sentencia: esa sesión pide cortarla.
@@ -339,6 +396,108 @@ impl Sim {
         self.t.kills += 1;
     }
 
+    /// Una conexión nueva que va a llegar mientras otra ejecuta.
+    fn lobby(&mut self) -> Lobby {
+        let (user, password) = USERS[self.rng.below(2) as usize];
+        let (conn, nonce) = self.connect(true);
+        let caps = Caps(CLIENT | caps::DEPRECATE_EOF | caps::SSL);
+        let framed = |m: &[u8], mut seq: u8| {
+            let mut wire = Vec::new();
+            write_message(m, &mut seq, &mut wire);
+            wire
+        };
+        let mut ssl = Vec::new();
+        Hello {
+            caps,
+            max_packet: 1 << 24,
+            charset: 255,
+        }
+        .encode_ssl_request(&mut ssl);
+        let answer = Self::response(caps, user, scramble(password.as_bytes(), &nonce));
+        let mut units = vec![framed(&ssl, 1), framed(&answer, 2)];
+        // La primera vez de la cuenta hace falta la contraseña.
+        if self.cached.insert(user) {
+            let mut pw = password.as_bytes().to_vec();
+            pw.push(0);
+            units.push(framed(&pw, 4));
+        }
+        // Lo que un cliente envía nada más conectar, la lista y una consulta.
+        for sql in [
+            Some("set names utf8mb4"),
+            None,
+            Some("show processlist"),
+            Some("select count(*) from t"),
+        ] {
+            let mut m = Vec::new();
+            match sql {
+                Some(sql) => Command::Query {
+                    sql: sql.to_string(),
+                    attrs: Vec::new(),
+                },
+                None => Command::Ping,
+            }
+            .encode(caps, &mut m);
+            units.push(framed(&m, 0));
+        }
+        Lobby {
+            conn,
+            user,
+            units,
+            at: 0,
+            off: 0,
+            rng: self.rng.fork(),
+            entered: false,
+            glanced: false,
+        }
+    }
+
+    /// La sentencia acabó: lo que a la conexión nueva le faltaba por enviar llega con
+    /// el motor libre. Haya llegado cuando haya llegado cada trozo, recibe lo mismo:
+    /// entra, ve la lista y su consulta cuenta lo que hay. Solo cambia si en la lista
+    /// estaba la sentencia en curso: la ve quien la puede cortar.
+    fn settle(&mut self, mut l: Lobby, running: &str) {
+        while let Some(unit) = l.units.get(l.at) {
+            match l.conn.receive(&mut self.e, &unit[l.off..]) {
+                Step::StartTls => l.conn.tls_started(),
+                Step::Continue => {}
+                other => panic!("entrar con el motor libre: {other:?}"),
+            }
+            l.at += 1;
+            l.off = 0;
+        }
+        assert_eq!(l.conn.receive(&mut self.e, &[]), Step::Continue);
+        assert!(l.conn.authenticated());
+        let out = l.conn.take_output();
+        let mut messages = Vec::new();
+        let mut rest = &out[..];
+        while !rest.is_empty() {
+            let n = usize::from(rest[0]) | usize::from(rest[1]) << 8 | usize::from(rest[2]) << 16;
+            messages.push(&rest[4..4 + n]);
+            rest = &rest[4 + n..];
+        }
+        let caps = Caps(CLIENT | caps::DEPRECATE_EOF | caps::SSL);
+        assert!(decode_more_data(messages[0]).is_ok());
+        assert!(matches!(Reply::decode(messages[1], caps), Ok(Reply::Ok(_))));
+        // El `SET` y el ping, cada uno con su OK.
+        for m in &messages[2..4] {
+            assert!(matches!(Reply::decode(m, caps), Ok(Reply::Ok(_))));
+        }
+        // La lista: ocho columnas y una fila por conexión que ve.
+        assert_eq!(messages[4], [8]);
+        let rows = messages.len() - 18;
+        let sees = l.glanced && (l.user == "root" || l.user == running);
+        assert_eq!(rows, 1 + usize::from(sees), "{} mira a {running}", l.user);
+        // La consulta, que nunca se adelantó: cuenta lo que hay ahora.
+        let count = &messages[messages.len() - 4..];
+        assert_eq!(count[0], [1]);
+        let got = decode_text_row(count[2], 1).expect("fila");
+        let want = (2 + self.inserted).to_string().into_bytes();
+        assert_eq!(got, [Some(want)]);
+        self.t.entered_inside += u64::from(l.entered);
+        self.t.glances += u64::from(l.glanced);
+        l.conn.close(&mut self.e);
+    }
+
     /// Una orden por la conexión, y lo mismo por el motor directamente.
     fn statement(&mut self, c: &mut Connection, caps: Caps, user: &str) {
         let n = self.rng.below(6) as i64;
@@ -366,20 +525,29 @@ impl Sim {
             .chance(0.25)
             .then(|| USERS[self.rng.below(2) as usize]);
         let cut = by.is_some_and(|(k, _)| k == user || k == "root");
-        let mut watch: Box<dyn Watch> = match by {
-            Some((k, password)) => Box::new(Killer(
+        // Si nadie la corta, a veces llega una conexión nueva mientras se ejecuta.
+        let mut lobby = match by.is_none() && self.rng.chance(0.4) {
+            true => Some(self.lobby()),
+            false => None,
+        };
+        let mut killer = by.map(|(k, password)| {
+            Killer(
                 self.e
                     .authenticate(k, "localhost", password)
                     .expect("quien corta entra"),
-            )),
-            None => Box::new(Unwatched),
+            )
+        });
+        let mut nobody = Unwatched;
+        let watch: &mut dyn Watch = match (&mut killer, &mut lobby) {
+            (Some(k), _) => k,
+            (None, Some(l)) => l,
+            (None, None) => &mut nobody,
         };
         // Quien corta entró con su contraseña: desde ahora su cuenta entra por la
         // vía rápida.
         if let Some((k, _)) = by {
             self.cached.insert(k);
         }
-        let watch = watch.as_mut();
         let got = if binary {
             let mut m = Vec::new();
             Command::StmtPrepare(sql.clone()).encode(caps, &mut m);
@@ -409,6 +577,9 @@ impl Sim {
             self.deliver_watched(c, &wire, &mut seq, watch).0
         };
         self.t.statements += 1;
+        if let Some(l) = lobby {
+            self.settle(l, user);
+        }
         if cut {
             // Cortada: el error 1317 y nada más. Si escribía, no escribió.
             assert!(
@@ -608,6 +779,10 @@ fn connections_serve_honest_clients_and_resist_the_rest() {
                         total.kills += t.kills;
                         total.cuts += t.cuts;
                         total.spared += t.spared;
+                        total.entered_inside += t.entered_inside;
+                        total.glances += t.glances;
+                        total.entered_inside += t.entered_inside;
+                        total.glances += t.glances;
                     }
                     total
                 })
@@ -631,11 +806,14 @@ fn connections_serve_honest_clients_and_resist_the_rest() {
         total.kills += t.kills;
         total.cuts += t.cuts;
         total.spared += t.spared;
+        total.entered_inside += t.entered_inside;
+        total.glances += t.glances;
     }
     eprintln!("semillas: {}, {total:?}", seeds.len());
     if seeds.len() >= 32 {
         assert!(total.fast > 0 && total.full > 0 && total.refused > 0);
         assert!(total.statements > 0 && total.rows > 0 && total.attacks > 0);
         assert!(total.kills > 0 && total.cuts > 0 && total.spared > 0);
+        assert!(total.entered_inside > 0 && total.glances > 0);
     }
 }

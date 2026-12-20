@@ -742,8 +742,6 @@ fn other_connections_wait_their_turn_during_a_statement() {
     a.ok("create table app.log (n int primary key)");
     let mut b = root(&s);
     let mut c = root(&s);
-    // Para cortar hace falta una conexión ya abierta: mientras el motor ejecuta no
-    // entra nadie nuevo.
     let mut d = root(&s);
     let leaver = root(&s);
     a.send_query(sql);
@@ -892,4 +890,215 @@ fn a_statement_stops_when_its_client_leaves() {
     drop(a);
     // Sin el corte, esa consulta tardaría mucho más que lo que espera B.
     assert_eq!(b.result(), Ok(vec![vec![Some("1500".to_string())]]));
+}
+
+/// Hito 14: mientras el motor ejecuta una sentencia larga, una conexión nueva entra
+/// (con su TLS y su contraseña), ve qué lo tiene ocupado y lo corta.
+#[test]
+fn a_new_connection_enters_looks_and_kills_during_a_statement() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    let id = id_of(&mut a);
+    a.ok(&format!("create user ana identified by '{PW}'"));
+    a.ok("use app");
+    a.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    // Entra con el motor ocupado: la primera vez, con la contraseña completa.
+    let mut ana = Client::connect(s.addr).unwrap();
+    ana.start_tls(&s.dir);
+    assert_eq!(ana.login("ana", PW), Ok(4));
+    // Y otra de `root`. Una contraseña equivocada se rechaza igual que siempre.
+    let mut b = root(&s);
+    let mut wrong = Client::connect(s.addr).unwrap();
+    wrong.start_tls(&s.dir);
+    assert_eq!(wrong.login("root", "no es esta"), Err(1045));
+    // Sin TLS no se acepta la contraseña, tampoco ahora.
+    let mut plain = Client::connect(s.addr).unwrap();
+    assert_eq!(plain.login("ana", "otra cosa"), Err(3159));
+    assert!(a.silent(), "la consulta sigue en curso");
+    // `SHOW PROCESSLIST` se responde ya, sin esperar a que acabe: `root` ve la
+    // sentencia en curso, con quién, cuánto lleva y su texto.
+    let rows = b.query("show processlist").unwrap();
+    assert!(a.silent(), "la consulta sigue en curso");
+    let text = |r: &Vec<Option<String>>| -> Vec<String> {
+        r.iter()
+            .map(|v| v.clone().unwrap_or_else(|| "NULL".to_string()))
+            .collect()
+    };
+    let running: Vec<Vec<String>> = rows.iter().map(text).filter(|r| r[0] == id).collect();
+    assert_eq!(running.len(), 1, "{rows:?}");
+    let r = &running[0];
+    assert_eq!(
+        (r[1].as_str(), r[2].as_str(), r[3].as_str(), r[4].as_str()),
+        ("root", "localhost", "app", "Query")
+    );
+    assert_eq!(r[6], "ejecutando");
+    assert!(r[7].starts_with("SELECT COUNT(*) FROM"), "{}", r[7]);
+    assert_eq!(r[7].chars().count(), 100);
+    // Están todas: la que ejecuta, la que pregunta y la de ana, que no hace nada.
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let full = b.query("show full processlist").unwrap();
+    assert!(full.iter().map(text).any(|r| r[7].ends_with("< 0)")));
+    // Ana solo ve la suya: la de `root` no la puede cortar, y no sabe que existe.
+    let rows = ana.query("show processlist").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(text(&rows[0])[1], "ana");
+    // Su `KILL` no corta nada; la respuesta le llega cuando le toca.
+    ana.send_query(&format!("kill query {id}"));
+    // Lo que un cliente envía nada más conectar se responde ya: un `SET` de sesión.
+    b.ok("set names utf8mb4");
+    b.ok("set @x = 5, autocommit = 0");
+    assert_eq!(b.query("set nope = 1"), Err(1193));
+    assert!(a.silent(), "la consulta sigue en curso");
+    // Cualquier otra orden espera su turno.
+    b.send_query("select @x + 2");
+    ana.send_query("select 8");
+    thread::sleep(Duration::from_millis(200));
+    assert!(a.silent() && b.silent() && ana.silent());
+    // Con el identificador que ha visto en la lista, otra conexión nueva la corta.
+    let mut c = root(&s);
+    let before = Instant::now();
+    assert_eq!(c.query(&format!("kill query {}", r[0])), Ok(Vec::new()));
+    assert_eq!(a.result(), Err(1317));
+    assert!(before.elapsed() < Duration::from_secs(5));
+    assert_eq!(b.result(), Ok(vec![vec![Some("7".to_string())]]));
+    ana.seq = 1;
+    assert_eq!(ana.result(), Err(1094));
+    ana.seq = 1;
+    assert_eq!(ana.result(), Ok(vec![vec![Some("8".to_string())]]));
+    // Las sesiones que entraron durante la sentencia son como las demás.
+    assert_eq!(ana.one("select current_user()"), "ana@%");
+    assert_eq!(a.one("select count(*) from app.big"), "400");
+    // Con el motor libre la lista es la misma, y nadie ejecuta más que quien pregunta.
+    let rows = c.query("show processlist").unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    let busy = rows.iter().map(text).filter(|r| r[4] == "Query").count();
+    assert_eq!(busy, 1);
+}
+
+/// Hito 14: los límites de conexiones valen también durante una sentencia larga.
+#[test]
+fn limits_hold_during_a_statement() {
+    let (_dir, s) = server(|c| {
+        c.max_connections = 4;
+        c.max_unauthenticated = 2;
+        c.handshake_timeout = Duration::from_millis(500);
+    });
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    let id = id_of(&mut a);
+    a.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    // Dos que no se autentican ocupan su cupo; la tercera no entra.
+    let mut silent = Client::connect(s.addr).unwrap();
+    let leaver = Client::connect(s.addr).unwrap();
+    assert_eq!(Client::connect(s.addr).err(), Some(1040));
+    // La que se va sin autenticarse deja su sitio ya, sin esperar a la sentencia.
+    drop(leaver);
+    thread::sleep(Duration::from_millis(100));
+    let mut b = Client::connect(s.addr).unwrap();
+    // Quien no se autentica a tiempo se queda sin conexión, con el motor ocupado.
+    let before = Instant::now();
+    assert_eq!(silent.read(), None);
+    assert!(before.elapsed() < Duration::from_secs(3));
+    assert!(a.silent(), "la consulta sigue en curso");
+    b.start_tls(&s.dir);
+    b.login("root", PW).unwrap();
+    // Hasta cuatro en total, contando la que ejecuta.
+    let mut c = root(&s);
+    let _d = root(&s);
+    assert_eq!(Client::connect(s.addr).err(), Some(1040));
+    // Una avalancha de `SHOW PROCESSLIST` no impide cortar la sentencia.
+    for _ in 0..50 {
+        b.send_query("show processlist");
+    }
+    assert_eq!(c.query(&format!("kill query {id}")), Ok(Vec::new()));
+    assert_eq!(a.result(), Err(1317));
+    for _ in 0..50 {
+        b.seq = 1;
+        assert!(!b.result().unwrap().is_empty());
+    }
+}
+
+/// Hito 14: la lista dice quién espera un bloqueo, con qué sentencia y desde cuándo,
+/// con el motor libre y con el motor ocupado.
+#[test]
+fn a_connection_that_waits_for_a_lock_is_seen_in_the_list() {
+    let (_dir, s) = server(|_| {});
+    let mut a = root(&s);
+    let sql = slow(&mut a, 400);
+    a.ok(&format!("create user ana identified by '{PW}'"));
+    let mut b = root(&s);
+    let mut c = root(&s);
+    let mut d = root(&s);
+    let mut ana = Client::connect(s.addr).unwrap();
+    ana.start_tls(&s.dir);
+    ana.login("ana", PW).unwrap();
+    let (ida, idb, idd) = (id_of(&mut a), id_of(&mut b), id_of(&mut d));
+    // El tiempo de la lista es el que lleva cada una como está, no el que lleva
+    // abierta: estas llevan abiertas más de cinco segundos.
+    thread::sleep(Duration::from_millis(5000));
+    b.ok("use app");
+    a.ok("begin");
+    a.ok("update app.big set x = -5 where x = 5");
+    let waiting = "update big set x = -6 where x = 5";
+    b.send_query(waiting);
+    thread::sleep(Duration::from_millis(1200));
+    let list = |c: &mut Client, sql: &str| -> Vec<Vec<String>> {
+        c.query(sql)
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.clone().unwrap_or_else(|| "NULL".to_string()))
+                    .collect()
+            })
+            .collect()
+    };
+    let check = |rows: &[Vec<String>]| {
+        let of = |id: &str| rows.iter().find(|r| r[0] == id).unwrap().clone();
+        // B espera, con su sentencia, desde hace más de un segundo.
+        let r = of(&idb);
+        assert_eq!(
+            r[1..5],
+            ["root", "localhost", "app", "Query"].map(String::from)
+        );
+        assert_eq!(
+            (r[6].as_str(), r[7].as_str()),
+            ("esperando un bloqueo", waiting)
+        );
+        let time: u64 = r[5].parse().unwrap();
+        assert!((1..5).contains(&time), "{time}");
+        // A no hace nada, aunque tenga una transacción abierta.
+        let r = of(&ida);
+        assert_eq!((r[3].as_str(), r[4].as_str()), ("NULL", "Sleep"));
+        assert_eq!((r[6].as_str(), r[7].as_str()), ("", "NULL"));
+        let time: u64 = r[5].parse().unwrap();
+        assert!((1..5).contains(&time), "{time}");
+    };
+    // Con el motor libre.
+    let rows = list(&mut c, "show processlist");
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    check(&rows);
+    // Ana no ve a ninguna de ellas.
+    assert_eq!(list(&mut ana, "show processlist").len(), 1);
+    // Con el motor ocupado en la sentencia de D, lo mismo, y además la de D.
+    d.send_query(sql);
+    thread::sleep(Duration::from_millis(200));
+    let rows = list(&mut c, "show full processlist");
+    assert!(d.silent(), "la consulta sigue en curso");
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    check(&rows);
+    let r = rows.iter().find(|r| r[0] == idd).unwrap();
+    assert_eq!((r[4].as_str(), r[6].as_str()), ("Query", "ejecutando"));
+    assert!(r[7].starts_with("SELECT COUNT(*)") && r[7].ends_with("< 0)"));
+    assert_eq!(list(&mut ana, "show processlist").len(), 1);
+    assert!(d.silent(), "la consulta sigue en curso");
+    // Con lo que ha visto, corta a las dos.
+    assert_eq!(c.query(&format!("kill query {idd}")), Ok(Vec::new()));
+    assert_eq!(d.result(), Err(1317));
+    assert_eq!(c.query(&format!("kill query {idb}")), Ok(Vec::new()));
+    assert_eq!(b.result(), Err(1317));
+    a.ok("rollback");
 }

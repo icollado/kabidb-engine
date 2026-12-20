@@ -595,6 +595,11 @@ pub enum Show {
     RecycleBin,
     /// `SHOW GRANTS [FOR cuenta]`.
     Grants(Option<AccountName>),
+    /// `SHOW [FULL] PROCESSLIST`: las conexiones que la sesión puede ver.
+    Processlist {
+        /// Con `FULL`, el texto de cada sentencia va entero.
+        full: bool,
+    },
 }
 
 /// Una contraseña en claro. No se enseña al depurar ni en el texto normalizado.
@@ -926,4 +931,18 @@ pub enum Statement {
     LockTables(Vec<(ObjectName, bool)>),
     /// `UNLOCK TABLES`.
     UnlockTables,
+}
+
+impl Statement {
+    /// `true` si el texto de la sentencia puede llevar una contraseña: no se enseña a
+    /// otras conexiones. Un `PREPARE` cuenta, porque su texto es otra sentencia.
+    pub fn carries_secret(&self) -> bool {
+        match self {
+            Statement::CreateUser { users, .. } | Statement::AlterUser { users, .. } => {
+                users.iter().any(|u| u.password.is_some())
+            }
+            Statement::SetPassword { .. } | Statement::Prepare { .. } => true,
+            _ => false,
+        }
+    }
 }

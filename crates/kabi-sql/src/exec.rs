@@ -27,7 +27,7 @@ use kabi_expr::{BindError, Coercibility, Ctx, EvalError, Ty};
 use kabi_storage::Entropy;
 use kabi_txn::{TxnError, TxnId};
 use kabi_types::{DateTime, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -163,6 +163,99 @@ pub trait Watch {
     /// corta, porque nadie lo va a leer.
     fn abandoned(&mut self) -> bool {
         false
+    }
+    /// El motor ofrece su puerta: con ella se puede autenticar a quien llega mientras
+    /// la sentencia sigue. Ver "Diseño del hito 14".
+    fn attend(&mut self, door: &mut dyn Door) {
+        let _ = door;
+    }
+    /// Las demás conexiones que hay, para `SHOW PROCESSLIST`. La que ejecuta la
+    /// sentencia no va: la añade el motor.
+    fn processes(&mut self) -> Vec<Process> {
+        Vec::new()
+    }
+}
+
+/// La puerta del motor: lo único que se le puede pedir mientras ejecuta la sentencia
+/// de otro. Autentica cuentas y elige su esquema inicial; por ella no se ejecuta
+/// ninguna sentencia. [`Engine`] también lo es, para entrar cuando está libre.
+pub trait Door {
+    /// Como [`Engine::authenticate`].
+    fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session>;
+    /// Como [`Engine::fast_authenticate`].
+    fn fast_authenticate(
+        &mut self,
+        user: &str,
+        host: &str,
+        nonce: &[u8],
+        scramble: &[u8],
+    ) -> Run<Option<Session>>;
+    /// El esquema con el que una sesión recién abierta empieza: como su primer `USE`.
+    fn choose(&mut self, s: &mut Session, schema: &str) -> Run<()>;
+    /// `SHOW [FULL] PROCESSLIST` para la sesión `s`: la única sentencia que se
+    /// responde por la puerta, porque es la que dice qué tiene ocupado al motor.
+    /// `others` son las demás conexiones; la que ejecuta la añade el motor.
+    fn processlist(&mut self, s: &mut Session, full: bool, others: Vec<Process>) -> Run<Outcome>;
+    /// Un `SET` de una sesión sin transacción abierta: cambia la sesión y no toca
+    /// datos. Es lo que un cliente envía nada más conectar (`SET NAMES`,
+    /// `SET autocommit`); sin esto, entrar con el motor ocupado no le serviría.
+    /// Cualquier otra sentencia, o una transacción abierta, es un error.
+    fn set(&mut self, s: &mut Session, sql: &str) -> Run<Outcome>;
+}
+
+/// Una conexión, tal como la enseña `SHOW PROCESSLIST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub(crate) id: u64,
+    pub(crate) host: String,
+    /// Cuenta con la que entró; `None` si aún no se ha autenticado.
+    pub(crate) account: Option<Who>,
+    pub(crate) schema: Option<String>,
+    pub(crate) seconds: u64,
+    pub(crate) doing: Doing,
+}
+
+/// Lo que hace una conexión.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Doing {
+    /// Nada.
+    Idle,
+    /// Espera un bloqueo, con ese texto tal como llegó: se enseña solo si es discreto.
+    Waiting(Option<String>),
+    /// Ejecuta esa sentencia: el texto lo da el motor, ya sin contraseñas.
+    Running(Option<String>),
+}
+
+impl Process {
+    /// La conexión `id`, que llegó desde `host` y lleva `seconds` segundos como está.
+    /// `session` es su sesión, si ya se autenticó.
+    pub fn new(id: u64, host: &str, session: Option<&Session>, seconds: u64) -> Self {
+        Process {
+            id,
+            host: host.to_string(),
+            account: session.map(|s| s.account.clone()),
+            schema: session.and_then(|s| s.schema.clone()),
+            seconds,
+            doing: Doing::Idle,
+        }
+    }
+
+    /// Espera un bloqueo con esa sentencia (`None` si no hay texto que enseñar).
+    pub fn waiting(mut self, sql: Option<&str>) -> Self {
+        self.doing = Doing::Waiting(sql.map(str::to_string));
+        self
+    }
+}
+
+/// Caracteres de una sentencia que enseña `SHOW PROCESSLIST` sin `FULL`.
+pub const INFO_SHOWN: usize = 100;
+
+/// El texto de una sentencia, si se puede enseñar a otros: `None` si lleva una
+/// contraseña, o si no se puede analizar y por tanto no se sabe si la lleva.
+pub fn discreet(sql: &str) -> Option<&str> {
+    match parse(sql) {
+        Ok(p) if !p.statement.carries_secret() => Some(sql),
+        _ => None,
     }
 }
 
@@ -345,6 +438,179 @@ pub(crate) struct Cx<'a> {
     pub deadline: Option<u64>,
     /// Trabajo entre dos preguntas al vigilante.
     pub quantum: usize,
+    /// Lo que hace falta para abrir la puerta a quien llega durante la sentencia.
+    pub way: Option<Way<'a>>,
+}
+
+/// Lo que la autenticación necesita del motor, además de la base de datos.
+#[derive(Clone, Copy)]
+pub(crate) struct Way<'a> {
+    kdf: &'a RefCell<auth::Kdf>,
+    fast: &'a RefCell<auth::Fast>,
+    sessions: &'a Cell<u64>,
+    now_ms: u64,
+    now: Option<DateTime>,
+    /// Hora del vigilante al empezar la sentencia: lo que ha pasado desde entonces
+    /// también cuenta para los bloqueos de cuenta.
+    started: u64,
+    /// La sentencia en curso.
+    statement: Option<&'a Statement>,
+}
+
+/// La puerta: la base de datos y lo que la autenticación necesita.
+struct Gate<'a, D> {
+    db: &'a mut Database<D>,
+    way: Way<'a>,
+    /// La sesión que ejecuta la sentencia en curso y los milisegundos que lleva.
+    running: Option<(&'a Session, u64)>,
+}
+
+impl<D> Gate<'_, D> {
+    /// La sentencia en curso, como la enseña `SHOW PROCESSLIST`, con su texto
+    /// normalizado.
+    fn busy_with(&self) -> Option<Process> {
+        let (s, ms) = self.running?;
+        // El texto normalizado nunca lleva una contraseña ([`crate::ast::Secret`]).
+        let text = self.way.statement.map(|st| st.to_string());
+        let host = s.user.rsplit_once('@').map_or("", |(_, h)| h);
+        let mut p = Process::new(s.id, host, Some(s), ms / 1000);
+        p.doing = Doing::Running(text);
+        Some(p)
+    }
+}
+
+/// `ER_CON_COUNT_ERROR`: el motor no puede atender la puerta ahora.
+fn busy() -> Failure {
+    fail(1040, "el servidor está ocupado")
+}
+
+/// Una sesión nueva, aún de nadie.
+fn new_session(sessions: &Cell<u64>) -> Session {
+    sessions.set(sessions.get() + 1);
+    Session {
+        id: sessions.get(),
+        schema: None,
+        txn: None,
+        autocommit: true,
+        vars: HashMap::new(),
+        warnings: Vec::new(),
+        user: "root@localhost".to_string(),
+        account: ("root".to_string(), "localhost".to_string()),
+        roles: Vec::new(),
+        must_change: false,
+        last_insert_id: 0,
+        sys: HashMap::new(),
+        prepared: HashMap::new(),
+        handles: HashMap::new(),
+        next_handle: 0,
+    }
+}
+
+impl<D: Disk> Door for Gate<'_, D> {
+    fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session> {
+        let w = self.way;
+        let (Ok(kdf), Ok(mut fast)) = (w.kdf.try_borrow(), w.fast.try_borrow_mut()) else {
+            return Err(busy());
+        };
+        let s = new_session(w.sessions);
+        auth::authenticate(self.db, &kdf, &mut fast, w.now_ms, s, host, user, password)
+    }
+
+    fn fast_authenticate(
+        &mut self,
+        user: &str,
+        host: &str,
+        nonce: &[u8],
+        scramble: &[u8],
+    ) -> Run<Option<Session>> {
+        let w = self.way;
+        let Ok(mut fast) = w.fast.try_borrow_mut() else {
+            return Err(busy());
+        };
+        let s = new_session(w.sessions);
+        auth::fast_authenticate(self.db, &mut fast, w.now_ms, s, host, user, nonce, scramble)
+    }
+
+    fn choose(&mut self, s: &mut Session, schema: &str) -> Run<()> {
+        let now = self
+            .way
+            .now
+            .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
+        let statement = Statement::Use(schema.to_string());
+        s.warnings.clear();
+        auth::check_expired(s, &statement)?;
+        let txn = self.db.begin()?;
+        let mut cx = Cx {
+            s,
+            params: &[],
+            now,
+            stats: Default::default(),
+            acl: Default::default(),
+            kdf: None,
+            watch: RefCell::new(None),
+            work: Default::default(),
+            deadline: None,
+            quantum: QUANTUM,
+            way: None,
+        };
+        let r = Engine::<D>::run(self.db, &mut cx, txn, &statement);
+        // `USE` no escribe: no hay nada que confirmar.
+        self.db.rollback(txn)?;
+        r.map(|_| ())
+    }
+
+    fn processlist(
+        &mut self,
+        s: &mut Session,
+        full: bool,
+        mut others: Vec<Process>,
+    ) -> Run<Outcome> {
+        let now = self
+            .way
+            .now
+            .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
+        s.warnings.clear();
+        auth::check_expired(s, &Statement::Show(Show::Processlist { full }))?;
+        others.extend(self.busy_with());
+        let txn = self.db.begin()?;
+        let cx = Cx {
+            s,
+            params: &[],
+            now,
+            stats: Default::default(),
+            acl: Default::default(),
+            kdf: None,
+            watch: RefCell::new(None),
+            work: Default::default(),
+            deadline: None,
+            quantum: QUANTUM,
+            way: None,
+        };
+        let r = show::processlist(self.db, &cx, txn, full, others);
+        // Solo lee los permisos de quien pregunta.
+        self.db.rollback(txn)?;
+        r.map(|(columns, rows)| Outcome::Rows { columns, rows })
+    }
+
+    fn set(&mut self, s: &mut Session, sql: &str) -> Run<Outcome> {
+        let parsed = match parse(sql) {
+            Ok(p) => p,
+            Err(e) => {
+                s.warnings.clear();
+                return Err(e.into());
+            }
+        };
+        let Statement::Set(items) = &parsed.statement else {
+            return Err(busy());
+        };
+        // Con una transacción abierta, `SET autocommit = 1` la confirmaría.
+        if s.txn.is_some() {
+            return Err(busy());
+        }
+        Engine::<D>::admit(s, &parsed.statement, parsed.params, 0, parsed.warnings)?;
+        Engine::<D>::set(self.db, self.way.now, s, items, &[])?;
+        Ok(Outcome::Done { affected: 0 })
+    }
 }
 
 impl Cx<'_> {
@@ -374,13 +640,21 @@ impl Cx<'_> {
         let Some(watch) = guard.as_mut() else {
             return Ok(());
         };
+        // La hora se mira una vez por pregunta.
+        let now = watch.now_ms();
         if let Some(deadline) = self.deadline
-            && watch.now_ms() >= deadline
+            && now >= deadline
         {
             return Err(fail(
                 TIMED_OUT,
                 "la consulta se interrumpió: pasó de max_execution_time",
             ));
+        }
+        if let Some(mut way) = self.way {
+            let elapsed = now.saturating_sub(way.started);
+            way.now_ms = way.now_ms.saturating_add(elapsed);
+            let running = Some((&*self.s, elapsed));
+            watch.attend(&mut Gate { db, way, running });
         }
         if watch.abandoned() {
             return Err(fail(
@@ -428,16 +702,44 @@ impl Cx<'_> {
     }
 }
 
+impl<D: Disk> Door for Engine<D> {
+    fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session> {
+        Engine::authenticate(self, user, host, password)
+    }
+
+    fn fast_authenticate(
+        &mut self,
+        user: &str,
+        host: &str,
+        nonce: &[u8],
+        scramble: &[u8],
+    ) -> Run<Option<Session>> {
+        Engine::fast_authenticate(self, user, host, nonce, scramble)
+    }
+
+    fn choose(&mut self, s: &mut Session, schema: &str) -> Run<()> {
+        self.gate().choose(s, schema)
+    }
+
+    fn processlist(&mut self, s: &mut Session, full: bool, others: Vec<Process>) -> Run<Outcome> {
+        self.gate().processlist(s, full, others)
+    }
+
+    fn set(&mut self, s: &mut Session, sql: &str) -> Run<Outcome> {
+        self.gate().set(s, sql)
+    }
+}
+
 /// Motor SQL sobre una base de datos.
 #[derive(Debug)]
 pub struct Engine<D> {
     db: Database<D>,
     now_ms: u64,
-    sessions: u64,
+    sessions: Cell<u64>,
     stats: ExecStats,
     kdf: RefCell<auth::Kdf>,
     /// Cuentas que pueden usar la autenticación rápida.
-    fast: auth::Fast,
+    fast: RefCell<auth::Fast>,
     /// Filas de trabajo entre dos preguntas al vigilante.
     quantum: usize,
 }
@@ -448,13 +750,13 @@ impl<D: Disk> Engine<D> {
         Engine {
             db,
             now_ms: 0,
-            sessions: 0,
+            sessions: Cell::new(0),
             stats: ExecStats::default(),
             kdf: RefCell::new(auth::Kdf {
                 entropy: Entropy::System,
                 iterations: auth::KDF_ITERATIONS,
             }),
-            fast: auth::Fast::new(),
+            fast: RefCell::new(auth::Fast::new()),
             quantum: QUANTUM,
         }
     }
@@ -477,13 +779,28 @@ impl<D: Disk> Engine<D> {
         self.kdf.get_mut().iterations = iterations.max(1);
     }
 
+    /// La puerta, con el motor libre.
+    fn gate(&mut self) -> Gate<'_, D> {
+        let way = Way {
+            kdf: &self.kdf,
+            fast: &self.fast,
+            sessions: &self.sessions,
+            now_ms: self.now_ms,
+            now: self.now(),
+            started: 0,
+            statement: None,
+        };
+        Gate {
+            db: &mut self.db,
+            way,
+            running: None,
+        }
+    }
+
     /// Abre la sesión de `user`, que se conecta desde `host`, si su contraseña es esa.
     /// Los fallos se cuentan y bloquean la cuenta al pasar de su máximo.
     pub fn authenticate(&mut self, user: &str, host: &str, password: &str) -> Run<Session> {
-        let s = self.session();
-        let kdf = self.kdf.get_mut();
-        let (db, fast) = (&mut self.db, &mut self.fast);
-        auth::authenticate(db, kdf, fast, self.now_ms, s, host, user, password)
+        self.gate().authenticate(user, host, password)
     }
 
     /// Autenticación rápida de `caching_sha2_password`: `scramble` es la respuesta del
@@ -496,9 +813,7 @@ impl<D: Disk> Engine<D> {
         nonce: &[u8],
         scramble: &[u8],
     ) -> Run<Option<Session>> {
-        let s = self.session();
-        let (db, fast) = (&mut self.db, &mut self.fast);
-        auth::fast_authenticate(db, fast, self.now_ms, s, host, user, nonce, scramble)
+        self.gate().fast_authenticate(user, host, nonce, scramble)
     }
 
     /// Devuelve la sesión a como estaba al entrar (`COM_RESET_CONNECTION`): deshace su
@@ -547,24 +862,7 @@ impl<D: Disk> Engine<D> {
 
     /// Abre una sesión.
     pub fn session(&mut self) -> Session {
-        self.sessions += 1;
-        Session {
-            id: self.sessions,
-            schema: None,
-            txn: None,
-            autocommit: true,
-            vars: HashMap::new(),
-            warnings: Vec::new(),
-            user: "root@localhost".to_string(),
-            account: ("root".to_string(), "localhost".to_string()),
-            roles: Vec::new(),
-            must_change: false,
-            last_insert_id: 0,
-            sys: HashMap::new(),
-            prepared: HashMap::new(),
-            handles: HashMap::new(),
-            next_handle: 0,
-        }
+        new_session(&self.sessions)
     }
 
     /// Cierra una sesión: deshace su transacción.
@@ -667,6 +965,35 @@ impl<D: Disk> Engine<D> {
         Ok(Arc::new((p.statement, p.params)))
     }
 
+    /// Lo que se comprueba antes de ejecutar cualquier sentencia: sus marcadores, los
+    /// avisos del analizador y la contraseña caducada.
+    fn admit(
+        s: &mut Session,
+        statement: &Statement,
+        wanted: u32,
+        given: usize,
+        warnings: Vec<String>,
+    ) -> Run<()> {
+        // `SHOW WARNINGS` enseña los de la sentencia anterior.
+        if !matches!(statement, Statement::Show(Show::Warnings)) {
+            s.warnings.clear();
+        }
+        if wanted as usize != given {
+            // `ER_WRONG_ARGUMENTS`.
+            return Err(fail(
+                1210,
+                format!(
+                    "la sentencia tiene {wanted} marcadores y se dieron {} valores",
+                    given
+                ),
+            ));
+        }
+        for w in warnings {
+            s.warn(1105, w);
+        }
+        auth::check_expired(s, statement)
+    }
+
     fn run_statement(
         &mut self,
         s: &mut Session,
@@ -676,24 +1003,7 @@ impl<D: Disk> Engine<D> {
         warnings: Vec<String>,
         watch: &mut dyn Watch,
     ) -> Run<Outcome> {
-        // `SHOW WARNINGS` enseña los de la sentencia anterior.
-        if !matches!(statement, Statement::Show(Show::Warnings)) {
-            s.warnings.clear();
-        }
-        if wanted as usize != params.len() {
-            // `ER_WRONG_ARGUMENTS`.
-            return Err(fail(
-                1210,
-                format!(
-                    "la sentencia tiene {wanted} marcadores y se dieron {} valores",
-                    params.len()
-                ),
-            ));
-        }
-        for w in warnings {
-            s.warn(1105, w);
-        }
-        auth::check_expired(s, statement)?;
+        Self::admit(s, statement, wanted, params.len(), warnings)?;
         let done = Ok(Outcome::Done { affected: 0 });
         match statement {
             Statement::Prepare { name, from } => {
@@ -776,7 +1086,8 @@ impl<D: Disk> Engine<D> {
                 done
             }
             Statement::Set(items) => {
-                self.set(s, items, params)?;
+                let now = self.now();
+                Self::set(&mut self.db, now, s, items, params)?;
                 done
             }
             Statement::LockTables(_) | Statement::UnlockTables => {
@@ -811,9 +1122,10 @@ impl<D: Disk> Engine<D> {
             .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         let sp = self.db.txn_manager().savepoint(txn).map_err(DbError::Txn)?;
         // `max_execution_time` solo corta consultas, como en MySQL.
+        let started = watch.now_ms();
         let deadline = match (statement, vars::get(s, "max_execution_time")) {
             (Statement::Select(_), Ok(Value::Int(ms))) if ms > 0 => {
-                Some(watch.now_ms().saturating_add(ms as u64))
+                Some(started.saturating_add(ms as u64))
             }
             _ => None,
         };
@@ -828,6 +1140,15 @@ impl<D: Disk> Engine<D> {
             work: Default::default(),
             deadline,
             quantum: self.quantum,
+            way: Some(Way {
+                kdf: &self.kdf,
+                fast: &self.fast,
+                sessions: &self.sessions,
+                now_ms: self.now_ms,
+                now: Some(now),
+                started,
+                statement: Some(statement),
+            }),
         };
         let r = Self::run(&mut self.db, &mut cx, txn, statement);
         let read = cx.stats.get();
@@ -939,10 +1260,16 @@ impl<D: Disk> Engine<D> {
         }
     }
 
-    fn set(&mut self, s: &mut Session, items: &[SetItem], params: &[Value]) -> Run<()> {
-        let now = self
-            .now()
-            .ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
+    /// `SET`. Solo toca la base de datos al encender `autocommit` con una transacción
+    /// abierta, que se confirma: sin transacción, no la toca.
+    fn set(
+        db: &mut Database<D>,
+        now: Option<DateTime>,
+        s: &mut Session,
+        items: &[SetItem],
+        params: &[Value],
+    ) -> Run<()> {
+        let now = now.ok_or_else(|| fail(1030, "reloj fuera de rango"))?;
         for item in items {
             match item {
                 SetItem::UserVar { name, value } => {
@@ -957,6 +1284,7 @@ impl<D: Disk> Engine<D> {
                         work: Default::default(),
                         deadline: None,
                         quantum: QUANTUM,
+                        way: None,
                     };
                     let t = bind::typed(&cx, value, None)?;
                     let mut ev = cx.eval(false);
@@ -988,6 +1316,7 @@ impl<D: Disk> Engine<D> {
                                 work: Default::default(),
                                 deadline: None,
                                 quantum: QUANTUM,
+                                way: None,
                             };
                             let t = bind::typed(&cx, e, None)?;
                             Some(t.eval(&[], &mut cx.eval(false))?)
@@ -997,8 +1326,11 @@ impl<D: Disk> Engine<D> {
                     if name == "autocommit" {
                         let on = v == Value::Int(1);
                         // Como MySQL: encenderlo confirma la transacción abierta.
-                        if on && !s.autocommit {
-                            self.commit(s)?;
+                        if on
+                            && !s.autocommit
+                            && let Some(t) = s.txn.take()
+                        {
+                            db.commit(t)?;
                         }
                         s.autocommit = on;
                     } else {

@@ -11,11 +11,11 @@
 //! [`MAX_HANDSHAKE`] bytes.
 
 use kabi_env::Disk;
-use kabi_sql::ast::Statement;
+use kabi_sql::ast::{Show, Statement};
 use kabi_sql::expr::Ty;
 use kabi_sql::{
-    Engine, ExecError, Failure, INTERRUPTED, MAX_STATEMENT, Outcome, ResultColumn, Session,
-    Unwatched, Watch,
+    Door, Engine, ExecError, Failure, INTERRUPTED, MAX_STATEMENT, Outcome, Process, ResultColumn,
+    Session, Unwatched, Watch,
 };
 use kabi_txn::TxnId;
 use kabi_types::{Collation, Value};
@@ -33,8 +33,8 @@ use std::collections::HashMap;
 pub const MAX_HANDSHAKE: usize = 64 << 10;
 /// Tamaño máximo de un mensaje de un cliente autenticado: una sentencia y algo más.
 pub const MAX_MESSAGE: usize = MAX_STATEMENT + (1 << 10);
-/// Tamaño máximo de una orden que se mira por si es un `KILL` mientras el motor está
-/// ocupado ([`Connection::peek_kill`]).
+/// Tamaño máximo de una orden que se mira, mientras el motor está ocupado, por si es de
+/// las que se atienden entonces ([`Connection::peek`]).
 pub const PEEK: usize = 128;
 /// Versión que se anuncia: la de MySQL con la que es compatible.
 pub const VERSION: &str = "8.4.0-kabidb";
@@ -94,6 +94,22 @@ pub enum Cancel {
     Timeout,
     /// Alguien la cortó con `KILL` (`ER_QUERY_INTERRUPTED`, 1317).
     Killed,
+}
+
+/// Una orden aún sin leer, vista con el motor ocupado ([`Connection::peek`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peek {
+    /// `KILL` a esa conexión; `query` si es solo a su sentencia.
+    Kill { id: u64, query: bool },
+    /// `SHOW [FULL] PROCESSLIST`.
+    Processlist { full: bool },
+    /// Un `SET` de una sesión sin transacción abierta: lo que un cliente envía nada
+    /// más conectar.
+    Set,
+    /// `COM_PING`.
+    Ping,
+    /// Cualquier otra, o ninguna: espera su turno.
+    Other,
 }
 
 /// Lo que el cliente dijo de sí mismo, a la espera de autenticarse.
@@ -466,24 +482,73 @@ impl Connection {
         }
     }
 
-    /// Si la siguiente orden de esta conexión, aún sin leer, es un `KILL`: a qué
-    /// conexión y si es solo a su sentencia. No consume ni ejecuta nada.
-    pub fn peek_kill(&self) -> Option<(u64, bool)> {
+    /// La siguiente orden de esta conexión, aún sin leer, si es de las que se atienden
+    /// con el motor ocupado. No consume ni ejecuta nada.
+    pub fn peek(&self) -> Peek {
         if !matches!(self.state, State::Ready) || self.pending.is_some() || self.asking.is_some() {
-            return None;
+            return Peek::Other;
         }
-        let message = self.framer.peek(0)?;
-        // Un `KILL` es corto: lo demás ni se decodifica ni se analiza.
-        if message.len() > PEEK || message.first() != Some(&0x03) {
-            return None;
-        }
-        let Ok(Command::Query { sql, .. }) = Command::decode(message, self.caps) else {
-            return None;
+        let Some(message) = self.framer.peek(0) else {
+            return Peek::Other;
         };
-        match kabi_sql::parse(&sql).ok()?.statement {
-            Statement::Kill { query, id } => Some((id, query)),
+        // Todas son cortas: lo demás ni se decodifica ni se analiza.
+        if message.len() > PEEK {
+            return Peek::Other;
+        }
+        let sql = match Command::decode(message, self.caps) {
+            Ok(Command::Ping) => return Peek::Ping,
+            Ok(Command::Query { sql, .. }) => sql,
+            _ => return Peek::Other,
+        };
+        let idle = self.session.as_ref().is_some_and(|s| s.txn().is_none());
+        match kabi_sql::parse(&sql).map(|p| p.statement) {
+            Ok(Statement::Kill { query, id }) => Peek::Kill { id, query },
+            Ok(Statement::Show(Show::Processlist { full })) => Peek::Processlist { full },
+            // Con una transacción abierta, `SET autocommit = 1` la confirmaría.
+            Ok(Statement::Set(_)) if idle => Peek::Set,
+            _ => Peek::Other,
+        }
+    }
+
+    /// Si la siguiente orden, aún sin leer, es un `KILL`: a qué conexión y si es solo
+    /// a su sentencia.
+    pub fn peek_kill(&self) -> Option<(u64, bool)> {
+        match self.peek() {
+            Peek::Kill { id, query } => Some((id, query)),
             _ => None,
         }
+    }
+
+    /// Si la siguiente orden es de las que se responden con el motor ocupado en la
+    /// sentencia de otro (`SHOW PROCESSLIST`, un `SET` de sesión o un ping), la
+    /// responde por su puerta y dice `true`. `others` son las demás conexiones.
+    /// Cualquier otra orden se queda sin leer.
+    pub fn glance(&mut self, door: &mut dyn Door, others: Vec<Process>) -> bool {
+        let peek = self.peek();
+        if matches!(peek, Peek::Other | Peek::Kill { .. }) {
+            return false;
+        }
+        self.seq = 0;
+        let Ok(message) = self.next_message() else {
+            return false;
+        };
+        let Some(mut s) = self.session.take() else {
+            return false;
+        };
+        let r = match (peek, Command::decode(&message, self.caps)) {
+            (Peek::Processlist { full }, _) => door.processlist(&mut s, full, others),
+            (Peek::Set, Ok(Command::Query { sql, .. })) => door.set(&mut s, &sql),
+            _ => Ok(Outcome::Done { affected: 0 }),
+        };
+        self.session = Some(s);
+        match r {
+            // Por la puerta no se espera a nadie.
+            Err(Failure::Wait(_)) => self.send_error(1040, "el servidor está ocupado"),
+            r => {
+                self.reply(r, false);
+            }
+        }
+        true
     }
 
     /// Vuelve a intentar la orden que esperaba a otra transacción y sigue con lo que
@@ -507,6 +572,69 @@ impl Connection {
         self.pump(engine, watch)
     }
 
+    /// El siguiente mensaje completo, o el paso con el que acaba la lectura.
+    fn next_message(&mut self) -> Result<Vec<u8>, Step> {
+        match self.framer.next(&mut self.seq) {
+            Ok(Some(m)) => Ok(m),
+            Ok(None) => Err(Step::Continue),
+            // `ER_NET_PACKETS_OUT_OF_ORDER`.
+            Err(FrameError::Sequence { .. }) => Err(self.fatal(1156, "paquetes fuera de orden")),
+            // `ER_NET_PACKET_TOO_LARGE`.
+            Err(FrameError::TooLarge) => Err(self.fatal(1153, "mensaje demasiado grande")),
+        }
+    }
+
+    /// Un mensaje del saludo: lo único que pide al motor es su puerta.
+    fn greet(&mut self, door: &mut dyn Door, message: &[u8]) -> Step {
+        match std::mem::replace(&mut self.state, State::Closed) {
+            State::Hello => self.hello(door, message),
+            State::Switch(login) => self.answer(door, login, message),
+            State::Full(login) => self.password(door, login, message),
+            State::Tls | State::Ready | State::Closed => unreachable!("no es del saludo"),
+        }
+    }
+
+    /// Bytes de un cliente que aún no se ha autenticado, cuando el motor está ocupado
+    /// con la sentencia de otro y solo ofrece su puerta (ver "Diseño del hito 14").
+    /// Atiende el saludo y nada más: en cuanto la conexión queda autenticada **deja de
+    /// leer**, y lo que el cliente haya enviado detrás espera a
+    /// [`Connection::receive`].
+    pub fn login(&mut self, door: &mut dyn Door, bytes: &[u8]) -> Step {
+        if matches!(self.state, State::Closed) {
+            return Step::Close;
+        }
+        self.framer.feed(bytes);
+        loop {
+            match self.state {
+                State::Closed => return Step::Close,
+                State::Tls | State::Ready => return Step::Continue,
+                State::Hello | State::Switch(_) | State::Full(_) => {}
+            }
+            let message = match self.next_message() {
+                Ok(m) => m,
+                Err(step) => return step,
+            };
+            match self.greet(door, &message) {
+                Step::Continue => {}
+                step => return step,
+            }
+        }
+    }
+
+    /// El texto de la sentencia que espera a otra transacción, si es una consulta de
+    /// texto.
+    pub fn waiting_text(&self) -> Option<&str> {
+        match &self.pending {
+            Some(Command::Query { sql, .. }) => Some(sql),
+            _ => None,
+        }
+    }
+
+    /// Host desde el que llegó el cliente.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     fn pump<D: Disk>(&mut self, engine: &mut Engine<D>, watch: &mut dyn Watch) -> Step {
         loop {
             if self.pending.is_some() || self.asking.is_some() {
@@ -521,32 +649,20 @@ impl Connection {
                 State::Ready => self.seq = 0,
                 _ => {}
             }
-            let message = match self.framer.next(&mut self.seq) {
-                Ok(Some(m)) => m,
-                Ok(None) => return Step::Continue,
-                // `ER_NET_PACKETS_OUT_OF_ORDER`.
-                Err(FrameError::Sequence { .. }) => {
-                    return self.fatal(1156, "paquetes fuera de orden");
-                }
-                // `ER_NET_PACKET_TOO_LARGE`.
-                Err(FrameError::TooLarge) => return self.fatal(1153, "mensaje demasiado grande"),
+            let message = match self.next_message() {
+                Ok(m) => m,
+                Err(step) => return step,
             };
-            let step = match std::mem::replace(&mut self.state, State::Closed) {
-                State::Hello => self.hello(engine, &message),
-                State::Switch(login) => self.answer(engine, login, &message),
-                State::Full(login) => self.password(engine, login, &message),
-                State::Ready => {
-                    self.state = State::Ready;
-                    match Command::decode(&message, self.caps) {
-                        Ok(c) => self.command(engine, c, watch),
-                        // `ER_MALFORMED_PACKET`: la conexión sigue.
-                        Err(e) => {
-                            self.send_error(1835, e.to_string());
-                            Step::Continue
-                        }
+            let step = match self.state {
+                State::Ready => match Command::decode(&message, self.caps) {
+                    Ok(c) => self.command(engine, c, watch),
+                    // `ER_MALFORMED_PACKET`: la conexión sigue.
+                    Err(e) => {
+                        self.send_error(1835, e.to_string());
+                        Step::Continue
                     }
-                }
-                State::Tls | State::Closed => unreachable!("no se lee en estos estados"),
+                },
+                _ => self.greet(engine, &message),
             };
             match step {
                 Step::Continue => {}
@@ -561,7 +677,7 @@ impl Connection {
     }
 
     /// El primer mensaje del cliente: un `SSLRequest` o su respuesta al saludo.
-    fn hello<D: Disk>(&mut self, engine: &mut Engine<D>, message: &[u8]) -> Step {
+    fn hello(&mut self, door: &mut dyn Door, message: &[u8]) -> Step {
         match Hello::decode_ssl_request(message) {
             Ok(Some(_)) if self.tls && !self.secure => {
                 self.state = State::Tls;
@@ -600,22 +716,22 @@ impl Connection {
             self.state = State::Switch(login);
             return Step::Continue;
         }
-        self.answer(engine, login, &r.auth)
+        self.answer(door, login, &r.auth)
     }
 
     /// La respuesta del cliente al reto.
-    fn answer<D: Disk>(&mut self, engine: &mut Engine<D>, login: Login, scramble: &[u8]) -> Step {
+    fn answer(&mut self, door: &mut dyn Door, login: Login, scramble: &[u8]) -> Step {
         if scramble.is_empty() {
             // Sin contraseña: no hay nada que proteger con un canal seguro.
-            let r = engine.authenticate(&login.user, &self.host, "");
-            return self.entered(engine, login, r);
+            let r = door.authenticate(&login.user, &self.host, "");
+            return self.entered(door, login, r);
         }
-        match engine.fast_authenticate(&login.user, &self.host, &self.nonce, scramble) {
+        match door.fast_authenticate(&login.user, &self.host, &self.nonce, scramble) {
             Ok(Some(s)) => {
                 let mut m = Vec::new();
                 encode_more_data(&[FAST_OK], &mut m);
                 self.send(&m);
-                self.entered(engine, login, Ok(s))
+                self.entered(door, login, Ok(s))
             }
             Ok(None) => {
                 let mut m = Vec::new();
@@ -624,12 +740,12 @@ impl Connection {
                 self.state = State::Full(login);
                 Step::Continue
             }
-            Err(e) => self.entered(engine, login, Err(e)),
+            Err(e) => self.entered(door, login, Err(e)),
         }
     }
 
     /// La contraseña, que solo se acepta por un canal seguro.
-    fn password<D: Disk>(&mut self, engine: &mut Engine<D>, login: Login, message: &[u8]) -> Step {
+    fn password(&mut self, door: &mut dyn Door, login: Login, message: &[u8]) -> Step {
         if !self.secure {
             // `ER_SECURE_TRANSPORT_REQUIRED`. No se ofrece la clave RSA de MySQL: el
             // resto de la sesión iría en claro.
@@ -643,28 +759,23 @@ impl Connection {
             _ => message,
         };
         let r = match std::str::from_utf8(password) {
-            Ok(p) => engine.authenticate(&login.user, &self.host, p),
-            Err(_) => engine.authenticate(&login.user, &self.host, "\u{0}"),
+            Ok(p) => door.authenticate(&login.user, &self.host, p),
+            Err(_) => door.authenticate(&login.user, &self.host, "\u{0}"),
         };
-        self.entered(engine, login, r)
+        self.entered(door, login, r)
     }
 
     /// Resultado de la autenticación: la sesión, o el error y el cierre.
-    fn entered<D: Disk>(
-        &mut self,
-        engine: &mut Engine<D>,
-        login: Login,
-        r: Result<Session, Failure>,
-    ) -> Step {
+    fn entered(&mut self, door: &mut dyn Door, login: Login, r: Result<Session, Failure>) -> Step {
         let mut s = match r {
             Ok(s) => s,
             Err(Failure::Error(e)) => return self.fatal(e.code, e.message),
             Err(Failure::Wait(_)) => return self.fatal(1040, "el servidor está ocupado"),
         };
         if let Some(db) = &login.database {
-            let quoted = db.replace('`', "``");
-            if let Err(e) = engine.execute(&mut s, &format!("USE `{quoted}`"), &[]) {
-                engine.close(s);
+            // La sesión aún no tiene transacción: si no puede usar ese esquema, basta
+            // con soltarla.
+            if let Err(e) = door.choose(&mut s, db) {
                 return match e {
                     Failure::Error(e) => self.fatal(e.code, e.message),
                     Failure::Wait(_) => self.fatal(1040, "el servidor está ocupado"),

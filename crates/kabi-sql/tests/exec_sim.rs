@@ -28,7 +28,7 @@
 
 use kabi_catalog::{AUTO_CHUNK, Database};
 use kabi_sim::{Rng, SimDisk};
-use kabi_sql::{Engine, Failure, INTERRUPTED, Outcome, Session, Watch};
+use kabi_sql::{Door, Engine, Failure, INTERRUPTED, Outcome, Session, Watch};
 use kabi_storage::{BufferConfig, Encryption, Entropy, LocalMasterKey, Store};
 use kabi_types::Value;
 use std::collections::BTreeMap;
@@ -316,6 +316,8 @@ struct Totals {
     /// Sentencias cortadas, y peticiones de corte de quien no podía.
     interrupted: u64,
     refused_kills: u64,
+    /// Veces que la otra cuenta entró por la puerta en mitad de una sentencia.
+    entered: u64,
 }
 
 /// Quien vigila una sentencia de la simulación: alguien pide cortarla a partir de la
@@ -325,6 +327,14 @@ struct Cut {
     after: usize,
     asks: usize,
     shown: usize,
+    /// La otra cuenta entra por la puerta la vez que el motor la ofrece con ese
+    /// número (hito 14).
+    enter_at: Option<usize>,
+    offers: usize,
+    /// Veces que entró.
+    entered: u64,
+    /// Lo que no salió como debía.
+    wrong: Option<String>,
 }
 
 impl Watch for Cut {
@@ -339,6 +349,36 @@ impl Watch for Cut {
         }
         self.shown += 1;
         Some(&self.killer)
+    }
+
+    fn attend(&mut self, door: &mut dyn Door) {
+        self.offers += 1;
+        if self.enter_at != Some(self.offers) {
+            return;
+        }
+        // Un fallo y un acierto: el acierto borra el fallo, así que nunca se bloquea.
+        match door.authenticate("otra", "localhost", "no es esta") {
+            Err(Failure::Error(e)) if e.code == 1045 => {}
+            other => self.wrong = Some(format!("con otra contraseña: {other:?}")),
+        }
+        let mut other = match door.authenticate("otra", "localhost", OTHER_PASSWORD) {
+            Ok(s) => s,
+            Err(e) => {
+                self.wrong = Some(format!("la otra cuenta no entra por la puerta: {e:?}"));
+                return;
+            }
+        };
+        self.entered += 1;
+        // No ve la sentencia en curso, que es de otra cuenta: solo a sí misma.
+        match door.processlist(&mut other, false, Vec::new()) {
+            Ok(Outcome::Rows { rows, .. }) if rows.len() == 1 => {}
+            other => self.wrong = Some(format!("lo que ve la otra cuenta: {other:?}")),
+        }
+        // Elegir un esquema que no hay da 1049.
+        match door.choose(&mut other, "no_existe") {
+            Err(Failure::Error(e)) if e.code == 1049 => {}
+            other => self.wrong = Some(format!("un esquema que no existe: {other:?}")),
+        }
     }
 }
 
@@ -362,6 +402,7 @@ impl Totals {
         self.denied += o.denied;
         self.interrupted += o.interrupted;
         self.refused_kills += o.refused_kills;
+        self.entered += o.entered;
     }
 }
 
@@ -472,13 +513,26 @@ impl Sim {
                     .expect("la otra cuenta entra"),
                 false => engine.session(),
             };
+            // Entrar lee la cuenta: fuera de una transacción, como arriba.
+            let enter_at = match !self.in_txn && self.rng.chance(0.5) {
+                true => Some(1 + self.rng.below(20) as usize),
+                false => None,
+            };
             let mut w = Cut {
                 killer,
                 after,
                 asks: 0,
                 shown: 0,
+                enter_at,
+                offers: 0,
+                entered: 0,
+                wrong: None,
             };
             let r = engine.execute_watched(&mut self.session, sql, &[], &mut w);
+            if let Some(wrong) = w.wrong.take() {
+                self.fail(wrong);
+            }
+            self.totals.entered += w.entered;
             let cut = matches!(&r, Err(Failure::Error(e)) if e.code == INTERRUPTED);
             match (cut, denied, w.shown) {
                 // Cortada: no ha dejado nada. Ahora se ejecuta de verdad.
@@ -1590,5 +1644,6 @@ fn exec_sim() {
         assert!(total.grants > 0 && total.allowed > 0 && total.denied > 0);
         assert!(total.prepared > 0 && total.catalog > 0);
         assert!(total.interrupted > 0 && total.refused_kills > 0);
+        assert!(total.entered > 0);
     }
 }

@@ -145,14 +145,32 @@ de `kabi-env`.
   servidor, que pregunta a `Engine::may_kill` (misma cuenta, o `CREATE USER` global
   leído en una transacción nueva). Lo que no se puede cortar se dice igual que lo que
   no existe (1094).
-- Mientras el motor ejecuta una sentencia, el servidor (`Front` en `server.rs`) solo
-  descifra y guarda lo que llega de las demás conexiones ya autenticadas
-  (`Connection::feed`) y mira si su siguiente orden es un `KILL` para la que ejecuta
-  (`Connection::peek_kill`). Nada se ejecuta a destiempo ni se adelanta: lo guardado
-  se atiende después, antes que lo que quedó en la cola (`backlog`). De una conexión
-  sin autenticar no se guarda nada. Si la conexión que ejecuta cierra su socket, la
-  sentencia se corta (`Watch::abandoned`). Un cambio aquí:
-  `crates/kabi-server/tests/compat/pymysql_check.py` contra un `kabid run`.
+- Mientras el motor ejecuta una sentencia, el servidor (`Front` en `server.rs`)
+  atiende la cola cuando el motor le ofrece su puerta (`Watch::attend`, una vez cada
+  `QUANTUM` filas). Con las conexiones ya autenticadas solo descifra y guarda lo que
+  llega (`Connection::feed`) y mira su siguiente orden (`Connection::peek`): un `KILL`
+  para la que ejecuta se apunta, y un `SHOW PROCESSLIST`, un ping o un `SET` de una
+  sesión sin transacción abierta se responden ya (`Connection::glance`). Nada más se ejecuta a destiempo ni se adelanta: lo guardado
+  se atiende después, antes que lo que quedó en la cola (`backlog`). Si la conexión
+  que ejecuta cierra su socket, la sentencia se corta (`Watch::abandoned`). Un cambio
+  aquí: `crates/kabi-server/tests/compat/pymysql_check.py` contra un `kabid run`.
+- La puerta (`kabi_sql::Door`) es lo único que se le puede pedir al motor con una
+  sentencia en curso: autenticar, elegir el esquema inicial, `SHOW PROCESSLIST` y un
+  `SET` de una sesión sin transacción abierta (lo que un cliente real envía al
+  conectar; con una transacción, `SET autocommit = 1` la confirmaría). No se le añade
+  nada que lea o escriba datos de usuario. `Engine` también es una puerta:
+  el saludo de `conn.rs` solo usa `Door`, para que entrar con el motor libre y con el
+  motor ocupado sea el mismo código. `Connection::login` atiende el saludo y deja de
+  leer en cuanto la conexión queda autenticada. Durante una sentencia el servidor
+  acepta conexiones, negocia su TLS y las autentica (una autenticación por pregunta
+  como mucho), con los mismos límites; la que se va o no se autentica a tiempo se
+  retira en el momento, porque no tiene sesión que deshacer.
+- `SHOW PROCESSLIST` enseña lo que la sesión puede cortar con `KILL`: la misma regla
+  (misma cuenta, o `CREATE USER` global). Las demás conexiones las da el vigilante
+  (`Watch::processes`); la que ejecuta la añade el motor, con su texto normalizado.
+  El texto de una sentencia que espera un bloqueo pasa por `kabi_sql::discreet`: no se
+  enseña si lleva una contraseña (`Statement::carries_secret`) o si no se puede
+  analizar. Una sentencia nueva que lleve un secreto entra en `carries_secret`.
 - El identificador de una conexión es el del saludo: la conexión se lo pone a su
   sesión (`Session::set_id`) y es el que ven `CONNECTION_ID()` y `KILL`.
 - La procedencia de una columna (`ResultColumn::origin`) solo la lleva una referencia

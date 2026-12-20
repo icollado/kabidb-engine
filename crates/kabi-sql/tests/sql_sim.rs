@@ -756,6 +756,9 @@ impl Sim {
                     id: self.rng.below(1 << 20),
                 },
                 9 => Statement::PurgeRecycleBin,
+                10 if self.rng.chance(0.5) => Statement::Show(Show::Processlist {
+                    full: self.rng.chance(0.5),
+                }),
                 10 => Statement::Show(Show::RecycleBin),
                 0 => Statement::Flashback {
                     table: self.object(),

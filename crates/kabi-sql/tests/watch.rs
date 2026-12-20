@@ -352,13 +352,15 @@ fn max_execution_time() {
     let (mut e, _root) = engine();
     let mut ana = login(&mut e, "ana");
     assert_eq!(one(&mut e, &mut ana, "select @@max_execution_time"), "0");
-    // Sin límite, el reloj no se mira.
+    // Sin límite, el reloj no corta nada. Se mira al empezar y una vez por pregunta:
+    // con él cuenta el tiempo de los bloqueos de cuenta de quien entra entretanto.
     let mut w = Script {
         step: 10,
         ..Script::default()
     };
     e.execute_watched(&mut ana, SLOW, &[], &mut w).unwrap();
-    assert_eq!(w.now, 0);
+    assert!(w.asks > 0);
+    assert_eq!(w.now, 10 * (w.asks as u64 + 1));
     // Con 35 ms y un reloj que avanza 10 cada vez que se mira: se mira al empezar
     // (10) y la consulta se corta la cuarta vez que se pregunta (50 ≥ 10 + 35).
     e.execute(&mut ana, "set max_execution_time = 35", &[])
@@ -411,8 +413,9 @@ fn max_execution_time() {
     }
     e.execute_watched(&mut ana, "update wide set v = v + 1", &[], &mut w)
         .unwrap();
+    // El reloj pasó de sobra del límite y no la cortó.
     assert!(w.asks >= 2, "{}", w.asks);
-    assert_eq!(w.now, 0);
+    assert!(w.now > 30);
     // Valores: un entero que no sea negativo; `DEFAULT` y 0 quitan el límite.
     for bad in ["-1", "'x'", "1.5", "null"] {
         let sql = format!("set max_execution_time = {bad}");
