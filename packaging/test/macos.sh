@@ -26,6 +26,16 @@ wait_for() {
     done
 }
 
+echo "== El instalador dice qué falta al terminar"
+LOOK=$(mktemp -d)
+pkgutil --expand "$PKG" "$LOOK/pkg"
+grep -q 'conclusion file="conclusion.html"' "$LOOK/pkg/Distribution"
+grep -q 'kabid init --dir /usr/local/var/kabidb' "$LOOK/pkg/Resources/conclusion.html"
+grep -q 'launchctl bootstrap system' "$LOOK/pkg/Resources/conclusion.html"
+test -s "$LOOK/pkg/Resources/welcome.html"
+test -s "$LOOK/pkg/Resources/LICENSE.txt"
+rm -rf "$LOOK"
+
 echo "== Se instala el paquete"
 installer -pkg "$PKG" -target /
 dscl . -read /Users/_kabidb UniqueID

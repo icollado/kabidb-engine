@@ -30,6 +30,12 @@
       </Directory>
     </Directory>
 
+    <!-- Lo que el instalador enseña: la licencia y, al terminar, lo que falta por hacer. -->
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.License)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="KabiDB está instalado, pero falta crear el nodo. Abre el cliente de escritorio de KabiDB y elige «Preparar un servidor en este equipo», o ejecuta como administrador: kabid init --dir C:\ProgramData\KabiDB y después kabid service install --dir C:\ProgramData\KabiDB. init enseña la contraseña de root una sola vez: apúntala." />
+
     <Feature Id="Main" Title="KabiDB" Level="1">
       <ComponentRef Id="Kabid" />
       <ComponentRef Id="Docs" />

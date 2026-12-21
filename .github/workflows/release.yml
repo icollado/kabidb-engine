@@ -82,6 +82,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Solo por las notas de la versión, que están en el repositorio.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -96,6 +100,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sed "s/VERSION/${GITHUB_REF_NAME#v}/g" packaging/release-notes.md > notes.md
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft \
-            --title "KabiDB $GITHUB_REF_NAME" \
-            --notes "Paquetes de KabiDB para Ubuntu, macOS y Windows. Aún sin firmar: comprueba el fichero SHA256SUMS."
+            --title "KabiDB $GITHUB_REF_NAME" --notes-file notes.md

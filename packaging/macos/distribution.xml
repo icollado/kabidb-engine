@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Lo que enseña el instalador de macOS: una bienvenida, la licencia y, al terminar, lo
+  que falta por hacer. El postinstall escribe lo mismo, pero el instalador gráfico no
+  enseña lo que escribe un script.
+-->
+<installer-gui-script minSpecVersion="2">
+    <title>KabiDB @VERSION@</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="@ARCHS@"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <choices-outline>
+        <line choice="com.kabidb.kabid"/>
+    </choices-outline>
+    <choice id="com.kabidb.kabid" visible="false">
+        <pkg-ref id="com.kabidb.kabid"/>
+    </choice>
+    <pkg-ref id="com.kabidb.kabid" version="@VERSION@" onConclusion="none">kabid.pkg</pkg-ref>
+</installer-gui-script>

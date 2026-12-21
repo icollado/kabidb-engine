@@ -207,6 +207,12 @@ de `kabi-env`.
 - Los paquetes (`packaging/build/`) no inicializan el nodo ni borran sus datos, ni al
   desinstalar ni al purgar. Un cambio en un paquete se prueba instalándolo: lo hace el
   CI con `packaging/test/`. El flujo de versiones solo publica borradores.
+- Las líneas que `kabid init` escribe con la huella y la contraseña generada las lee
+  el cliente de escritorio para preparar el servidor de un equipo: son un contrato,
+  fijado en `crates/kabi-server/tests/cli.rs`. Cambiarlas rompe ese asistente.
+- Los instaladores dicen al terminar lo que falta (`packaging/macos/conclusion.html`,
+  el texto final de `packaging/windows/kabidb.wxs`, `packaging/linux/postinst`). Las
+  notas de cada versión salen de `packaging/release-notes.md`.
 - Lo que el servidor dice mientras corre pasa por `kabi_server::log::line`, nunca por
   `eprintln!`: un servicio de Windows no tiene consola y lo escribe en `kabid.log`.
 - El contador `AUTO_INCREMENT` no es transaccional: se guarda por bloques

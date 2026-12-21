@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><style>body { font: 13px -apple-system, sans-serif; } pre { font: 11px Menlo, monospace; white-space: pre-wrap; word-break: break-all; }</style></head>
+<body>
+<p><b>KabiDB está instalado.</b></p>
+<p>Si es la primera vez, <b>falta crear el servidor</b>.</p>
+<p><b>Lo más cómodo:</b> abre el cliente de escritorio de KabiDB y elige «Preparar un servidor en este equipo». Lo crea, lo arranca, te enseña la contraseña y deja la conexión hecha.</p>
+<p><b>A mano:</b> abre Terminal y ejecuta estas dos órdenes.</p>
+<pre>sudo -u _kabidb /usr/local/bin/kabid init --dir /usr/local/var/kabidb</pre>
+<p>Crea el nodo y enseña la contraseña de <code>root</code>, la única cuenta al empezar, y la huella del certificado. <b>Apunta las dos</b>: la contraseña no se guarda en ningún fichero y no se vuelve a enseñar.</p>
+<pre>sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist</pre>
+<p>Arranca el servicio. Desde entonces arranca solo con el Mac y escucha en <code>127.0.0.1:3306</code>.</p>
+<p>Conéctate con el cliente de escritorio de KabiDB o con cualquier cliente de MySQL 8.4, por TLS, comparando la huella.</p>
+<p>Si estabas actualizando, no hay nada que hacer: el servicio ya ha vuelto a arrancar con tus datos.</p>
+</body>
+</html>

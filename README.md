@@ -209,6 +209,14 @@ nodo:
 | macOS | `kabidb-X.Y.Z-macos-arm64.pkg` | `sudo -u _kabidb /usr/local/bin/kabid init --dir /usr/local/var/kabidb` y `sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist` |
 | Windows | `kabidb-X.Y.Z-windows-x64.msi` | como administrador, `kabid init --dir C:\ProgramData\KabiDB` y `kabid service install --dir C:\ProgramData\KabiDB` |
 
+Esos dos pasos los hace también el cliente de escritorio, con «Preparar un servidor en
+este equipo»: pide permiso de administrador, ejecuta esas mismas órdenes, enseña la
+contraseña de `root` y deja la conexión hecha. Lee la huella y la contraseña de las dos
+líneas que escribe `kabid init`, que por eso son un contrato (`tests/cli.rs`).
+
+Los instaladores de macOS y Windows dicen al terminar qué falta por hacer; el de Ubuntu
+lo escribe en la terminal.
+
 Desinstalar para el servicio y quita el programa. Los datos del nodo no se borran nunca.
 
 Los paquetes se construyen con `packaging/build/` y salen de GitHub Actions al publicar
