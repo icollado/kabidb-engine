@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-agent"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-proc",
  "kabi-sql",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-catalog"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-env",
  "kabi-expr",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-client"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-catalog",
  "kabi-server",
@@ -274,11 +274,11 @@ dependencies = [
 
 [[package]]
 name = "kabi-env"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "kabi-expr"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-sim",
  "kabi-types",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-proc"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-sql",
  "kabi-types",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-raft"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-env",
  "kabi-sim",
@@ -303,14 +303,14 @@ dependencies = [
 
 [[package]]
 name = "kabi-runtime"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-env",
 ]
 
 [[package]]
 name = "kabi-server"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ctrlc",
  "kabi-agent",
@@ -332,14 +332,14 @@ dependencies = [
 
 [[package]]
 name = "kabi-sim"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-env",
 ]
 
 [[package]]
 name = "kabi-sql"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aws-lc-rs",
  "kabi-catalog",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-storage"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aws-lc-rs",
  "kabi-env",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-tests"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-client",
  "kabi-sim",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "kabi-txn"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kabi-env",
  "kabi-raft",
@@ -383,11 +383,11 @@ dependencies = [
 
 [[package]]
 name = "kabi-types"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "kabi-wire"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aws-lc-rs",
  "kabi-sim",
