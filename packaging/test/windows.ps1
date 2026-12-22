@@ -78,6 +78,37 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if ((Get-Service KabiDB).Status -ne 'Stopped') { throw 'el servicio no llegó a pararse' }
 
+Write-Host '== Con la contraseña de root perdida, un administrador la restablece'
+# Como lo hace el cliente de escritorio: para el servicio y, sin esperarle, restablece.
+# El nodo es de la cuenta del servicio, no de quien ejecuta esto.
+sc.exe start KabiDB | Out-Null
+Check 'sc start'
+Start-Sleep -Seconds 3
+sc.exe stop KabiDB | Out-Null
+$Out = & $Kabid reset-root --dir $Dir
+Check 'kabid reset-root'
+# Sin letras con tilde: la consola puede leerlas con otra codificación.
+$New = ($Out | Select-String -Pattern 'a mostrar\): (\S+)\s*$' | Select-Object -Last 1).Matches.Groups[1].Value
+if (-not $New) { throw 'reset-root no dio la contraseña nueva' }
+sc.exe start KabiDB | Out-Null
+Check 'sc start'
+$env:KABI_PASSWORD = $New
+$Entered = $false
+for ($i = 0; $i -lt 60 -and -not $Entered; $i++) {
+    Start-Sleep -Milliseconds 500
+    & "$Bin\examples\ping.exe" 127.0.0.1 $Port root $Fp
+    $Entered = ($LASTEXITCODE -eq 0)
+}
+if (-not $Entered) { throw 'no se entra con la contraseña nueva' }
+$env:KABI_PASSWORD = $Pw
+& "$Bin\examples\ping.exe" 127.0.0.1 $Port root $Fp
+if ($LASTEXITCODE -eq 0) { throw 'la contraseña perdida sigue valiendo' }
+sc.exe stop KabiDB | Out-Null
+for ($i = 0; $i -lt 60; $i++) {
+    if ((Get-Service KabiDB).Status -eq 'Stopped') { break }
+    Start-Sleep -Milliseconds 500
+}
+
 Write-Host '== Se desinstala: el servicio desaparece y el nodo sigue ahí'
 sc.exe start KabiDB | Out-Null
 Check 'sc start'

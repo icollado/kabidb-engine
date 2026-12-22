@@ -20,7 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Tamaño de página: el de InnoDB.
 const PAGE_SIZE: usize = 16 << 10;
@@ -152,7 +152,11 @@ fn key_path(dir: &Path) -> PathBuf {
     dir.join("keys").join("master.key")
 }
 
-fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
+/// Lee la clave maestra. En Windows `owner` es otra cuenta que puede tenerla además
+/// de quien la lee: la del servicio, cuando la lee un administrador.
+fn read_key(dir: &Path, owner: Option<&str>) -> Res<[u8; KEY_LEN]> {
+    #[cfg(not(windows))]
+    let _ = owner;
     let path = key_path(dir);
     let mut f = match File::open(&path) {
         Ok(f) => f,
@@ -173,7 +177,7 @@ fn read_key(dir: &Path) -> Res<[u8; KEY_LEN]> {
         }
     }
     #[cfg(windows)]
-    if let Err(why) = io_at(&path, crate::acl::check(&path))? {
+    if let Err(why) = io_at(&path, crate::acl::check_for(&path, owner))? {
         return Err(NodeError::Key(path, why));
     }
     let mut bytes = Vec::new();
@@ -309,6 +313,82 @@ pub fn init(dir: &Path, root_password: Option<&str>) -> Res<Option<String>> {
     Ok(generated)
 }
 
+/// Fichero del nodo donde queda apuntado cada restablecimiento de `root`.
+pub const RESETS: &str = "resets.log";
+
+/// Apunta en el nodo que se va a restablecer `root`. Va antes de cambiar nada: si no
+/// se puede dejar rastro, no se cambia.
+fn note_reset(dir: &Path) -> Res<()> {
+    let path = dir.join(RESETS);
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = io_at(&path, options.open(&path))?;
+    // Un fichero que nace de otra cuenta (de `root`, con un `sudo` a secas) dejaría al
+    // servicio sin poder apuntar el siguiente: se ejecuta como el dueño del nodo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let key = key_path(dir);
+        let (mine, owner) = (
+            io_at(&path, f.metadata())?.uid(),
+            io_at(&key, fs::metadata(&key))?.uid(),
+        );
+        if mine != owner {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(NodeError::Key(
+                key,
+                "es de otra cuenta: ejecute la orden como el dueño del nodo".to_string(),
+            ));
+        }
+    }
+    let line = format!(
+        "{} contraseña de root@localhost restablecida con `kabid reset-root`\n",
+        crate::log::stamp(now_ms())
+    );
+    io_at(&path, f.write_all(line.as_bytes()))?;
+    io_at(&path, f.sync_all())
+}
+
+/// Devuelve la entrada a `root@localhost` cuando se ha perdido su contraseña: genera
+/// una nueva y la devuelve, y es la única vez que se puede ver. La cuenta queda sin
+/// bloqueos y con todos los permisos, exista o no; los datos y las demás cuentas no se
+/// tocan.
+///
+/// Solo con el servidor parado: si otro proceso tiene el nodo, se le espera hasta
+/// `wait` y, si sigue, no se hace nada. No pide la contraseña anterior: lo puede hacer
+/// quien puede leer la clave maestra, que ya tiene los datos en sus manos. En Windows,
+/// `owner` es la cuenta del servicio dueño del nodo, cuando lo ejecuta un
+/// administrador.
+pub fn reset_root(dir: &Path, wait: Duration, owner: Option<&str>) -> Res<String> {
+    if !dir.join("data").join("control.kdb").exists() {
+        return Err(NodeError::NotInitialized(dir.to_path_buf()));
+    }
+    let since = Instant::now();
+    let lock = loop {
+        match lock(dir) {
+            Err(NodeError::Locked(_)) if since.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => break r?,
+        }
+    };
+    let mut node = Node::with_lock(dir, MIN_MEMORY, lock, owner)?;
+    note_reset(dir)?;
+    let password = generate_password();
+    node.engine.restore_root(&password).map_err(|e| match e {
+        Failure::Error(e) => NodeError::Password(e.message),
+        Failure::Wait(_) => NodeError::Engine("espera inesperada".into()),
+    })?;
+    node.shutdown()?;
+    Ok(password)
+}
+
 /// Deja el almacén en disco con un checkpoint.
 fn close(mut engine: Engine<FileDisk>) -> Res<()> {
     engine
@@ -327,7 +407,11 @@ impl Node {
             return Err(NodeError::NotInitialized(dir.to_path_buf()));
         }
         let lock = lock(dir)?;
-        let key = read_key(dir)?;
+        Node::with_lock(dir, memory, lock, None)
+    }
+
+    fn with_lock(dir: &Path, memory: usize, lock: File, owner: Option<&str>) -> Res<Node> {
+        let key = read_key(dir, owner)?;
         let store = store(dir, key, memory)?;
         let db = Database::open(store).map_err(|e| NodeError::Engine(e.to_string()))?;
         let mut engine = Engine::new(db);

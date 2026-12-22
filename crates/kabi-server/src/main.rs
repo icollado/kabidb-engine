@@ -18,6 +18,13 @@ kabid: servidor de KabiDB
       Inicializa un nodo en un directorio vacío o que no existe. La contraseña de
       root@localhost se lee del fichero; sin él se genera una y se enseña una sola vez.
 
+  kabid reset-root --dir <directorio> [--name <nombre>]
+      Cuando se ha perdido la contraseña de root@localhost: genera una nueva y la
+      enseña una sola vez. Deja la cuenta sin bloqueos y con todos los permisos; los
+      datos y las demás cuentas no se tocan. Solo con el servidor parado, y solo quien
+      puede leer la clave maestra del nodo. En Windows, como administrador; `--name`
+      es el nombre del servicio dueño del nodo (KabiDB si no se da).
+
   kabid run --dir <directorio>
       Arranca el servidor sobre un nodo inicializado. Lee su `kabid.conf`. Se para con
       Ctrl-C, de forma ordenada. Enseña la huella de su certificado TLS: es lo que un
@@ -57,6 +64,32 @@ fn init(args: &[String]) -> Result<(), String> {
     if let Some(p) = generated {
         println!("Contraseña de root@localhost (no se volverá a mostrar): {p}");
     }
+    Ok(())
+}
+
+/// Lo que se espera a que el servidor, recién parado, suelte el nodo.
+const RESET_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn reset_root(args: &[String]) -> Result<(), String> {
+    let dir = option(args, "--dir").ok_or("falta --dir <directorio>")?;
+    let path = PathBuf::from(&dir);
+    // La huella, antes de cambiar nada: lo que falle después de cambiar la contraseña
+    // la perdería.
+    let cert = Config::load(&path)?.tls_cert;
+    #[cfg(windows)]
+    let owner =
+        Some(kabi_server::acl::service_sid(&service::name_of(args)?).map_err(|e| e.to_string())?);
+    #[cfg(not(windows))]
+    let owner: Option<String> = None;
+    if !path.join("data").join("control.kdb").exists() {
+        return Err(node::NodeError::NotInitialized(path).to_string());
+    }
+    let print = server::fingerprint(&cert).map_err(|e| e.to_string())?;
+    let password =
+        node::reset_root(&path, RESET_WAIT, owner.as_deref()).map_err(|e| e.to_string())?;
+    println!("Contraseña de root@localhost restablecida en {dir}");
+    println!("Huella del certificado TLS: {print}");
+    println!("Contraseña de root@localhost (no se volverá a mostrar): {password}");
     Ok(())
 }
 
@@ -112,6 +145,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
+        Some("reset-root") => reset_root(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("service") => service(&args[1..]),
         Some("version" | "--version") => {

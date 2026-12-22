@@ -205,14 +205,43 @@ nodo:
 
 | Sistema | Paquete | Después de instalar |
 | --- | --- | --- |
-| Ubuntu 22.04 o posterior | `kabidb_X.Y.Z_amd64.deb` | `sudo -u kabidb kabid init --dir /var/lib/kabidb` y `sudo systemctl enable --now kabid` |
-| macOS | `kabidb-X.Y.Z-macos-arm64.pkg` | `sudo -u _kabidb /usr/local/bin/kabid init --dir /usr/local/var/kabidb` y `sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist` |
-| Windows | `kabidb-X.Y.Z-windows-x64.msi` | como administrador, `kabid init --dir C:\ProgramData\KabiDB` y `kabid service install --dir C:\ProgramData\KabiDB` |
+| Ubuntu 22.04 o posterior | `kabidb-engine_X.Y.Z_amd64.deb` | `sudo -u kabidb kabid init --dir /var/lib/kabidb` y `sudo systemctl enable --now kabid` |
+| macOS | `kabidb-engine-X.Y.Z-macos-arm64.pkg` | `sudo -u _kabidb /usr/local/bin/kabid init --dir /usr/local/var/kabidb` y `sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist` |
+| Windows | `kabidb-engine-X.Y.Z-windows-x64.msi` | como administrador, `kabid init --dir C:\ProgramData\KabiDB` y `kabid service install --dir C:\ProgramData\KabiDB` |
 
 Esos dos pasos los hace también el cliente de escritorio, con «Preparar un servidor en
 este equipo»: pide permiso de administrador, ejecuta esas mismas órdenes, enseña la
 contraseña de `root` y deja la conexión hecha. Lee la huella y la contraseña de las dos
 líneas que escribe `kabid init`, que por eso son un contrato (`tests/cli.rs`).
+
+### Si se pierde la contraseña de `root`
+
+No hace falta borrar el nodo. Con el servicio parado, quien administra la máquina
+ejecuta `kabid reset-root` con la cuenta del servicio (en Windows, como administrador):
+
+| Sistema | Orden |
+| --- | --- |
+| Ubuntu | `sudo systemctl stop kabid`, `sudo -u kabidb kabid reset-root --dir /var/lib/kabidb` y `sudo systemctl start kabid` |
+| macOS | `sudo launchctl bootout system/com.kabidb.kabid`, `sudo -u _kabidb /usr/local/bin/kabid reset-root --dir /usr/local/var/kabidb` y `sudo launchctl bootstrap system /Library/LaunchDaemons/com.kabidb.kabid.plist` |
+| Windows | `sc stop KabiDB`, `kabid reset-root --dir C:\ProgramData\KabiDB` y `sc start KabiDB` |
+
+Genera una contraseña nueva para `root@localhost` y la enseña una sola vez, con la
+huella del certificado. La cuenta queda sin bloqueos y con todos los permisos, aunque
+la hubieran bloqueado, dejado sin permisos o borrado. Los datos y las demás cuentas no
+se tocan.
+
+No pide la contraseña anterior: quien puede leer la clave maestra del nodo ya tiene
+los datos en sus manos, así que no se le da nada que no tuviera. A cambio:
+
+- Solo funciona con el servidor parado. No hay ningún momento en que el servidor
+  atienda sin comprobar contraseñas, como pasa con `--skip-grant-tables` en MySQL.
+- Solo lo ejecuta la cuenta dueña del nodo (o un administrador, en Windows). Con otra
+  cuenta, aunque sea `root` del sistema con un `sudo` a secas, no cambia nada.
+- Cada restablecimiento queda apuntado, con su hora, en `resets.log`, dentro del nodo.
+  La contraseña no se escribe ahí ni en ningún otro fichero.
+
+El cliente de escritorio hace esos tres pasos desde «Preparar un servidor en este
+equipo», con «he perdido la contraseña de root».
 
 Los instaladores de macOS y Windows dicen al terminar qué falta por hacer; el de Ubuntu
 lo escribe en la terminal.

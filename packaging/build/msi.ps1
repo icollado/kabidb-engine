@@ -13,7 +13,7 @@ $Light = Join-Path $env:WIX 'bin\light.exe'
 
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Obj = Join-Path $Out 'kabidb.wixobj'
-$Msi = Join-Path $Out "kabidb-$Version-windows-x64.msi"
+$Msi = Join-Path $Out "kabidb-engine-$Version-windows-x64.msi"
 # La licencia, como el instalador la quiere: en RTF. El texto es ASCII.
 $Rtf = Join-Path $Out 'license.rtf'
 $Text = (Get-Content LICENSE -Raw).Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')

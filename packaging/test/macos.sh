@@ -1,6 +1,7 @@
 #!/bin/sh
 # Instala el paquete .pkg y comprueba que el servicio arranca, que atiende por TLS, que
-# corre con su usuario y que se para de forma ordenada.
+# corre con su usuario, que se para de forma ordenada y que una contraseña de root
+# perdida se restablece sin perder los datos.
 # Se ejecuta como root, en una máquina de usar y tirar:
 #   sudo sh macos.sh <carpeta de binarios> <paquete .pkg>
 set -eu
@@ -77,6 +78,28 @@ echo "== Al reinstalar, el servicio vuelve a arrancar con sus datos"
 installer -pkg "$PKG" -target /
 wait_for "kabid escucha"
 KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
+
+echo "== Con la contraseña de root perdida, se restablece nada más parar el servicio"
+# Como lo hace el cliente de escritorio: para el servicio y, sin esperarle, restablece.
+launchctl bootout system/com.kabidb.kabid
+cd /
+NEW=$(sudo -u _kabidb /usr/local/bin/kabid reset-root --dir "$DIR" |
+    sed -n 's/^Contraseña de root@localhost (no se volverá a mostrar): //p')
+cd - >/dev/null
+[ -n "$NEW" ] || { echo "reset-root no dio la contraseña nueva" >&2; exit 1; }
+# Como root a secas no: dejaría en el nodo ficheros que el servicio no puede tocar.
+if /usr/local/bin/kabid reset-root --dir "$DIR" >/dev/null 2>&1; then
+    echo "reset-root funcionó sin ser el dueño del nodo" >&2
+    exit 1
+fi
+: >"$LOG"
+launchctl bootstrap system "$PLIST"
+wait_for "kabid escucha"
+KABI_PASSWORD="$NEW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
+if KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"; then
+    echo "la contraseña perdida sigue valiendo" >&2
+    exit 1
+fi
 launchctl bootout system/com.kabidb.kabid
 wait_for "kabid parado"
 echo "== Bien"

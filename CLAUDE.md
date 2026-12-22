@@ -210,6 +210,16 @@ de `kabi-env`.
 - Las líneas que `kabid init` escribe con la huella y la contraseña generada las lee
   el cliente de escritorio para preparar el servidor de un equipo: son un contrato,
   fijado en `crates/kabi-server/tests/cli.rs`. Cambiarlas rompe ese asistente.
+  `kabid reset-root` escribe las mismas dos líneas y entra en el mismo contrato.
+- La contraseña de `root` perdida se restablece con `kabid reset-root`
+  (`node::reset_root`, `Engine::restore_root`), no borrando el nodo. Solo con el
+  servidor parado (toma el bloqueo del directorio; nunca se añade un modo en que el
+  servidor atienda sin comprobar contraseñas), solo quien puede leer la clave maestra
+  y es la cuenta dueña del nodo, y dejando antes una línea en `resets.log`: si no se
+  puede dejar rastro, no se cambia nada. `restore_root` no mira permisos, así que no
+  se alcanza desde ninguna sentencia SQL ni desde la red. En Windows lo ejecuta un
+  administrador y el nodo es de la cuenta del servicio: `acl::check_for` admite esa
+  cuenta además de quien mira, y ninguna otra.
 - Los instaladores dicen al terminar lo que falta (`packaging/macos/conclusion.html`,
   el texto final de `packaging/windows/kabidb.wxs`, `packaging/linux/postinst`). Las
   notas de cada versión salen de `packaging/release-notes.md`.

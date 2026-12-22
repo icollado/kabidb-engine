@@ -69,6 +69,24 @@ sleep 2
 systemctl is-active --quiet kabid
 KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
 
+echo "== Con la contraseña de root perdida, se restablece con el servicio parado"
+systemctl stop kabid
+# Como root a secas no: dejaría en el nodo ficheros que el servicio no puede tocar.
+if kabid reset-root --dir /var/lib/kabidb >/dev/null 2>&1; then
+    echo "reset-root funcionó sin ser el dueño del nodo" >&2
+    exit 1
+fi
+NEW=$(sudo -u kabidb kabid reset-root --dir /var/lib/kabidb |
+    sed -n 's/^Contraseña de root@localhost (no se volverá a mostrar): //p')
+[ -n "$NEW" ] || { echo "reset-root no dio la contraseña nueva" >&2; exit 1; }
+systemctl start kabid
+sleep 2
+KABI_PASSWORD="$NEW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"
+if KABI_PASSWORD="$PW" "$BIN/examples/ping" 127.0.0.1 "$PORT" root "$FP"; then
+    echo "la contraseña perdida sigue valiendo" >&2
+    exit 1
+fi
+
 echo "== Lo que systemd deja al descubierto"
 systemd-analyze security kabid --no-pager | tail -4
 # El umbral existe desde systemd 250.

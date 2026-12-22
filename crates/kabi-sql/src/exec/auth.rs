@@ -136,6 +136,63 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     cx.finish().as_ref().try_into().expect("32 bytes")
 }
 
+/// Deja `root@localhost` en condiciones de entrar y de administrar, con esa contraseña:
+/// la crea si no existe, le quita el bloqueo, la caducidad y los fallos de acceso
+/// apuntados, y le devuelve todos los permisos globales. Lo demás de la cuenta (sus
+/// roles, su política de bloqueo) y las demás cuentas no se tocan.
+///
+/// No mira permisos: es para quien ya tiene el nodo en sus manos, con el servidor
+/// parado (`kabid reset-root`).
+pub(crate) fn restore_root<D: Disk>(
+    db: &mut Database<D>,
+    kdf: &mut Kdf,
+    password: &str,
+) -> Run<()> {
+    const WHO: (&str, &str) = ("root", "localhost");
+    let password = kdf.hash(&Secret(password.to_string()))?;
+    let txn = db.begin()?;
+    let done = (|| -> Run<()> {
+        match db.account(txn, WHO.0, WHO.1)? {
+            Some(mut a) => {
+                a.password = Some(password);
+                a.role = false;
+                a.locked = false;
+                a.expired = false;
+                db.alter_account(txn, &a)?;
+            }
+            None => db.create_account(
+                txn,
+                &Account {
+                    user: WHO.0.to_string(),
+                    host: WHO.1.to_string(),
+                    password: Some(password),
+                    role: false,
+                    locked: false,
+                    expired: false,
+                    max_failures: 0,
+                    lock_minutes: 0,
+                    roles: Vec::new(),
+                    default_roles: Vec::new(),
+                },
+            )?,
+        }
+        let all = privs::ALL | privs::GRANT_OPTION;
+        db.grant(txn, WHO.0, WHO.1, &Level::Global, all)?;
+        Ok(())
+    })();
+    match done {
+        Ok(()) => {
+            db.commit(txn)?;
+            db.set_login_state(WHO.0, WHO.1, LoginState::default())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = db.rollback(txn);
+            Err(e)
+        }
+    }
+}
+
 /// Comprueba que la cuenta puede intentar entrar y devuelve sus fallos anteriores (a
 /// cero si un bloqueo ya pasó).
 fn may_try<D: Disk>(

@@ -885,6 +885,13 @@ impl<D: Disk> Engine<D> {
         Ok(())
     }
 
+    /// Devuelve a `root@localhost` la entrada y todos los permisos, con esa contraseña
+    /// (1819 si es corta). No mira permisos ni hace falta sesión: es de quien tiene el
+    /// nodo en sus manos, con el servidor parado.
+    pub fn restore_root(&mut self, password: &str) -> Run<()> {
+        auth::restore_root(&mut self.db, self.kdf.get_mut(), password)
+    }
+
     /// `true` si la sesión `by` puede cortar con `KILL` a la sesión `target`: es de la
     /// misma cuenta o tiene `CREATE USER` global. Se mira en lo último confirmado.
     pub fn may_kill(&mut self, by: &Session, target: &Session) -> bool {

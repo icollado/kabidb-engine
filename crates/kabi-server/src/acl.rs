@@ -96,8 +96,15 @@ fn is_owner(sid: &str, owner: &str) -> bool {
 /// `Ok` si, según ese SDDL, solo pueden entrar `owner`, `SYSTEM` y los
 /// administradores. El error dice quién sobra.
 pub fn private(sddl: &str, owner: &str) -> Result<(), String> {
+    private_among(sddl, &[owner])
+}
+
+/// Como [`private`], cuando el fichero puede ser de cualquiera de esas cuentas: quien
+/// lo mira y, por ejemplo, la cuenta del servicio al que pertenece el nodo.
+pub fn private_among(sddl: &str, owners: &[&str]) -> Result<(), String> {
     let aces = parse(sddl)?;
-    let known = |sid: &str| is_owner(sid, owner) || sid == SYSTEM || sid == ADMINS;
+    let known =
+        |sid: &str| owners.iter().any(|o| is_owner(sid, o)) || sid == SYSTEM || sid == ADMINS;
     match aces.iter().find(|a| a.allow && !known(&a.sid)) {
         Some(extra) => Err(format!(
             "la pueden leer otros usuarios: {} (icacls /inheritance:r)",
@@ -148,7 +155,7 @@ pub fn service_sid_in(output: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod system {
-    use super::{ADMINS, SYSTEM, private, saved_sddl, service_sid_in, whoami_sid};
+    use super::{ADMINS, SYSTEM, private_among, saved_sddl, service_sid_in, whoami_sid};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -226,6 +233,12 @@ mod system {
     /// Comprueba que `path` solo lo pueden leer su dueño, `SYSTEM` y los
     /// administradores. El `Err` de dentro dice por qué no.
     pub fn check(path: &Path) -> io::Result<Result<(), String>> {
+        check_for(path, None)
+    }
+
+    /// Como [`check`], admitiendo también a la cuenta `also`: la del servicio, cuando
+    /// quien mira es un administrador que no es el dueño del nodo.
+    pub fn check_for(path: &Path, also: Option<&str>) -> io::Result<Result<(), String>> {
         let me = current_sid()?;
         let saved = path.with_extension("acl");
         let _ = std::fs::remove_file(&saved);
@@ -240,14 +253,17 @@ mod system {
             return Err(failed("icacls", &out.stdout));
         }
         Ok(match saved_sddl(&bytes?) {
-            Some(sddl) => private(&sddl, &me),
+            Some(sddl) => match also {
+                Some(other) => private_among(&sddl, &[&me, other]),
+                None => private_among(&sddl, &[&me]),
+            },
             None => Err("no se pudo leer su lista de control de acceso".to_string()),
         })
     }
 }
 
 #[cfg(windows)]
-pub use system::{check, current_sid, restrict, restrict_for, service_sid, tool};
+pub use system::{check, check_for, current_sid, restrict, restrict_for, service_sid, tool};
 
 #[cfg(test)]
 mod tests {
@@ -261,6 +277,25 @@ mod tests {
             allow,
             sid: sid.to_string(),
         }
+    }
+
+    #[test]
+    fn a_file_may_belong_to_the_service_when_an_administrator_looks() {
+        let service = "S-1-5-80-1-2-3-4-5";
+        let sddl = format!("D:P(A;;FA;;;{service})(A;;FA;;;SY)(A;;FA;;;BA)");
+        // Para quien mira, la cuenta del servicio es otro usuario.
+        assert!(private(&sddl, ME).unwrap_err().contains(service));
+        // Salvo que se diga que el nodo es suyo.
+        assert_eq!(private_among(&sddl, &[ME, service]), Ok(()));
+        assert_eq!(private_among(&sddl, &[service]), Ok(()));
+        // Y sigue sin poder entrar nadie más.
+        let open = format!("D:P(A;;FA;;;{service})(A;;FA;;;{OTHER})");
+        assert!(
+            private_among(&open, &[ME, service])
+                .unwrap_err()
+                .contains(OTHER)
+        );
+        assert!(private_among(&sddl, &[]).is_err());
     }
 
     #[test]

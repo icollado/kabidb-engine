@@ -35,4 +35,4 @@ install -m 0755 packaging/linux/postinst "$ROOT/DEBIAN/postinst"
 install -m 0755 packaging/linux/prerm "$ROOT/DEBIAN/prerm"
 
 mkdir -p "$OUT"
-dpkg-deb --root-owner-group --build "$ROOT" "$OUT/kabidb_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$ROOT" "$OUT/kabidb-engine_${VERSION}_${ARCH}.deb"

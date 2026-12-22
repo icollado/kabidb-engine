@@ -70,3 +70,56 @@ fn init_says_the_fingerprint_and_the_generated_password_on_lines_others_read() {
     }
     let _ = std::fs::remove_file(&file);
 }
+
+/// El cliente de escritorio también restablece la contraseña de `root` de este equipo
+/// con `kabid reset-root`, y lee las mismas dos líneas que con `kabid init`.
+#[test]
+fn reset_root_says_the_fingerprint_and_the_new_password_on_the_same_lines() {
+    let kabid = || Command::new(env!("CARGO_BIN_EXE_kabid"));
+    let dir = temp("reset");
+    // Donde no hay nodo falla sin enseñar nada.
+    let out = kabid()
+        .args(["reset-root", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no es un nodo"));
+    assert!(!dir.exists());
+
+    let init = kabid().args(["init", "--dir"]).arg(&dir).output().unwrap();
+    assert!(init.status.success());
+    let init = String::from_utf8(init.stdout).unwrap();
+    let out = kabid()
+        .args(["reset-root", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "Contraseña de root@localhost restablecida en {}",
+            dir.display()
+        )
+    );
+    // La huella es la del nodo: la misma que dijo `init`.
+    assert!(lines[1].starts_with("Huella del certificado TLS: SHA256:"));
+    assert_eq!(lines[1], init.lines().nth(1).unwrap());
+    let prefix = "Contraseña de root@localhost (no se volverá a mostrar): ";
+    let password = lines[2]
+        .strip_prefix(prefix)
+        .expect("la línea de la contraseña");
+    assert!(password.len() >= 20);
+    assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
+    assert_ne!(lines[2], init.lines().nth(2).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

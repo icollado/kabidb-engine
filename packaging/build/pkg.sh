@@ -33,4 +33,4 @@ install -m 0644 LICENSE "$RESOURCES/LICENSE.txt"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@ARCHS@/$(echo "$ARCH" | tr '-' ',')/g" \
     packaging/macos/distribution.xml >"$PARTS/distribution.xml"
 productbuild --distribution "$PARTS/distribution.xml" --package-path "$PARTS" \
-    --resources "$RESOURCES" "$OUT/kabidb-$VERSION-macos-$ARCH.pkg"
+    --resources "$RESOURCES" "$OUT/kabidb-engine-$VERSION-macos-$ARCH.pkg"

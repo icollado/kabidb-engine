@@ -24,7 +24,7 @@ static STARTED: OnceLock<(String, PathBuf)> = OnceLock::new();
 
 /// El nombre del servicio: letras, cifras, `_` y `-`, para que no pueda colar nada en
 /// las órdenes que se dan a `sc`.
-fn name_of(args: &[String]) -> Result<String, String> {
+pub(crate) fn name_of(args: &[String]) -> Result<String, String> {
     let name = option(args, "--name").unwrap_or_else(|| DEFAULT_NAME.to_string());
     let valid = !name.is_empty()
         && name.len() <= 80

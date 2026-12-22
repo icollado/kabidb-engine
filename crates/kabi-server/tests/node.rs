@@ -268,3 +268,105 @@ fn the_master_key_is_required() {
         ["un secreto muy reconocible"]
     );
 }
+
+/// `kabid reset-root`: perder la contraseña de `root` no obliga a perder los datos.
+#[test]
+fn a_lost_root_password_is_replaced_with_the_server_stopped() {
+    use std::time::{Duration, Instant};
+    let dir = Dir::new();
+    // Donde no hay nodo no se hace nada, ni se crea.
+    assert!(matches!(
+        node::reset_root(&dir.0, Duration::ZERO, None),
+        Err(NodeError::NotInitialized(_))
+    ));
+    assert!(!dir.0.exists());
+    node::init(&dir.0, Some(PW)).unwrap();
+    let mut open = Node::open(&dir.0, MIN_MEMORY).unwrap();
+    run(&mut open, "create database app");
+    run(&mut open, "create table app.t (id int primary key)");
+    run(&mut open, "insert into app.t values (1), (2)");
+    run(&mut open, &format!("create user ana identified by '{PW}'"));
+    run(&mut open, "alter user root@localhost account lock");
+
+    // Con el servidor en marcha, no: ni a la primera ni esperando.
+    assert!(matches!(
+        node::reset_root(&dir.0, Duration::ZERO, None),
+        Err(NodeError::Locked(_))
+    ));
+    let since = Instant::now();
+    assert!(matches!(
+        node::reset_root(&dir.0, Duration::from_millis(300), None),
+        Err(NodeError::Locked(_))
+    ));
+    assert!(since.elapsed() >= Duration::from_millis(300));
+    assert!(!dir.0.join(node::RESETS).exists());
+
+    // Si el servidor está parando, se le espera.
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        open.shutdown().unwrap();
+    });
+    let new = node::reset_root(&dir.0, Duration::from_secs(30), None).unwrap();
+    stopping.join().unwrap();
+    assert_eq!(new.len(), 24);
+    assert!(new.chars().all(|c| c.is_ascii_alphanumeric()));
+
+    // La vieja ya no vale, la nueva entra aunque la cuenta estuviera bloqueada, y los
+    // datos y las demás cuentas siguen como estaban.
+    let mut node = Node::open(&dir.0, MIN_MEMORY).unwrap();
+    assert!(node.engine.authenticate("root", "localhost", PW).is_err());
+    assert!(node.engine.authenticate("root", "localhost", &new).is_ok());
+    assert!(node.engine.authenticate("ana", "localhost", PW).is_ok());
+    assert_eq!(
+        rows(&mut node, "select id from app.t order by id"),
+        ["1", "2"]
+    );
+    node.shutdown().unwrap();
+
+    // Cada vez sale otra, y cada vez queda apuntado en el nodo.
+    let again = node::reset_root(&dir.0, Duration::ZERO, None).unwrap();
+    assert_ne!(again, new);
+    let noted = fs::read_to_string(dir.0.join(node::RESETS)).unwrap();
+    let lines: Vec<&str> = noted.lines().collect();
+    assert_eq!(lines.len(), 2, "{noted}");
+    for line in lines {
+        assert!(
+            line.ends_with("Z contraseña de root@localhost restablecida con `kabid reset-root`")
+        );
+        assert!(!line.contains(&new) && !line.contains(&again));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.0.join(node::RESETS))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Sin la clave maestra no hay restablecimiento: no cambia nada ni queda apuntado.
+    let key = dir.0.join("keys").join("master.key");
+    let saved = fs::read(&key).unwrap();
+    fs::remove_file(&key).unwrap();
+    assert!(matches!(
+        node::reset_root(&dir.0, Duration::ZERO, None),
+        Err(NodeError::Key(..))
+    ));
+    assert_eq!(fs::read_to_string(dir.0.join(node::RESETS)).unwrap(), noted);
+    fs::write(&key, &saved).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    kabi_server::acl::restrict(&key, false).unwrap();
+    let mut node = Node::open(&dir.0, MIN_MEMORY).unwrap();
+    assert!(
+        node.engine
+            .authenticate("root", "localhost", &again)
+            .is_ok()
+    );
+    node.shutdown().unwrap();
+}

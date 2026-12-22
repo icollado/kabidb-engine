@@ -2,9 +2,9 @@ Motor de KabiDB (`kabid`) como servicio del sistema. Descarga **un** fichero, el
 
 | Tu sistema | Fichero |
 | --- | --- |
-| Mac con Apple Silicon (M1, M2, M3, M4…) | `kabidb-VERSION-macos-arm64.pkg` |
-| Windows | `kabidb-VERSION-windows-x64.msi` |
-| Ubuntu 22.04 o posterior | `kabidb_VERSION_amd64.deb` |
+| Mac con Apple Silicon (M1, M2, M3, M4…) | `kabidb-engine-VERSION-macos-arm64.pkg` |
+| Windows | `kabidb-engine-VERSION-windows-x64.msi` |
+| Ubuntu 22.04 o posterior | `kabidb-engine_VERSION_amd64.deb` |
 
 Aún no van firmados: comprueba la descarga con el fichero `SHA256SUMS`. En macOS, si el
 sistema no deja abrir el `.pkg`, haz clic derecho sobre él y elige «Abrir».
@@ -45,6 +45,10 @@ kabid service install --dir C:\ProgramData\KabiDB
 
 `init` enseña la contraseña de `root`, la única cuenta al empezar, y la huella del
 certificado. Apunta las dos. El servidor escucha en `127.0.0.1:3306`.
+
+Si pierdes la contraseña de `root`, no hace falta borrar nada: con el servicio parado,
+`kabid reset-root --dir <carpeta del nodo>` genera otra. El cliente de escritorio lo
+hace desde «Preparar un servidor en este equipo».
 
 Para usarlo, instala el cliente de escritorio o conéctate con cualquier cliente de
 MySQL 8.4 por TLS. Al actualizar desde una versión anterior, instala encima: los datos

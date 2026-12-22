@@ -800,3 +800,88 @@ fn prepared_statements_check_privileges_when_they_run() {
     assert_eq!(t.rows("select count(*) from item"), ["0"]);
     assert_eq!(t.rows("select count(*) from secret"), ["1"]);
 }
+
+/// `kabid reset-root`: quien tiene el nodo en sus manos devuelve la entrada a
+/// `root@localhost`, la dejaran como la dejaran, sin tocar a nadie más.
+#[test]
+fn root_is_restored_however_it_was_left() {
+    const NEW: &str = "una contraseña nueva";
+    let mut t = T::new();
+    t.e.set_now(1_000_000);
+    t.ok(&format!("alter user root@localhost identified by '{PW}'"));
+    t.ok(&format!(
+        "create user ana identified by '{PW}' failed_login_attempts 2 password_lock_time unbounded"
+    ));
+    t.ok(&format!("create user jefe identified by '{PW}'"));
+    t.ok("grant all on *.* to jefe with grant option");
+    t.ok("create role lector");
+    t.ok("grant lector to root@localhost");
+
+    // Una contraseña corta no vale, y no cambia nada.
+    match t.e.restore_root("corta") {
+        Err(Failure::Error(e)) => assert_eq!(e.code, 1819),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(t.login("root", "localhost", PW), 0);
+
+    // Olvidada: la vieja deja de valer y la nueva entra.
+    t.e.restore_root(NEW).unwrap();
+    assert_eq!(t.login("root", "localhost", PW), 1045);
+    assert_eq!(t.login("root", "localhost", NEW), 0);
+
+    // Bloqueada a mano, caducada y con el bloqueo por fallos sin fin.
+    t.ok("alter user root@localhost failed_login_attempts 2 password_lock_time unbounded");
+    for _ in 0..2 {
+        t.login("root", "localhost", "mal");
+    }
+    assert_eq!(t.login("root", "localhost", NEW), 3955);
+    t.user("jefe")
+        .ok("alter user root@localhost account lock password expire");
+    t.e.restore_root(PW).unwrap();
+    let mut s = t.e.authenticate("root", "localhost", PW).unwrap();
+    // No nace obligada a cambiar la contraseña.
+    t.e.execute(&mut s, "create user nueva", &[]).unwrap();
+    t.e.close(s);
+    // Su política de bloqueo y sus roles siguen siendo los suyos.
+    for _ in 0..2 {
+        t.login("root", "localhost", "mal");
+    }
+    assert_eq!(t.login("root", "localhost", PW), 3955);
+    t.e.restore_root(PW).unwrap();
+    let grants = t.user("root").rows("show grants");
+    assert!(grants.iter().any(|g| g.contains("lector")), "{grants:?}");
+
+    // Sin permisos: los recupera todos, con el de conceder.
+    t.user("jefe").ok("revoke all on *.* from root@localhost");
+    assert_eq!(t.user("root").code("create user otra"), 1227);
+    t.e.restore_root(PW).unwrap();
+    let mut root = t.user("root");
+    root.ok("create user otra");
+    root.ok("grant all on *.* to otra with grant option");
+
+    // Borrada: vuelve a existir.
+    t.user("jefe").ok("drop user root@localhost");
+    assert_eq!(t.login("root", "localhost", PW), 1045);
+    t.e.restore_root(NEW).unwrap();
+    assert_eq!(t.login("root", "localhost", NEW), 0);
+    t.user("jefe").ok("create user mas");
+    let mut s = t.e.authenticate("root", "localhost", NEW).unwrap();
+    t.e.execute(&mut s, "grant all on *.* to mas with grant option", &[])
+        .unwrap();
+    t.e.close(s);
+
+    // Convertida en un rol: vuelve a ser una cuenta.
+    t.user("jefe").ok("drop user root@localhost");
+    t.user("jefe").ok("create role root@localhost");
+    assert_ne!(t.login("root", "localhost", NEW), 0);
+    t.e.restore_root(NEW).unwrap();
+    assert_eq!(t.login("root", "localhost", NEW), 0);
+
+    // A las demás cuentas no les pasa nada: ni la contraseña ni sus bloqueos.
+    assert_eq!(t.login("jefe", "localhost", PW), 0);
+    for _ in 0..2 {
+        t.login("ana", "localhost", "mal");
+    }
+    t.e.restore_root(PW).unwrap();
+    assert_eq!(t.login("ana", "localhost", PW), 3955);
+}
