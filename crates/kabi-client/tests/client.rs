@@ -351,7 +351,16 @@ fn a_server_error_keeps_the_connection() {
     c.query("create database app").unwrap();
     c.use_database("app").unwrap();
     c.query("create table t (id int primary key)").unwrap();
-    // El estado de la transacción llega con cada respuesta.
+    // El estado de la transacción llega con cada respuesta, y el del autocommit.
+    assert!(!c.in_transaction());
+    assert!(c.autocommit());
+    c.query("set autocommit = 0").unwrap();
+    assert!(!c.autocommit());
+    c.query("select id from t").unwrap();
+    assert!(!c.autocommit());
+    c.query("rollback").unwrap();
+    c.query("set autocommit = 1").unwrap();
+    assert!(c.autocommit());
     assert!(!c.in_transaction());
     c.query("begin").unwrap();
     c.query("insert into t values (1)").unwrap();

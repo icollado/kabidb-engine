@@ -173,6 +173,12 @@ impl<T: Transport> Client<T> {
         self.status & status::IN_TRANS != 0
     }
 
+    /// `true` si cada sentencia se confirma sola, según la última respuesta. Antes de
+    /// la primera es lo que el servidor dijo al entrar.
+    pub fn autocommit(&self) -> bool {
+        self.status & status::AUTOCOMMIT != 0
+    }
+
     /// `true` si un error dejó la conexión inservible.
     pub fn is_broken(&self) -> bool {
         self.broken
