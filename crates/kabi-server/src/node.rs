@@ -313,6 +313,22 @@ pub fn init(dir: &Path, root_password: Option<&str>) -> Res<Option<String>> {
     Ok(generated)
 }
 
+/// La cuenta con la que corre el proceso: la de un fichero que acaba de crear en el
+/// nodo, que se borra enseguida. Así no hace falta ninguna llamada fuera de `std`.
+#[cfg(unix)]
+fn own_uid(dir: &Path) -> Res<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let probe = dir.join(format!(".quien-{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let f = io_at(&probe, options.open(&probe))?;
+    let uid = f.metadata().map(|m| m.uid());
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    io_at(&probe, uid)
+}
+
 /// Fichero del nodo donde queda apuntado cada restablecimiento de `root`.
 pub const RESETS: &str = "resets.log";
 
@@ -320,6 +336,22 @@ pub const RESETS: &str = "resets.log";
 /// se puede dejar rastro, no se cambia.
 fn note_reset(dir: &Path) -> Res<()> {
     let path = dir.join(RESETS);
+    // Un fichero que nace de otra cuenta (de `root`, con un `sudo` a secas) dejaría al
+    // servicio sin poder apuntar el siguiente: se ejecuta como el dueño del nodo. Se
+    // mira quién ejecuta, no de quién es el fichero: si ya existía es del dueño, lo
+    // abra quien lo abra.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let key = key_path(dir);
+        let owner = io_at(&key, fs::metadata(&key))?.uid();
+        if own_uid(dir)? != owner {
+            return Err(NodeError::Key(
+                key,
+                "es de otra cuenta: ejecute la orden como el dueño del nodo".to_string(),
+            ));
+        }
+    }
     let mut options = OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
@@ -328,25 +360,6 @@ fn note_reset(dir: &Path) -> Res<()> {
         options.mode(0o600);
     }
     let mut f = io_at(&path, options.open(&path))?;
-    // Un fichero que nace de otra cuenta (de `root`, con un `sudo` a secas) dejaría al
-    // servicio sin poder apuntar el siguiente: se ejecuta como el dueño del nodo.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let key = key_path(dir);
-        let (mine, owner) = (
-            io_at(&path, f.metadata())?.uid(),
-            io_at(&key, fs::metadata(&key))?.uid(),
-        );
-        if mine != owner {
-            drop(f);
-            let _ = fs::remove_file(&path);
-            return Err(NodeError::Key(
-                key,
-                "es de otra cuenta: ejecute la orden como el dueño del nodo".to_string(),
-            ));
-        }
-    }
     let line = format!(
         "{} contraseña de root@localhost restablecida con `kabid reset-root`\n",
         crate::log::stamp(now_ms())
