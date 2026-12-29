@@ -454,6 +454,50 @@ fn a_new_account_can_do_nothing() {
     assert_eq!(ana.code("grant select on app.* to ana"), 1044);
     assert_eq!(ana.code("grant select on *.* to ana"), 1227);
     assert_eq!(ana.code("show grants for root@localhost"), 1227);
+    // Las cuentas y sus permisos globales: sin CREATE USER solo se ve la propia.
+    let q = "select grantee, privilege_type, is_grantable, is_role, account_locked \
+             from information_schema.user_privileges order by 1, 2";
+    let mine = ana.rows(q);
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert!(mine[0].ends_with("|USAGE|NO|NO|NO"), "{mine:?}");
+    drop(ana);
+    t.ok("create role lector");
+    t.ok("create user parada account lock");
+    t.ok(&format!("create user jefa identified by '{PW}'"));
+    t.ok("grant select, create user on *.* to jefa with grant option");
+    // Con él, todas: una fila por permiso global, y `USAGE` si no tiene ninguno.
+    let all = t.rows(q);
+    assert_eq!(
+        all[..5],
+        [
+            "'ana'@'%'|USAGE|NO|NO|NO",
+            "'jefa'@'%'|CREATE USER|YES|NO|NO",
+            "'jefa'@'%'|SELECT|YES|NO|NO",
+            "'lector'@'%'|USAGE|NO|YES|YES",
+            "'parada'@'%'|USAGE|NO|NO|YES",
+        ]
+    );
+    assert_eq!(all.len(), 15, "{all:?}");
+    assert!(
+        all[5..]
+            .iter()
+            .all(|r| r.starts_with("'root'@'localhost'|") && r.ends_with("|YES|NO|NO"))
+    );
+    assert_eq!(all[0], mine[0]);
+    {
+        let mut jefa = t.user("jefa");
+        assert_eq!(jefa.rows(q), all);
+    }
+    // Un permiso en un esquema no es global: no sale aquí.
+    t.ok("grant insert on app.* to ana");
+    assert_eq!(t.rows(q), all);
+    for sql in [
+        "drop user jefa, parada",
+        "drop role lector",
+        "revoke insert on app.* from ana",
+    ] {
+        t.ok(sql);
+    }
     // Nada cambió.
     assert_eq!(t.rows("select count(*) from item"), ["2"]);
     assert_eq!(t.rows("show tables"), ["item", "secret"]);

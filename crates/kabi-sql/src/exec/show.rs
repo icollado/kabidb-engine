@@ -312,6 +312,15 @@ const REFERENTIAL_CONSTRAINTS: Shape = &[
     // Propia de KabiDB: si todas las filas hijas tienen madre.
     ("TRUSTED", T),
 ];
+const USER_PRIVILEGES: Shape = &[
+    ("GRANTEE", T),
+    ("TABLE_CATALOG", T),
+    ("PRIVILEGE_TYPE", T),
+    ("IS_GRANTABLE", T),
+    // Propias de KabiDB: si es un rol y si está bloqueada a mano.
+    ("IS_ROLE", T),
+    ("ACCOUNT_LOCKED", T),
+];
 const CHECK_CONSTRAINTS: Shape = &[
     ("CONSTRAINT_CATALOG", T),
     ("CONSTRAINT_SCHEMA", T),
@@ -539,6 +548,19 @@ pub(crate) fn info_table<D: Disk>(
                 }
             }
             REFERENTIAL_CONSTRAINTS
+        }
+        "USER_PRIVILEGES" => {
+            for p in auth::user_privileges(db, cx, txn)? {
+                rows.push(vec![
+                    s(p.grantee),
+                    def(),
+                    s(p.privilege),
+                    s(if p.grantable { "YES" } else { "NO" }),
+                    s(if p.role { "YES" } else { "NO" }),
+                    s(if p.locked { "YES" } else { "NO" }),
+                ]);
+            }
+            USER_PRIVILEGES
         }
         "CHECK_CONSTRAINTS" => {
             for d in defs(db, cx, txn)? {

@@ -867,6 +867,64 @@ fn grant_role<D: Disk>(
     Ok(DONE)
 }
 
+/// Una fila de `information_schema.USER_PRIVILEGES`.
+pub(crate) struct UserPrivilege {
+    /// La cuenta, como `'usuario'@'host'`.
+    pub grantee: String,
+    /// Un permiso global, o `USAGE` si no tiene ninguno.
+    pub privilege: &'static str,
+    /// Puede concederlo a otros.
+    pub grantable: bool,
+    /// Es un rol.
+    pub role: bool,
+    /// Está bloqueada a mano.
+    pub locked: bool,
+}
+
+/// Las filas de `information_schema.USER_PRIVILEGES`: los permisos globales de cada
+/// cuenta, uno por fila; una cuenta sin ninguno sale con `USAGE`, así que la tabla
+/// lista todas las cuentas. Con `CREATE USER` se ven todas; sin él, solo la propia,
+/// como en `SHOW GRANTS`. Los permisos de un esquema o una tabla no salen aquí.
+pub(crate) fn user_privileges<D: Disk>(
+    db: &mut Database<D>,
+    cx: &Cx<'_>,
+    txn: TxnId,
+) -> Run<Vec<UserPrivilege>> {
+    let all = have(db, cx, txn, None, None)? & privs::CREATE_USER != 0;
+    let mut accounts = db.accounts(txn)?;
+    accounts.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut rows = Vec::new();
+    for a in accounts {
+        let me = a.user == cx.s.account.0 && a.host.eq_ignore_ascii_case(&cx.s.account.1);
+        if !(all || me) {
+            continue;
+        }
+        let bits = db
+            .grants(txn, &a.user, &a.host)?
+            .into_iter()
+            .filter(|(level, _)| matches!(level, Level::Global))
+            .fold(0, |sum, (_, bits)| sum | bits);
+        let mut names: Vec<&'static str> = NAMES
+            .iter()
+            .filter(|(b, _)| bits & b != 0)
+            .map(|(_, n)| *n)
+            .collect();
+        if names.is_empty() {
+            names.push("USAGE");
+        }
+        for privilege in names {
+            rows.push(UserPrivilege {
+                grantee: shown(&a.user, &a.host),
+                privilege,
+                grantable: bits & privs::GRANT_OPTION != 0,
+                role: a.role,
+                locked: a.locked,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 /// `SHOW GRANTS [FOR cuenta]`: una sentencia `GRANT` por nivel y otra por sus roles.
 pub(crate) fn show_grants<D: Disk>(
     db: &mut Database<D>,
