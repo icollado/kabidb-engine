@@ -296,12 +296,17 @@ de un servidor, todavía sin conectar a él:
   dos ficheros: nunca hay un momento sin una copia entera.
 - **Cambios de miembros de uno en uno:** un nodo nuevo entra sin voto, se pone al día y
   entonces vota; el líder puede retirarse a sí mismo.
+- **Lecturas linealizables sin escribir (ReadIndex):** el líder responde una lectura
+  cuando una mayoría confirma que le oyó después de pedirla. No depende de los relojes.
+- **Ceder el liderazgo:** el líder pone al día a otro votante y le pasa el puesto sin
+  esperar a un plazo de elección, para vaciar un nodo antes de pararlo.
 
-En la simulación los miembros cambian y los nodos compactan durante el caos. Se comprueba
+En la simulación los miembros cambian, los nodos compactan, el líder cede el puesto y se
+piden lecturas durante el caos. Se comprueba
 que hay un líder por término, que ningún índice se confirma con dos entradas, que cada
 nodo aplica sin huecos (desde el principio o desde su instantánea), que una instantánea
-instalada es lo que el grupo confirmó, y que al final todos los miembros tienen todo lo
-confirmado.
+instalada es lo que el grupo confirmó, que una lectura ve todo lo confirmado cuando se
+pidió, y que al final todos los miembros tienen todo lo confirmado.
 
 ```bash
 cargo test -p kabi-raft --test simulation                                   # 64 semillas

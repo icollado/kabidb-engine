@@ -32,7 +32,7 @@ mod log_store;
 pub use log_store::{LogStore, Recovered};
 
 use kabi_env::{NodeId, Rng};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Término de Raft.
 pub type Term = u64;
@@ -153,17 +153,21 @@ pub enum Message {
     /// Respuesta a `PreVote`: con `granted`, `term` es el que se preguntó; si no, el de
     /// quien responde.
     PreVoteResp { term: Term, granted: bool },
-    /// Petición de voto de un candidato.
+    /// Petición de voto de un candidato. Con `force`, el líder le ha cedido el puesto
+    /// y se atiende aunque se siga oyendo a ese líder.
     Vote {
         term: Term,
         last_index: Index,
         last_term: Term,
+        force: bool,
     },
     /// Respuesta a una petición de voto.
     VoteResp { term: Term, granted: bool },
-    /// Entradas (o latido, si va vacío) del líder.
+    /// Entradas (o latido, si va vacío) del líder. `seq` numera las rondas del líder
+    /// y vuelve en la respuesta: así sabe que se le oyó después de cierto momento.
     Append {
         term: Term,
+        seq: u64,
         prev_index: Index,
         prev_term: Term,
         entries: Vec<Entry>,
@@ -173,11 +177,18 @@ pub enum Message {
     /// que coincide con el líder; si no, una pista de dónde reintentar.
     AppendResp {
         term: Term,
+        seq: u64,
         success: bool,
         index: Index,
     },
     /// Instantánea del líder para un seguidor al que ya no puede enviar entradas.
-    Snapshot { term: Term, snapshot: Snapshot },
+    Snapshot {
+        term: Term,
+        seq: u64,
+        snapshot: Snapshot,
+    },
+    /// El líder cede el puesto: quien lo recibe convoca elecciones ya, sin preguntar.
+    TimeoutNow { term: Term },
 }
 
 impl Message {
@@ -190,7 +201,8 @@ impl Message {
             | Self::VoteResp { term, .. }
             | Self::Append { term, .. }
             | Self::AppendResp { term, .. }
-            | Self::Snapshot { term, .. } => *term,
+            | Self::Snapshot { term, .. }
+            | Self::TimeoutNow { term } => *term,
         }
     }
 }
@@ -220,6 +232,18 @@ pub struct Ready {
     pub install: Option<Snapshot>,
     /// Entradas confirmadas, en orden, listas para aplicar.
     pub committed: Vec<(Index, Entry)>,
+    /// Lecturas que ya tienen respuesta.
+    pub reads: Vec<ReadState>,
+}
+
+/// Respuesta a [`Raft::read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadState {
+    /// Lo que el anfitrión dio al pedirla.
+    pub ctx: u64,
+    /// La lectura es linealizable en cuanto el anfitrión ha aplicado hasta esta
+    /// entrada. `None`: el nodo dejó de ser líder antes de saberlo; hay que repetirla.
+    pub index: Option<Index>,
 }
 
 impl Ready {
@@ -229,6 +253,7 @@ impl Ready {
             && self.messages.is_empty()
             && self.install.is_none()
             && self.committed.is_empty()
+            && self.reads.is_empty()
     }
 }
 
@@ -284,6 +309,35 @@ pub enum ConfChange {
     Promote(NodeId),
     /// Un miembro, vote o no, deja el grupo.
     Remove(NodeId),
+}
+
+/// Por qué no se admite una lectura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// Este nodo no es el líder.
+    NotLeader(NotLeader),
+    /// El líder aún no ha confirmado nada en su término, así que no sabe hasta dónde
+    /// está confirmado: hay que esperar.
+    NotReady,
+}
+
+/// Por qué no se cede el liderazgo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferError {
+    /// Este nodo no es el líder.
+    NotLeader(NotLeader),
+    /// Ya se está cediendo.
+    Busy,
+    /// El destino es este nodo o no vota.
+    Invalid,
+}
+
+/// Una lectura que espera a que una mayoría confirme al líder.
+#[derive(Debug)]
+struct PendingRead {
+    seq: u64,
+    ctx: u64,
+    index: Index,
 }
 
 /// Por qué no se admite un cambio de miembros.
@@ -373,6 +427,14 @@ pub struct Raft {
     /// ticks desde ella.
     active: BTreeSet<NodeId>,
     since_check: u64,
+    /// Ronda del líder, la última que cada miembro ha respondido y las lecturas que
+    /// esperan a que una mayoría responda a la suya.
+    seq: u64,
+    acked: BTreeMap<NodeId, u64>,
+    reads: VecDeque<PendingRead>,
+    /// A quién se cede el liderazgo y desde hace cuántos ticks.
+    transferee: Option<NodeId>,
+    transfer_elapsed: u64,
     elapsed: u64,
     timeout: u64,
     rng: Rng,
@@ -418,6 +480,11 @@ impl Raft {
             matched: BTreeMap::new(),
             active: BTreeSet::new(),
             since_check: 0,
+            seq: 0,
+            acked: BTreeMap::new(),
+            reads: VecDeque::new(),
+            transferee: None,
+            transfer_elapsed: 0,
             elapsed: 0,
             timeout: 0,
             rng,
@@ -493,6 +560,13 @@ impl Raft {
                     return;
                 }
             }
+            if self.transferee.is_some() {
+                // Una cesión que no cuaja en un plazo de elección se abandona.
+                self.transfer_elapsed += 1;
+                if self.transfer_elapsed >= self.config.election_min {
+                    self.transferee = None;
+                }
+            }
             if self.elapsed >= self.config.heartbeat {
                 self.elapsed = 0;
                 self.broadcast_append();
@@ -514,6 +588,11 @@ impl Raft {
                 leader: self.leader,
             });
         }
+        if self.transferee.is_some() {
+            // Mientras cede el puesto no admite nada: el destino no acabaría de
+            // ponerse al día.
+            return Err(NotLeader { leader: None });
+        }
         let index = self.append_local(EntryKind::Normal, data);
         self.broadcast_append();
         self.maybe_commit();
@@ -530,7 +609,10 @@ impl Raft {
         }
         // Un cambio cada vez, y solo con una entrada del término propio ya confirmada:
         // sin eso, dos líderes seguidos podrían partir de configuraciones distintas.
-        if self.members_index > self.commit || self.log.term_at(self.commit) != Some(self.term) {
+        if self.members_index > self.commit
+            || self.log.term_at(self.commit) != Some(self.term)
+            || self.transferee.is_some()
+        {
             return Err(ConfError::Busy);
         }
         let mut next = self.members.clone();
@@ -548,6 +630,53 @@ impl Raft {
         self.broadcast_append();
         self.maybe_commit();
         Ok(index)
+    }
+
+    /// Pide una lectura linealizable (ReadIndex, Raft §6.4): no escribe nada en el log.
+    /// La respuesta llega en [`Ready::reads`] con el `ctx` dado, cuando una mayoría ha
+    /// confirmado que este nodo seguía siendo el líder después de pedirla.
+    pub fn read(&mut self, ctx: u64) -> Result<(), ReadError> {
+        if self.role != Role::Leader {
+            return Err(ReadError::NotLeader(NotLeader {
+                leader: self.leader,
+            }));
+        }
+        // Hasta confirmar algo de su término, un líder nuevo puede no saber todo lo
+        // que confirmó el anterior.
+        if self.log.term_at(self.commit) != Some(self.term) {
+            return Err(ReadError::NotReady);
+        }
+        self.seq += 1;
+        self.reads.push_back(PendingRead {
+            seq: self.seq,
+            ctx,
+            index: self.commit,
+        });
+        self.broadcast_append();
+        self.advance_reads();
+        Ok(())
+    }
+
+    /// Cede el liderazgo a `to`, que tiene que votar. Mientras dura no se admiten
+    /// propuestas; si en un plazo de elección no ha cuajado, se abandona.
+    pub fn transfer(&mut self, to: NodeId) -> Result<(), TransferError> {
+        if self.role != Role::Leader {
+            return Err(TransferError::NotLeader(NotLeader {
+                leader: self.leader,
+            }));
+        }
+        if self.transferee.is_some() {
+            return Err(TransferError::Busy);
+        }
+        if to == self.id || !self.members.voters.contains(&to) {
+            return Err(TransferError::Invalid);
+        }
+        self.transferee = Some(to);
+        self.transfer_elapsed = 0;
+        if !self.hand_over(to) {
+            self.send_append(to);
+        }
+        Ok(())
     }
 
     /// Sustituye el log hasta `index` por la instantánea `data` del estado del
@@ -588,7 +717,7 @@ impl Raft {
             }
             // Líder pegajoso: quien oye a su líder no atiende a un candidato, ni
             // siquiera de un término mayor.
-            Message::Vote { .. } if self.in_lease() => return,
+            Message::Vote { force: false, .. } if self.in_lease() => return,
             _ => {
                 if msg.term() > self.term {
                     self.become_follower(msg.term(), None);
@@ -610,7 +739,7 @@ impl Raft {
                 if self.role == Role::PreCandidate && granted && term == self.term + 1 {
                     self.votes.insert(from);
                     if self.members.has_quorum(&self.votes) {
-                        self.campaign();
+                        self.campaign(false);
                     }
                 }
             }
@@ -618,6 +747,7 @@ impl Raft {
                 term,
                 last_index,
                 last_term,
+                ..
             } => self.on_vote(from, term, last_index, last_term),
             Message::VoteResp { term, granted } => {
                 if self.role == Role::Candidate && term == self.term && granted {
@@ -629,17 +759,31 @@ impl Raft {
             }
             Message::Append {
                 term,
+                seq,
                 prev_index,
                 prev_term,
                 entries,
                 commit,
-            } => self.on_append(from, term, prev_index, prev_term, entries, commit),
+            } => self.on_append(from, (term, seq), prev_index, prev_term, entries, commit),
             Message::AppendResp {
                 term,
+                seq,
                 success,
                 index,
-            } => self.on_append_resp(from, term, success, index),
-            Message::Snapshot { term, snapshot } => self.on_snapshot(from, term, snapshot),
+            } => self.on_append_resp(from, (term, seq), success, index),
+            Message::Snapshot {
+                term,
+                seq,
+                snapshot,
+            } => self.on_snapshot(from, (term, seq), snapshot),
+            Message::TimeoutNow { term } => {
+                // Solo el líder de este término lo envía. Se salta la pregunta previa,
+                // y su petición de voto, el plazo de quien aún oye al líder.
+                let votes = self.members.voters.contains(&self.id);
+                if term == self.term && self.role != Role::Leader && votes {
+                    self.campaign(true);
+                }
+            }
         }
     }
 
@@ -705,6 +849,7 @@ impl Raft {
         let next = self.log.last_index() + 1;
         self.next.retain(|id, _| peers.contains(id));
         self.matched.retain(|id, _| peers.contains(id));
+        self.acked.retain(|id, _| peers.contains(id));
         for p in peers {
             self.next.entry(p).or_insert(next);
             self.matched.entry(p).or_insert(0);
@@ -738,6 +883,12 @@ impl Raft {
         self.role = Role::Follower;
         self.leader = leader;
         self.votes.clear();
+        self.transferee = None;
+        // Las lecturas sin respuesta ya no la tendrán de este nodo.
+        for read in std::mem::take(&mut self.reads) {
+            let ctx = read.ctx;
+            self.ready.reads.push(ReadState { ctx, index: None });
+        }
     }
 
     /// Pregunta si ganaría una elección, sin subir el término.
@@ -748,7 +899,7 @@ impl Raft {
         self.votes.insert(self.id);
         self.reset_timer();
         if self.members.has_quorum(&self.votes) {
-            self.campaign();
+            self.campaign(false);
             return;
         }
         let msg = Message::PreVote {
@@ -766,7 +917,7 @@ impl Raft {
         voters.filter(|&v| v != self.id).collect()
     }
 
-    fn campaign(&mut self) {
+    fn campaign(&mut self, force: bool) {
         self.term += 1;
         self.role = Role::Candidate;
         self.vote = Some(self.id);
@@ -783,6 +934,7 @@ impl Raft {
             term: self.term,
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
+            force,
         };
         for to in self.voting_peers() {
             self.send(to, msg.clone());
@@ -797,6 +949,7 @@ impl Raft {
         self.active.clear();
         self.next.clear();
         self.matched.clear();
+        self.acked.clear();
         self.sync_progress();
         // Una entrada del término nuevo permite confirmar las de términos anteriores.
         self.append_local(EntryKind::Normal, Vec::new());
@@ -833,13 +986,19 @@ impl Raft {
                 .snapshot
                 .clone()
                 .expect("un log con base tiene instantánea");
-            let term = self.term;
-            self.send(to, Message::Snapshot { term, snapshot });
+            let (term, seq) = (self.term, self.seq);
+            let msg = Message::Snapshot {
+                term,
+                seq,
+                snapshot,
+            };
+            self.send(to, msg);
             return;
         }
         let prev_index = next - 1;
         let msg = Message::Append {
             term: self.term,
+            seq: self.seq,
             prev_index,
             prev_term: self.log.term_at(prev_index).expect("desde la base"),
             entries: self.log.slice(next, self.config.max_batch).to_vec(),
@@ -878,29 +1037,62 @@ impl Raft {
         self.reset_timer();
     }
 
-    fn reject(&mut self, to: NodeId, index: Index) {
+    fn reject(&mut self, to: NodeId, seq: u64, index: Index) {
         let term = self.term;
         self.send(
             to,
             Message::AppendResp {
                 term,
+                seq,
                 success: false,
                 index,
             },
         );
     }
 
+    /// Si `to` ya tiene todo el log, le dice que convoque elecciones.
+    fn hand_over(&mut self, to: NodeId) -> bool {
+        let ready = self.matched.get(&to) == Some(&self.log.last_index());
+        if ready {
+            let term = self.term;
+            self.send(to, Message::TimeoutNow { term });
+        }
+        ready
+    }
+
+    /// Responde las lecturas cuya ronda ya ha oído una mayoría, en orden.
+    fn advance_reads(&mut self) {
+        while let Some(read) = self.reads.front() {
+            let mut acks: BTreeSet<NodeId> = self
+                .acked
+                .iter()
+                .filter(|&(_, &seq)| seq >= read.seq)
+                .map(|(&id, _)| id)
+                .collect();
+            acks.insert(self.id);
+            if !self.members.has_quorum(&acks) {
+                break;
+            }
+            let state = ReadState {
+                ctx: read.ctx,
+                index: Some(read.index),
+            };
+            self.ready.reads.push(state);
+            self.reads.pop_front();
+        }
+    }
+
     fn on_append(
         &mut self,
         from: NodeId,
-        term: Term,
+        (term, seq): (Term, u64),
         mut prev_index: Index,
         mut prev_term: Term,
         mut entries: Vec<Entry>,
         commit: Index,
     ) {
         if term < self.term {
-            self.reject(from, self.log.last_index());
+            self.reject(from, seq, self.log.last_index());
             return;
         }
         self.follow(from, term);
@@ -921,7 +1113,7 @@ impl Raft {
         }
         if prev_index >= self.log.base && self.log.term_at(prev_index) != Some(prev_term) {
             let hint = self.log.last_index().min(prev_index.saturating_sub(1));
-            self.reject(from, hint);
+            self.reject(from, seq, hint);
             return;
         }
 
@@ -960,15 +1152,16 @@ impl Raft {
             from,
             Message::AppendResp {
                 term,
+                seq,
                 success: true,
                 index: last_new,
             },
         );
     }
 
-    fn on_snapshot(&mut self, from: NodeId, term: Term, snapshot: Snapshot) {
+    fn on_snapshot(&mut self, from: NodeId, (term, seq): (Term, u64), snapshot: Snapshot) {
         if term < self.term {
-            self.reject(from, self.log.last_index());
+            self.reject(from, seq, self.log.last_index());
             return;
         }
         self.follow(from, term);
@@ -1006,13 +1199,20 @@ impl Raft {
             from,
             Message::AppendResp {
                 term,
+                seq,
                 success: true,
                 index,
             },
         );
     }
 
-    fn on_append_resp(&mut self, from: NodeId, term: Term, success: bool, index: Index) {
+    fn on_append_resp(
+        &mut self,
+        from: NodeId,
+        (term, seq): (Term, u64),
+        success: bool,
+        index: Index,
+    ) {
         if self.role != Role::Leader || term != self.term {
             return;
         }
@@ -1020,6 +1220,10 @@ impl Raft {
             return;
         };
         self.active.insert(from);
+        if self.acked.get(&from).is_none_or(|a| *a < seq) {
+            self.acked.insert(from, seq);
+        }
+        self.advance_reads();
         if success {
             if index > matched {
                 self.matched.insert(from, index);
@@ -1028,6 +1232,9 @@ impl Raft {
                 self.next.insert(from, index + 1);
             }
             self.maybe_commit();
+            if self.role == Role::Leader && self.transferee == Some(from) {
+                self.hand_over(from);
+            }
             if self.role == Role::Leader
                 && self
                     .next
@@ -1103,6 +1310,7 @@ mod tests {
         cut: BTreeSet<NodeId>,
         applied: BTreeMap<NodeId, Vec<Index>>,
         installs: BTreeMap<NodeId, Vec<Index>>,
+        reads: BTreeMap<NodeId, Vec<ReadState>>,
     }
 
     impl Net {
@@ -1129,6 +1337,7 @@ mod tests {
                     }
                     let applied = self.applied.entry(from).or_default();
                     applied.extend(ready.committed.iter().map(|(i, _)| *i));
+                    self.reads.entry(from).or_default().extend(ready.reads);
                     for (to, m) in ready.messages {
                         if !self.cut.contains(&from) && !self.cut.contains(&to) {
                             inbox.push((from, to, m));
@@ -1276,6 +1485,7 @@ mod tests {
         let other = 6 - leader - follower;
         let term = net.at(leader).term();
         let vote = |term| Message::Vote {
+            force: false,
             term,
             last_index: 100,
             last_term: term,
@@ -1570,13 +1780,21 @@ mod tests {
             members: Membership::of(&[1, 2, 3]),
             data: b"estado".to_vec(),
         };
-        n.step(leader, Message::Snapshot { term, snapshot });
+        n.step(
+            leader,
+            Message::Snapshot {
+                seq: 0,
+                term,
+                snapshot,
+            },
+        );
         assert_eq!((n.commit_index(), n.last_index()), (last - 3, last));
         assert_eq!(n.snapshot_index(), 0);
         let ready = n.take_ready();
         assert!(ready.install.is_none() && ready.persist.is_empty());
         assert_eq!(ready.committed.len() as Index, last - 3);
         let ok = Message::AppendResp {
+            seq: 0,
             term,
             success: true,
             index: last - 3,
@@ -1592,6 +1810,7 @@ mod tests {
         n.step(
             leader,
             Message::Snapshot {
+                seq: 0,
                 term,
                 snapshot: old,
             },
@@ -1640,6 +1859,7 @@ mod tests {
         raft.step(
             2,
             Message::AppendResp {
+                seq: 0,
                 term: 1,
                 success: true,
                 index: 1,
@@ -1657,6 +1877,7 @@ mod tests {
         raft.step(
             2,
             Message::Vote {
+                force: false,
                 term: 1,
                 last_index: 0,
                 last_term: 0,
@@ -1694,6 +1915,7 @@ mod tests {
         let boot = Membership::default();
         let mut raft = Raft::new(1, boot, Config::default(), recovered, Rng::new(1));
         let append = |prev_index, n: usize| Message::Append {
+            seq: 0,
             term: 3,
             prev_index,
             prev_term: 1,
@@ -1701,6 +1923,7 @@ mod tests {
             commit: 10,
         };
         let ok = |index| Message::AppendResp {
+            seq: 0,
             term: 3,
             success: true,
             index,
@@ -1726,6 +1949,7 @@ mod tests {
         raft.step(
             1,
             Message::Append {
+                seq: 0,
                 term: 1,
                 prev_index: 0,
                 prev_term: 0,
@@ -1744,6 +1968,7 @@ mod tests {
         raft.step(
             1,
             Message::Snapshot {
+                seq: 0,
                 term: 2,
                 snapshot: snapshot.clone(),
             },
@@ -1843,5 +2068,386 @@ mod tests {
         assert_eq!(Membership::decode(&raw(&[1, 1], &[])), None);
         assert_eq!(Membership::decode(&raw(&[1], &[1])), None);
         assert!(Membership::decode(&raw(&[1], &[2])).is_some());
+    }
+
+    fn answer(ctx: u64, index: Index) -> ReadState {
+        let index = Some(index);
+        ReadState { ctx, index }
+    }
+
+    #[test]
+    fn a_single_node_reads_at_once() {
+        let mut raft = node(1, &[1]);
+        for _ in 0..30 {
+            raft.tick();
+        }
+        let index = raft.propose(b"x".to_vec()).unwrap();
+        raft.read(7).unwrap();
+        assert_eq!(raft.take_ready().reads, vec![answer(7, index)]);
+    }
+
+    /// El líder responde cuando una mayoría le ha oído después de pedirla, con lo que
+    /// tenía confirmado al pedirla. Un seguidor dice quién es el líder.
+    #[test]
+    fn a_read_waits_for_a_quorum() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let leader = net.leader();
+        let follower = if leader == 1 { 2 } else { 1 };
+        let index = net.propose(b"v");
+        let not_leader = ReadError::NotLeader(NotLeader {
+            leader: Some(leader),
+        });
+        assert_eq!(net.at(follower).read(1), Err(not_leader));
+
+        net.at(leader).read(1).unwrap();
+        // Entre medias se propone algo: la lectura no lo espera.
+        net.at(leader).propose(b"w".to_vec()).unwrap();
+        net.at(leader).read(2).unwrap();
+        let ready = net.at(leader).take_ready();
+        assert!(ready.reads.is_empty());
+        for (to, msg) in ready.messages {
+            net.at(to).step(leader, msg);
+        }
+        net.deliver();
+        let reads = &net.reads[&leader];
+        assert_eq!(reads, &vec![answer(1, index), answer(2, index)]);
+    }
+
+    /// Solo cuenta quien responde a la ronda de la lectura o a una posterior, y hacen
+    /// falta los de una mayoría.
+    #[test]
+    fn an_answer_to_an_older_round_does_not_confirm_a_read() {
+        let mut net = Net::new(&[1, 2, 3, 4, 5]);
+        net.ticks(50);
+        let leader = net.leader();
+        let index = net.propose(b"v");
+        let term = net.at(leader).term();
+        let peers: Vec<NodeId> = (1..=5).filter(|&id| id != leader).collect();
+        let n = net.at(leader);
+        n.read(1).unwrap();
+        let seq = n.seq;
+        n.take_ready();
+        let resp = |seq, success| Message::AppendResp {
+            term,
+            seq,
+            success,
+            index,
+        };
+        n.step(peers[0], resp(seq - 1, true));
+        n.step(peers[1], resp(seq - 1, true));
+        assert!(n.take_ready().reads.is_empty());
+        // Uno solo no es mayoría de cinco, aunque responda dos veces.
+        n.step(peers[0], resp(seq, true));
+        n.step(peers[0], resp(seq, true));
+        assert!(n.take_ready().reads.is_empty());
+        // Una respuesta vieja que llega tarde no borra la nueva.
+        n.step(peers[0], resp(seq - 1, true));
+        // Quien rechaza las entradas también ha oído al líder.
+        n.step(peers[1], resp(seq + 1, false));
+        assert_eq!(n.take_ready().reads, vec![answer(1, index)]);
+        // De otro término, no vale.
+        n.read(2).unwrap();
+        let seq = n.seq;
+        n.take_ready();
+        for &p in &peers {
+            n.step(
+                p,
+                Message::AppendResp {
+                    term: term - 1,
+                    seq,
+                    success: true,
+                    index,
+                },
+            );
+        }
+        assert!(n.take_ready().reads.is_empty());
+    }
+
+    /// Un líder aislado no responde lecturas; cuando dimite, dice que no lo sabrá.
+    #[test]
+    fn an_isolated_leader_does_not_answer_reads() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let old = net.leader();
+        net.propose(b"v");
+        net.cut.insert(old);
+        net.at(old).read(1).unwrap();
+        net.at(old).read(2).unwrap();
+        net.ticks(Config::default().election_min - 1);
+        assert!(net.reads[&old].is_empty());
+        net.ticks(2 * Config::default().election_min);
+        assert_ne!(net.at(old).role(), Role::Leader);
+        let lost = |ctx| ReadState { ctx, index: None };
+        assert_eq!(net.reads[&old], vec![lost(1), lost(2)]);
+        // Y no las repite.
+        net.cut.clear();
+        net.ticks(50);
+        assert_eq!(net.reads[&old].len(), 2);
+    }
+
+    /// Hasta confirmar algo de su término, un líder no sabe hasta dónde está confirmado.
+    #[test]
+    fn a_new_leader_does_not_read_yet() {
+        let mut raft = fresh_leader();
+        assert_eq!(raft.read(1), Err(ReadError::NotReady));
+        assert!(raft.take_ready().is_empty());
+        raft.step(
+            2,
+            Message::AppendResp {
+                seq: 0,
+                term: 1,
+                success: true,
+                index: 1,
+            },
+        );
+        assert_eq!(raft.read(1), Ok(()));
+    }
+
+    #[test]
+    fn the_leader_hands_over_to_another_voter() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let old = net.leader();
+        let term = net.at(old).term();
+        let to = if old == 1 { 2 } else { 1 };
+        net.propose(b"v");
+        net.at(old).transfer(to).unwrap();
+        // Sin esperar a ningún plazo.
+        net.deliver();
+        assert_eq!(net.leader(), to);
+        assert_eq!(net.at(to).term(), term + 1);
+        assert_eq!(net.at(old).leader(), Some(to));
+        assert_eq!(net.at(old).transferee, None);
+        net.propose(b"w");
+    }
+
+    /// A quien va atrasado se le pone al día primero.
+    #[test]
+    fn a_handover_waits_until_the_target_has_the_whole_log() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let old = net.leader();
+        let to = if old == 1 { 2 } else { 1 };
+        net.cut.insert(to);
+        let index = net.propose(b"v");
+        net.cut.clear();
+        let n = net.at(old);
+        n.transfer(to).unwrap();
+        let ready = n.take_ready();
+        assert_eq!(ready.messages.len(), 1);
+        assert!(matches!(ready.messages[0], (id, Message::Append { .. }) if id == to));
+        for (to, msg) in ready.messages {
+            net.at(to).step(old, msg);
+        }
+        net.deliver();
+        assert_eq!(net.leader(), to);
+        assert_eq!(net.at(to).entry(index).unwrap().data, b"v");
+    }
+
+    #[test]
+    fn a_handover_is_refused_or_abandoned() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.spare(4);
+        net.ticks(50);
+        let old = net.leader();
+        let to = if old == 1 { 2 } else { 1 };
+        net.conf(ConfChange::AddLearner(4));
+        let not_leader = TransferError::NotLeader(NotLeader { leader: Some(old) });
+        assert_eq!(net.at(to).transfer(old), Err(not_leader));
+        assert_eq!(net.at(old).transfer(old), Err(TransferError::Invalid));
+        assert_eq!(net.at(old).transfer(4), Err(TransferError::Invalid));
+        assert_eq!(net.at(old).transfer(9), Err(TransferError::Invalid));
+        assert!(net.at(old).take_ready().is_empty());
+
+        // El destino no contesta: mientras se le espera no se admite nada más.
+        net.cut.insert(to);
+        let other = 6 - old - to;
+        assert_eq!(net.at(old).transfer(to), Ok(()));
+        assert_eq!(net.at(old).transfer(other), Err(TransferError::Busy));
+        assert_eq!(
+            net.at(old).propose(b"x".to_vec()),
+            Err(NotLeader { leader: None })
+        );
+        assert_eq!(
+            net.at(old).propose_conf(ConfChange::Promote(4)),
+            Err(ConfError::Busy)
+        );
+        assert!(net.at(old).read(1).is_ok());
+        net.ticks(Config::default().election_min - 1);
+        assert!(net.at(old).propose(b"x".to_vec()).is_err());
+        net.ticks(1);
+        assert_eq!(net.leader(), old);
+        assert!(net.at(old).propose(b"x".to_vec()).is_ok());
+        // Y se puede volver a intentar, con el plazo entero.
+        assert_eq!(net.at(old).transfer(to), Ok(()));
+        net.ticks(Config::default().election_min - 1);
+        assert_eq!(net.at(old).transfer(to), Err(TransferError::Busy));
+    }
+
+    /// La petición de voto de quien recibe el puesto se atiende aunque se oiga al líder.
+    #[test]
+    fn a_forced_vote_skips_the_lease() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let leader = net.leader();
+        let follower = if leader == 1 { 2 } else { 1 };
+        let other = 6 - leader - follower;
+        let term = net.at(leader).term();
+        let n = net.at(follower);
+        n.step(
+            other,
+            Message::Vote {
+                term: term + 1,
+                last_index: n.last_index(),
+                last_term: term,
+                force: true,
+            },
+        );
+        let yes = Message::VoteResp {
+            term: term + 1,
+            granted: true,
+        };
+        assert_eq!(n.take_ready().messages, vec![(other, yes)]);
+    }
+
+    /// `TimeoutNow` solo mueve a un votante, y solo si es del término en curso.
+    #[test]
+    fn timeout_now_only_moves_a_voter_of_this_term() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.spare(4);
+        net.ticks(50);
+        let leader = net.leader();
+        let follower = if leader == 1 { 2 } else { 1 };
+        net.conf(ConfChange::AddLearner(4));
+        let term = net.at(leader).term();
+        for (id, term) in [(4, term), (follower, term - 1), (leader, term)] {
+            let n = net.at(id);
+            let role = n.role();
+            n.step(leader, Message::TimeoutNow { term });
+            assert_eq!(n.role(), role);
+            assert!(n.take_ready().is_empty());
+        }
+        let n = net.at(follower);
+        n.step(leader, Message::TimeoutNow { term });
+        assert_eq!((n.role(), n.term()), (Role::Candidate, term + 1));
+        let ready = n.take_ready();
+        assert_eq!(ready.messages.len(), 2);
+        for (_, msg) in ready.messages {
+            assert!(matches!(msg, Message::Vote { force: true, .. }));
+        }
+    }
+
+    /// Quien deja el grupo deja de contar para las lecturas.
+    #[test]
+    fn a_removed_member_does_not_confirm_reads() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.spare(4);
+        net.ticks(50);
+        let leader = net.leader();
+        net.conf(ConfChange::AddLearner(4));
+        net.ticks(5);
+        assert!(net.at(leader).acked.contains_key(&4));
+        net.conf(ConfChange::Remove(4));
+        assert!(!net.at(leader).acked.contains_key(&4));
+        // Y un líder nuevo no hereda las respuestas del anterior.
+        net.cut.insert(leader);
+        net.ticks(100);
+        net.cut.clear();
+        net.ticks(100);
+        let now = net.leader();
+        let n = net.at(now);
+        n.acked.insert(9, u64::MAX);
+        n.role = Role::Candidate;
+        n.become_leader();
+        assert!(n.acked.is_empty());
+    }
+
+    /// Quien rechaza unas entradas devuelve la ronda del líder igual que quien las
+    /// acepta: también le ha oído.
+    #[test]
+    fn a_rejection_echoes_the_round() {
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let leader = net.leader();
+        let follower = if leader == 1 { 2 } else { 1 };
+        let term = net.at(leader).term();
+        let n = net.at(follower);
+        let last = n.last_index();
+        let append = |term| Message::Append {
+            term,
+            seq: 9,
+            prev_index: last + 5,
+            prev_term: term,
+            entries: Vec::new(),
+            commit: 0,
+        };
+        let no = |index| Message::AppendResp {
+            term,
+            seq: 9,
+            success: false,
+            index,
+        };
+        // No enlaza con su log.
+        n.step(leader, append(term));
+        assert_eq!(n.take_ready().messages, vec![(leader, no(last))]);
+        // De un término anterior.
+        n.step(leader, append(term - 1));
+        assert_eq!(n.take_ready().messages, vec![(leader, no(last))]);
+        n.step(
+            leader,
+            Message::Snapshot {
+                term: term - 1,
+                seq: 9,
+                snapshot: Snapshot {
+                    index: 1,
+                    term: 1,
+                    members: Membership::of(&[1, 2, 3]),
+                    data: Vec::new(),
+                },
+            },
+        );
+        assert_eq!(n.take_ready().messages, vec![(leader, no(last))]);
+    }
+
+    /// Una elección corriente no fuerza el voto, y un líder que no cede el puesto no
+    /// manda a nadie a convocar elecciones.
+    #[test]
+    fn only_a_handover_forces_votes() {
+        let mut raft = node(1, &[1, 2, 3]);
+        for _ in 0..30 {
+            raft.tick();
+        }
+        raft.take_ready();
+        raft.step(
+            2,
+            Message::PreVoteResp {
+                term: 1,
+                granted: true,
+            },
+        );
+        let ready = raft.take_ready();
+        assert_eq!(ready.messages.len(), 2);
+        for (_, msg) in ready.messages {
+            assert!(matches!(msg, Message::Vote { force: false, .. }));
+        }
+
+        let mut net = Net::new(&[1, 2, 3]);
+        net.ticks(50);
+        let leader = net.leader();
+        let follower = if leader == 1 { 2 } else { 1 };
+        let index = net.propose(b"v");
+        let term = net.at(leader).term();
+        let n = net.at(leader);
+        n.step(
+            follower,
+            Message::AppendResp {
+                term,
+                seq: 0,
+                success: true,
+                index,
+            },
+        );
+        assert!(n.take_ready().is_empty());
     }
 }

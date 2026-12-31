@@ -30,6 +30,9 @@ de `kabi-env`.
   (`Membership::has_quorum`). Un nodo nunca tira entradas que pueden estar confirmadas:
   una instantánea solo sustituye al log si este no enlaza con ella. El `LogStore`
   alterna entre dos ficheros y una generación sin sello no vale.
+  Una lectura (`Raft::read`) solo se responde con respuestas de una mayoría a su ronda
+  (`seq`) o a una posterior, del mismo término; nunca por reloj. `force` en `Vote` solo
+  salta el plazo del líder pegajoso, no las reglas del voto.
   Un cambio en el buffer manager, lo mismo con
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en

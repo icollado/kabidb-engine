@@ -112,6 +112,10 @@ struct Stats {
     compactions: u64,
     installs: u64,
     conf_changes: u64,
+    reads: u64,
+    failed_reads: u64,
+    transfers: u64,
+    handovers: u64,
 }
 
 #[derive(Default)]
@@ -211,6 +215,11 @@ struct Sim {
     checker: Checker,
     stats: Stats,
     next_value: u64,
+    /// Lecturas pedidas: lo último confirmado cuando se pidió cada una.
+    reads: BTreeMap<u64, Index>,
+    next_read: u64,
+    /// Cesiones en marcha: el término en que el destino sería líder.
+    handing: BTreeMap<Term, NodeId>,
     trace: u64,
 }
 
@@ -251,6 +260,9 @@ impl Sim {
             },
             stats: Stats::default(),
             next_value: 0,
+            reads: BTreeMap::new(),
+            next_read: 0,
+            handing: BTreeMap::new(),
             trace: 0xcbf2_9ce4_8422_2325,
         };
         for &id in &ids {
@@ -364,6 +376,10 @@ impl Sim {
         if raft.role() == Role::Leader {
             self.checker.leader(raft.term(), id);
             self.stats.max_term = self.stats.max_term.max(raft.term());
+            if self.handing.get(&raft.term()) == Some(&id) {
+                self.handing.remove(&raft.term());
+                self.stats.handovers += 1;
+            }
         }
         if !ready.persist.is_empty() {
             // Escribir solo falla al compactar, que sincroniza la generación nueva: es
@@ -402,6 +418,48 @@ impl Sim {
                 "semilla {}: el nodo {id} llega a otro estado en {index}",
                 self.seed
             );
+        }
+        for read in &ready.reads {
+            let floor = self.reads.remove(&read.ctx).expect("lectura pedida");
+            let Some(index) = read.index else {
+                self.stats.failed_reads += 1;
+                continue;
+            };
+            // Linealizable: ve todo lo que estaba confirmado cuando se pidió.
+            assert!(
+                index >= floor,
+                "semilla {}: el nodo {id} lee en {index}, y al pedirlo ya estaba confirmado {floor}",
+                self.seed
+            );
+            self.stats.reads += 1;
+        }
+    }
+
+    /// Pide una lectura a un nodo cualquiera; solo un líder la admite.
+    fn read(&mut self) {
+        let id = self.ids[self.rng.below(self.ids.len() as u64) as usize];
+        let floor = self.checker.committed.keys().next_back().copied();
+        if let Some(Node::Up { raft, .. }) = self.nodes.get_mut(&id)
+            && raft.read(self.next_read).is_ok()
+        {
+            self.reads.insert(self.next_read, floor.unwrap_or(0));
+            self.next_read += 1;
+            self.process(id);
+        }
+    }
+
+    /// El líder cede el puesto a otro votante.
+    fn transfer(&mut self, leader: NodeId) {
+        let Some(Node::Up { raft, .. }) = self.nodes.get_mut(&leader) else {
+            return;
+        };
+        let others: Vec<NodeId> = raft.members().voters.iter().copied().collect();
+        let to = others[self.rng.below(others.len() as u64) as usize];
+        let term = raft.term();
+        if raft.transfer(to).is_ok() {
+            self.stats.transfers += 1;
+            self.handing.insert(term + 1, to);
+            self.process(leader);
         }
     }
 
@@ -493,9 +551,14 @@ impl Sim {
                     }
                 }
             }
-            72..86 => {
+            72..82 => {
                 if let Some(leader) = leader {
                     self.reconfigure(leader);
+                }
+            }
+            82..88 => {
+                if let Some(leader) = leader {
+                    self.transfer(leader);
                 }
             }
             _ => {
@@ -531,6 +594,7 @@ impl Sim {
                 self.process(id);
             }
         }
+        self.read();
         let next = self.now + self.rng.range(5 * MILLIS, 50 * MILLIS);
         if next < PROPOSALS_END {
             self.events.push(next, Event::Propose);
@@ -772,6 +836,10 @@ fn raft_survives_simulated_faults() {
                             t.compactions += s.compactions;
                             t.installs += s.installs;
                             t.conf_changes += s.conf_changes;
+                            t.reads += s.reads;
+                            t.failed_reads += s.failed_reads;
+                            t.transfers += s.transfers;
+                            t.handovers += s.handovers;
                         }
                         Err(e) => {
                             let msg = e
@@ -805,4 +873,5 @@ fn raft_survives_simulated_faults() {
     );
     assert!(totals.crashes > 0 && totals.partitions > 0 && totals.sync_failures > 0);
     assert!(totals.compactions > 0 && totals.installs > 0 && totals.conf_changes > 0);
+    assert!(totals.reads > 0 && totals.failed_reads > 0 && totals.handovers > 0);
 }
