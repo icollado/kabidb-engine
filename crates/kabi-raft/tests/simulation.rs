@@ -1,11 +1,15 @@
 //! Simulación determinista de un grupo Raft con fallos de red, disco y reloj.
 //!
-//! Cada semilla genera un clúster de 3 o 5 nodos y 30 s de tiempo virtual:
+//! Cada semilla genera un clúster de 3 o 5 nodos, más dos de reserva que nacen fuera del
+//! grupo, y 30 s de tiempo virtual:
 //!
 //! - 0–20 s, caos: caídas de nodos, caídas entre la escritura y el `fsync`, `fsync`
 //!   fallidos, particiones de red, pérdidas, duplicados, retrasos largos y saltos de
 //!   reloj (un nodo deja de recibir ticks durante un rato), además de relojes que van a
-//!   distinta velocidad durante toda la ejecución.
+//!   distinta velocidad durante toda la ejecución. Además se cambian los miembros del
+//!   grupo (entra una réplica sin voto, se le da el voto, se retira un miembro, también
+//!   el líder) y los nodos compactan su log en momentos al azar, así que un nodo
+//!   atrasado o nuevo recibe una instantánea.
 //! - 20–30 s, calma: se reparan la red y los nodos, y el clúster debe recuperarse.
 //!
 //! Invariantes que se comprueban (si alguno falla, la prueba indica la semilla):
@@ -13,9 +17,12 @@
 //! - Seguridad de elección: como mucho un líder por término.
 //! - Seguridad de la máquina de estados: ningún índice se confirma con dos entradas
 //!   distintas, y ninguna propuesta se confirma dos veces.
-//! - Aplicación en orden: cada nodo aplica las entradas sin huecos.
-//! - Durabilidad: al final, todos los nodos tienen todas las entradas que llegaron a
-//!   confirmarse alguna vez.
+//! - Aplicación en orden: cada nodo aplica las entradas sin huecos, desde el principio
+//!   o desde su instantánea.
+//! - Instantáneas: el estado que un nodo instala es el que el grupo confirmó hasta ese
+//!   índice.
+//! - Durabilidad: al final, el estado de todos los miembros del grupo es el de todo lo
+//!   que llegó a confirmarse alguna vez.
 //! - Vivacidad: tras la calma hay un líder y el clúster sigue confirmando propuestas.
 //!
 //! Uso:
@@ -26,7 +33,10 @@
 //! KABI_SIM_SEED=1234 cargo test -p kabi-raft --test simulation   # reproducir una
 //! ```
 
-use kabi_raft::{Config, Entry, Index, LogStore, Message, Raft, Role, Term};
+use kabi_raft::{
+    ConfChange, Config, Entry, EntryKind, Index, LogStore, Membership, Message, Raft, Role,
+    Snapshot, Term,
+};
 use kabi_sim::{EventQueue, MILLIS, NetConfig, Network, NodeId, Rng, SimDisk};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -47,13 +57,46 @@ enum Event {
     Calm,
 }
 
+/// La máquina de estados de un nodo: cuántas entradas ha aplicado y un resumen de
+/// todas ellas, en orden. Dos nodos con el mismo resumen han aplicado lo mismo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Machine {
+    applied: Index,
+    digest: u64,
+}
+
+impl Machine {
+    const EMPTY: Machine = Machine {
+        applied: 0,
+        digest: 0xcbf2_9ce4_8422_2325,
+    };
+
+    fn apply(&mut self, index: Index, entry: &Entry) {
+        let mut mix = |v: u64| self.digest = (self.digest ^ v).wrapping_mul(0x0100_0000_01b3);
+        mix(index);
+        mix(entry.term);
+        mix(u64::from(entry.kind == EntryKind::Config));
+        entry.data.iter().for_each(|b| mix(u64::from(*b)));
+        self.applied = index;
+    }
+
+    /// De una instantánea: su contenido es el resumen.
+    fn restore(snapshot: &Snapshot) -> Machine {
+        Machine {
+            applied: snapshot.index,
+            digest: u64::from_le_bytes(snapshot.data[..].try_into().expect("ocho bytes")),
+        }
+    }
+}
+
 enum Node {
     Up {
         raft: Box<Raft>,
         store: LogStore<SimDisk>,
+        machine: Machine,
     },
     Down {
-        disk: SimDisk,
+        disks: [SimDisk; 2],
     },
 }
 
@@ -66,12 +109,17 @@ struct Stats {
     sync_failures: u64,
     partitions: u64,
     clock_jumps: u64,
+    compactions: u64,
+    installs: u64,
+    conf_changes: u64,
 }
 
 #[derive(Default)]
 struct Checker {
     seed: u64,
     committed: BTreeMap<Index, Entry>,
+    /// Estado de la máquina de referencia tras cada índice confirmado.
+    states: BTreeMap<Index, Machine>,
     applied: BTreeMap<NodeId, Index>,
     leaders: BTreeMap<Term, NodeId>,
     values: BTreeMap<Vec<u8>, Index>,
@@ -85,6 +133,30 @@ impl Checker {
             leader, node,
             "semilla {seed}: dos líderes en el término {term}"
         );
+    }
+
+    /// Estado de referencia tras el índice `index`, que ya se confirmó.
+    fn state(&self, index: Index) -> Machine {
+        if index == 0 {
+            return Machine::EMPTY;
+        }
+        *self.states.get(&index).unwrap_or_else(|| {
+            panic!(
+                "semilla {}: el índice {index} no se ha confirmado",
+                self.seed
+            )
+        })
+    }
+
+    /// Un nodo sustituye su estado por el de una instantánea.
+    fn installed(&mut self, node: NodeId, machine: Machine) {
+        let seed = self.seed;
+        assert_eq!(
+            machine,
+            self.state(machine.applied),
+            "semilla {seed}: el nodo {node} instala un estado que el grupo no confirmó"
+        );
+        self.applied.insert(node, machine.applied);
     }
 
     fn applied(&mut self, node: NodeId, index: Index, entry: &Entry) {
@@ -103,7 +175,11 @@ impl Checker {
             ),
             None => {
                 self.committed.insert(index, entry.clone());
-                if !entry.data.is_empty()
+                let mut state = self.state(index - 1);
+                state.apply(index, entry);
+                self.states.insert(index, state);
+                if entry.kind == EntryKind::Normal
+                    && !entry.data.is_empty()
                     && let Some(prev) = self.values.insert(entry.data.clone(), index)
                 {
                     panic!("semilla {seed}: la misma propuesta se confirmó en {prev} y {index}");
@@ -112,8 +188,9 @@ impl Checker {
         }
     }
 
-    fn restarted(&mut self, node: NodeId) {
-        self.applied.remove(&node);
+    /// Un nodo arranca: vuelve a aplicar desde su instantánea.
+    fn restarted(&mut self, node: NodeId, machine: Machine) {
+        self.installed(node, machine);
     }
 }
 
@@ -123,6 +200,8 @@ struct Sim {
     now: u64,
     chaos: bool,
     ids: Vec<NodeId>,
+    /// Los miembros con los que nace el grupo; los demás nodos nacen fuera.
+    boot: Vec<NodeId>,
     config: Config,
     nodes: BTreeMap<NodeId, Node>,
     tick_period: BTreeMap<NodeId, u64>,
@@ -139,7 +218,8 @@ impl Sim {
     fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let size = if rng.chance(0.5) { 3 } else { 5 };
-        let ids: Vec<NodeId> = (1..=size).collect();
+        let boot: Vec<NodeId> = (1..=size).collect();
+        let ids: Vec<NodeId> = (1..=size + 2).collect();
         // Lotes pequeños a menudo: separan entradas antiguas y nuevas en mensajes distintos.
         let max_batch = if rng.chance(0.5) {
             rng.range(1, 4)
@@ -158,6 +238,7 @@ impl Sim {
             now: 0,
             chaos: true,
             ids: ids.clone(),
+            boot,
             config,
             nodes: BTreeMap::new(),
             tick_period: BTreeMap::new(),
@@ -179,7 +260,7 @@ impl Sim {
             sim.nodes.insert(
                 id,
                 Node::Down {
-                    disk: SimDisk::new(),
+                    disks: [SimDisk::new(), SimDisk::new()],
                 },
             );
             sim.start(id);
@@ -197,25 +278,30 @@ impl Sim {
     }
 
     fn start(&mut self, id: NodeId) {
-        let Some(Node::Down { disk }) = self.nodes.remove(&id) else {
+        let Some(Node::Down { disks: [a, b] }) = self.nodes.remove(&id) else {
             panic!("start({id}) sobre un nodo que no está caído");
         };
-        let (store, recovered) = LogStore::open(disk).expect("el disco simulado no falla al leer");
-        let raft = Raft::new(
-            id,
-            &self.ids,
-            self.config.clone(),
-            recovered,
-            self.rng.fork(),
-        );
+        let (store, recovered) = LogStore::open(a, b).expect("el disco simulado no falla al leer");
+        let machine = recovered
+            .snapshot
+            .as_ref()
+            .map_or(Machine::EMPTY, Machine::restore);
+        // Un nodo de reserva nace sin miembros: se entera por el log cuando lo añaden.
+        let boot = if self.boot.contains(&id) {
+            Membership::of(&self.boot)
+        } else {
+            Membership::default()
+        };
+        let raft = Raft::new(id, boot, self.config.clone(), recovered, self.rng.fork());
         self.nodes.insert(
             id,
             Node::Up {
                 raft: Box::new(raft),
                 store,
+                machine,
             },
         );
-        self.checker.restarted(id);
+        self.checker.restarted(id, machine);
         let incarnation = self.incarnation.entry(id).or_insert(0);
         *incarnation += 1;
         let incarnation = *incarnation;
@@ -233,9 +319,11 @@ impl Sim {
         let Some(Node::Up { store, .. }) = self.nodes.remove(&id) else {
             return;
         };
-        let mut disk = store.into_disk();
-        disk.crash(&mut self.rng);
-        self.nodes.insert(id, Node::Down { disk });
+        let mut disks = store.into_disks();
+        for disk in &mut disks {
+            disk.crash(&mut self.rng);
+        }
+        self.nodes.insert(id, Node::Down { disks });
         *self.incarnation.get_mut(&id).expect("nodo conocido") += 1;
         self.stats.crashes += 1;
         // Mitad de las veces vuelve enseguida, a mitad de una elección; si no, tarda.
@@ -248,9 +336,28 @@ impl Sim {
         self.events.push(restart, Event::Restart(id));
     }
 
-    /// Ejecuta el trabajo pendiente del nodo en el orden que exige Raft.
+    /// Ejecuta el trabajo pendiente del nodo y, de vez en cuando, compacta su log con
+    /// una instantánea de lo que lleva aplicado.
     fn process(&mut self, id: NodeId) {
-        let Some(Node::Up { raft, store }) = self.nodes.get_mut(&id) else {
+        self.drain(id);
+        let often = self.rng.chance(0.03);
+        if let Some(Node::Up { raft, machine, .. }) = self.nodes.get_mut(&id)
+            && often
+            && raft.compact(machine.applied, machine.digest.to_le_bytes().to_vec())
+        {
+            self.stats.compactions += 1;
+            self.drain(id);
+        }
+    }
+
+    /// Ejecuta el trabajo pendiente del nodo en el orden que exige Raft.
+    fn drain(&mut self, id: NodeId) {
+        let Some(Node::Up {
+            raft,
+            store,
+            machine,
+        }) = self.nodes.get_mut(&id)
+        else {
             return;
         };
         let ready = raft.take_ready();
@@ -259,9 +366,13 @@ impl Sim {
             self.stats.max_term = self.stats.max_term.max(raft.term());
         }
         if !ready.persist.is_empty() {
-            store
-                .write(&ready.persist)
-                .expect("el disco simulado no falla al escribir");
+            // Escribir solo falla al compactar, que sincroniza la generación nueva: es
+            // un `fsync` fallido como cualquier otro.
+            if store.write(&ready.persist).is_err() {
+                self.stats.sync_failures += 1;
+                self.crash(id);
+                return;
+            }
             // Caída entre la escritura y el fsync: nada de este paso es visible fuera.
             if self.chaos && self.rng.chance(0.01) {
                 self.crash(id);
@@ -277,8 +388,57 @@ impl Sim {
         for (to, msg) in ready.messages {
             self.net.send(self.now, id, to, msg, &mut self.rng);
         }
+        if let Some(snapshot) = &ready.install {
+            *machine = Machine::restore(snapshot);
+            self.checker.installed(id, *machine);
+            self.stats.installs += 1;
+        }
         for (index, entry) in &ready.committed {
+            machine.apply(*index, entry);
             self.checker.applied(id, *index, entry);
+            assert_eq!(
+                *machine,
+                self.checker.state(*index),
+                "semilla {}: el nodo {id} llega a otro estado en {index}",
+                self.seed
+            );
+        }
+    }
+
+    /// Cambia un miembro del grupo: entra una réplica sin voto, se le da el voto a una,
+    /// o se retira un miembro (quizá el líder).
+    fn reconfigure(&mut self, leader: NodeId) {
+        let Some(Node::Up { raft, .. }) = self.nodes.get(&leader) else {
+            return;
+        };
+        let members = raft.members().clone();
+        let outside: Vec<NodeId> = self
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !members.contains(*id))
+            .collect();
+        let learners: Vec<NodeId> = members.learners.iter().copied().collect();
+        // Con tres votantes no se retira a ninguno: el grupo sigue aguantando una caída.
+        let mut removable = learners.clone();
+        if members.voters.len() > 3 {
+            removable.extend(&members.voters);
+        }
+        let kind = self.rng.below(3);
+        let mut pick = |from: &[NodeId]| {
+            (!from.is_empty()).then(|| from[self.rng.below(from.len() as u64) as usize])
+        };
+        let change = match kind {
+            0 => pick(&outside).map(ConfChange::AddLearner),
+            1 => pick(&learners).map(ConfChange::Promote),
+            _ => pick(&removable).map(ConfChange::Remove),
+        };
+        let Some(change) = change else { return };
+        if let Some(Node::Up { raft, .. }) = self.nodes.get_mut(&leader)
+            && raft.propose_conf(change).is_ok()
+        {
+            self.stats.conf_changes += 1;
+            self.process(leader);
         }
     }
 
@@ -325,12 +485,17 @@ impl Sim {
                 self.stats.partitions += 1;
             }
             50..65 => self.net.heal(),
-            65..75 => {
+            65..72 => {
                 if !up.is_empty() {
                     let victim = up[self.rng.below(up.len() as u64) as usize];
                     if let Some(Node::Up { store, .. }) = self.nodes.get_mut(&victim) {
                         store.disk_mut().fail_next_sync();
                     }
+                }
+            }
+            72..86 => {
+                if let Some(leader) = leader {
+                    self.reconfigure(leader);
                 }
             }
             _ => {
@@ -448,25 +613,42 @@ impl Sim {
 
     fn final_checks(&self) {
         let seed = self.seed;
-        let rafts: Vec<&Raft> = self
+        let nodes: Vec<(&Raft, Machine)> = self
             .nodes
             .values()
             .map(|n| match n {
-                Node::Up { raft, .. } => raft.as_ref(),
+                Node::Up { raft, machine, .. } => (raft.as_ref(), *machine),
                 Node::Down { .. } => panic!("semilla {seed}: queda un nodo caído al final"),
             })
             .collect();
 
-        let leaders: Vec<&&Raft> = rafts.iter().filter(|r| r.role() == Role::Leader).collect();
+        let leaders: Vec<&Raft> = nodes
+            .iter()
+            .map(|(r, _)| *r)
+            .filter(|r| r.role() == Role::Leader)
+            .collect();
         assert!(
             !leaders.is_empty(),
             "semilla {seed}: no hay líder tras 10 s de calma"
         );
-        let max_term = rafts.iter().map(|r| r.term()).max().unwrap_or(0);
+        // El líder de término más alto, y ningún miembro de su grupo va por delante. Un
+        // nodo retirado sí puede: ya nadie le hace caso.
         let leader = leaders
             .iter()
-            .find(|r| r.term() == max_term)
-            .unwrap_or_else(|| panic!("semilla {seed}: el líder no está en el último término"));
+            .max_by_key(|r| r.term())
+            .expect("hay algún líder");
+        for (raft, _) in nodes
+            .iter()
+            .filter(|(r, _)| leader.members().contains(r.id()))
+        {
+            assert!(
+                raft.term() <= leader.term(),
+                "semilla {seed}: el miembro {} va por el término {} y el líder por el {}",
+                raft.id(),
+                raft.term(),
+                leader.term()
+            );
+        }
 
         let commit = leader.commit_index();
         let last_committed = self
@@ -490,20 +672,39 @@ impl Sim {
             "semilla {seed}: no se confirmó nada en el último término"
         );
 
-        for raft in &rafts {
+        // Los miembros del grupo, voten o no, tienen todo lo confirmado: en su estado y,
+        // lo que no hayan compactado, en su log.
+        let members = leader.members();
+        assert!(
+            members.voters.len() >= 3,
+            "semilla {seed}: quedan {} votantes",
+            members.voters.len()
+        );
+        for (raft, machine) in nodes.iter().filter(|(r, _)| members.contains(r.id())) {
+            let id = raft.id();
             assert_eq!(
                 raft.commit_index(),
                 commit,
-                "semilla {seed}: el nodo {} no alcanzó al líder",
-                raft.id()
+                "semilla {seed}: el nodo {id} no alcanzó al líder"
+            );
+            assert_eq!(
+                raft.members(),
+                members,
+                "semilla {seed}: el nodo {id} tiene otros miembros"
+            );
+            assert_eq!(
+                *machine,
+                self.checker.state(commit),
+                "semilla {seed}: el nodo {id} no tiene el estado confirmado"
             );
             for (&index, entry) in &self.checker.committed {
-                assert_eq!(
-                    raft.entry(index),
-                    Some(entry),
-                    "semilla {seed}: el nodo {} perdió la entrada confirmada {index}",
-                    raft.id()
-                );
+                if index > raft.snapshot_index() {
+                    assert_eq!(
+                        raft.entry(index),
+                        Some(entry),
+                        "semilla {seed}: el nodo {id} perdió la entrada confirmada {index}"
+                    );
+                }
             }
         }
     }
@@ -568,6 +769,9 @@ fn raft_survives_simulated_faults() {
                             t.sync_failures += s.sync_failures;
                             t.partitions += s.partitions;
                             t.clock_jumps += s.clock_jumps;
+                            t.compactions += s.compactions;
+                            t.installs += s.installs;
+                            t.conf_changes += s.conf_changes;
                         }
                         Err(e) => {
                             let msg = e
@@ -600,4 +804,5 @@ fn raft_survives_simulated_faults() {
             .join("\n")
     );
     assert!(totals.crashes > 0 && totals.partitions > 0 && totals.sync_failures > 0);
+    assert!(totals.compactions > 0 && totals.installs > 0 && totals.conf_changes > 0);
 }

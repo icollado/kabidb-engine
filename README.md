@@ -286,6 +286,23 @@ Raft se prueba en un clúster simulado de 3 o 5 nodos con caídas, `fsync` falli
 escrituras rotas, particiones, pérdida y desorden de mensajes y saltos de reloj. Cada
 ejecución depende solo de su semilla, así que cualquier fallo se reproduce exactamente.
 
+Además de elegir líder y replicar, el grupo lleva lo que hace falta para ponerlo detrás
+de un servidor, todavía sin conectar a él:
+
+- **Pre-Vote, CheckQuorum y líder pegajoso:** un nodo aislado no sube su término ni tumba
+  al líder cuando vuelve, y un líder que no oye a una mayoría dimite.
+- **Instantáneas:** cada nodo compacta su log con una instantánea de lo aplicado, y a un
+  seguidor que necesita lo que ya se olvidó se le envía. En disco el log alterna entre
+  dos ficheros: nunca hay un momento sin una copia entera.
+- **Cambios de miembros de uno en uno:** un nodo nuevo entra sin voto, se pone al día y
+  entonces vota; el líder puede retirarse a sí mismo.
+
+En la simulación los miembros cambian y los nodos compactan durante el caos. Se comprueba
+que hay un líder por término, que ningún índice se confirma con dos entradas, que cada
+nodo aplica sin huecos (desde el principio o desde su instantánea), que una instantánea
+instalada es lo que el grupo confirmó, y que al final todos los miembros tienen todo lo
+confirmado.
+
 ```bash
 cargo test -p kabi-raft --test simulation                                   # 64 semillas
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation    # 10.000 semillas

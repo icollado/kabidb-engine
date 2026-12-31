@@ -25,6 +25,11 @@ de `kabi-env`.
 - Los protocolos (Raft, transacciones) se escriben como máquinas de estados sin E/S.
 - Un cambio en Raft exige pasar 10.000 semillas:
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-raft --test simulation`.
+  En Raft, los miembros vigentes son los de la última entrada de configuración del log,
+  esté confirmada o no; los votos y las confirmaciones solo cuentan de quien vota
+  (`Membership::has_quorum`). Un nodo nunca tira entradas que pueden estar confirmadas:
+  una instantánea solo sustituye al log si este no enlaza con ella. El `LogStore`
+  alterna entre dos ficheros y una generación sin sello no vale.
   Un cambio en el buffer manager, lo mismo con
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en
