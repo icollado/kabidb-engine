@@ -2,11 +2,11 @@
 
 use super::access::{self, Path, Source};
 use super::bind::{Scope, bind_plain, lower, typed};
-use super::query::{count, query};
+use super::query::{Change, Read, count, query, write};
 use super::{Cx, Outcome, Run, fail};
 use crate::ast::{
-    Assigned, Assignment, Delete, Expr, Ext, Insert, InsertSource, ObjectName, OrderItem,
-    PlainExpr, Update,
+    Assigned, Assignment, Delete, DeleteJoin, Expr, Ext, Insert, InsertSource, JoinSet, ObjectName,
+    OrderItem, PlainExpr, TableRef, Update, UpdateJoin,
 };
 use kabi_catalog::{Column, Database, DbError, Index, Rows, TableDef, privs};
 use kabi_env::Disk;
@@ -89,9 +89,9 @@ fn read<D: Disk>(
         cached: false,
     };
     let choice = access::choose(&src, &sargs, other, 1.0);
-    // `sql_safe_updates`: sin clave ni `LIMIT` se recorrería (y cambiaría) la tabla
-    // entera. `ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE`.
-    if !limited && choice.path == Path::Full && super::vars::on(cx.s, "sql_safe_updates") {
+    // `sql_safe_updates`: sin una condición sobre una clave ni `LIMIT` se cambiaría la
+    // tabla entera por un descuido. `ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE`.
+    if !limited && !access::keyed(&src, &sargs) && super::vars::on(cx.s, "sql_safe_updates") {
         return Err(fail(
             1175,
             "sql_safe_updates: un UPDATE o DELETE necesita un WHERE que use una clave, o un LIMIT",
@@ -153,7 +153,7 @@ fn sort<T>(rows: &mut [(Vec<Value>, T)], keys: &[(Ty, bool)]) {
 /// Convierte `v` al tipo de la columna `c` para guardarlo. Un texto que no es un
 /// número, en una columna numérica, es 1366 (`ER_TRUNCATED_WRONG_VALUE_FOR_FIELD`), como
 /// en MySQL; en una expresión sería 1292.
-fn store(v: Value, from: Ty, c: &Column, ev: &mut Ctx) -> Run<Value> {
+pub(super) fn store(v: Value, from: Ty, c: &Column, ev: &mut Ctx) -> Run<Value> {
     use kabi_types::ColumnType::*;
     kabi_expr::assign(v, from, c.ty, ev).map_err(|e| {
         let numeric = matches!(
@@ -178,7 +178,7 @@ fn store(v: Value, from: Ty, c: &Column, ev: &mut Ctx) -> Run<Value> {
 
 /// Valor por defecto de una columna (`ER_NO_DEFAULT_FOR_FIELD`, 1364, si no tiene y
 /// no admite `NULL`).
-fn default_of(cx: &Cx<'_>, c: &Column, ev: &mut Ctx) -> Run<Value> {
+pub(super) fn default_of(cx: &Cx<'_>, c: &Column, ev: &mut Ctx) -> Run<Value> {
     if let Some(e) = &c.default_expr {
         // `DEFAULT (expr)`: se evalúa en la sentencia (`NOW()` es su reloj).
         let wide: Expr = match e.clone().try_map_ext(&mut |x| match x {}) {
@@ -479,12 +479,109 @@ fn victims<D: Disk>(
     Ok(keyed.into_iter().take(take).map(|(_, pk)| pk).collect())
 }
 
+/// `true` si la expresión lleva alguna subconsulta.
+fn has_subquery(e: &Expr) -> bool {
+    let mut hit = false;
+    e.walk(&mut |n| {
+        hit |= matches!(
+            n,
+            Expr::Ext(Ext::Subquery(_) | Ext::Exists(_) | Ext::InSubquery { .. })
+        );
+    });
+    hit
+}
+
+/// `true` si el `WHERE` o el orden de una sentencia de una tabla llevan subconsultas:
+/// entonces no va por el camino corto, sino por el planificador de consultas.
+fn planned(filter: &Option<Expr>, order_by: &[OrderItem]) -> bool {
+    filter.iter().any(has_subquery) || order_by.iter().any(|o| has_subquery(&o.expr))
+}
+
+/// Las tablas que un `FROM` nombra, sin las de dentro de sus tablas derivadas.
+pub(crate) fn tables_of(from: &[TableRef]) -> Vec<&ObjectName> {
+    fn see<'a>(t: &'a TableRef, out: &mut Vec<&'a ObjectName>) {
+        match t {
+            TableRef::Table { name, .. } => out.push(name),
+            TableRef::Derived { .. } => {}
+            TableRef::Join { left, right, .. } => {
+                see(left, out);
+                see(right, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    from.iter().for_each(|t| see(t, &mut out));
+    out
+}
+
+/// `UPDATE` de varias tablas.
+pub(crate) fn update_join<D: Disk>(
+    db: &mut Database<D>,
+    cx: &mut Cx<'_>,
+    txn: TxnId,
+    u: &UpdateJoin,
+) -> Run<Outcome> {
+    let read = Read {
+        from: &u.from,
+        filter: &u.filter,
+        order_by: &[],
+        limit: &None,
+    };
+    let affected = write(db, cx, txn, &read, &Change::Update(&u.set))?;
+    Ok(Outcome::Done { affected })
+}
+
+/// `DELETE` de varias tablas.
+pub(crate) fn delete_join<D: Disk>(
+    db: &mut Database<D>,
+    cx: &mut Cx<'_>,
+    txn: TxnId,
+    d: &DeleteJoin,
+) -> Run<Outcome> {
+    let read = Read {
+        from: &d.from,
+        filter: &d.filter,
+        order_by: &[],
+        limit: &None,
+    };
+    let affected = write(db, cx, txn, &read, &Change::Delete(Some(&d.targets)))?;
+    Ok(Outcome::Done { affected })
+}
+
 pub(crate) fn update<D: Disk>(
     db: &mut Database<D>,
     cx: &mut Cx<'_>,
     txn: TxnId,
     u: &Update,
 ) -> Run<Outcome> {
+    let in_set = u.set.iter().any(|a| match &a.value {
+        Assigned::Default => false,
+        Assigned::Expr(e) => has_subquery(e),
+    });
+    if in_set || planned(&u.filter, &u.order_by) {
+        let from = [TableRef::Table {
+            name: u.table.clone(),
+            alias: u.alias.clone(),
+        }];
+        let set: Vec<JoinSet> = u
+            .set
+            .iter()
+            .map(|a| JoinSet {
+                schema: None,
+                table: None,
+                column: a.column.clone(),
+                value: a.value.clone(),
+            })
+            .collect();
+        let read = Read {
+            from: &from,
+            filter: &u.filter,
+            order_by: &u.order_by,
+            limit: &u.limit,
+        };
+        let affected = write(db, cx, txn, &read, &Change::Update(&set))?;
+        return Ok(Outcome::Done { affected });
+    }
     // Leer columnas (en el `WHERE`, el orden o los valores) pide además `SELECT`.
     let reads = u.filter.is_some()
         || !u.order_by.is_empty()
@@ -539,6 +636,20 @@ pub(crate) fn delete<D: Disk>(
     txn: TxnId,
     del: &Delete,
 ) -> Run<Outcome> {
+    if planned(&del.filter, &del.order_by) {
+        let from = [TableRef::Table {
+            name: del.table.clone(),
+            alias: del.alias.clone(),
+        }];
+        let read = Read {
+            from: &from,
+            filter: &del.filter,
+            order_by: &del.order_by,
+            limit: &del.limit,
+        };
+        let affected = write(db, cx, txn, &read, &Change::Delete(None))?;
+        return Ok(Outcome::Done { affected });
+    }
     let reads = del.filter.is_some() || !del.order_by.is_empty();
     let need = privs::DELETE | if reads { privs::SELECT } else { 0 };
     let t = target(db, cx, txn, &del.table, &del.alias, need)?;

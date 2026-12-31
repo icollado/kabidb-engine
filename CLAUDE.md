@@ -93,6 +93,23 @@ de `kabi-env`.
   registro `H` del catálogo) solo cambian el coste estimado: un plan no puede depender
   de que sean exactas. Los grupos de tablas con `JOIN` interno se reordenan; sus
   columnas salen siempre en el orden escrito (`Node::Project`).
+- Lo que una consulta lee de un `WITH` (`exec/query/with.rs`) se planifica donde se
+  define y todas sus referencias comparten el plan y las filas. La tabla de trabajo de
+  una expresión recursiva (`Src::Work`) cambia en cada vuelta: nada que se lea de ella
+  se guarda (ni sus filas ni su tabla hash), y solo se puede nombrar una vez, en el
+  `FROM` de la parte recursiva.
+- Las funciones de ventana (`exec/query/window.rs`) se calculan después de `HAVING` y
+  añaden columnas a la fila, sin cambiar el orden de las filas. Solo se admiten
+  mientras se resuelven la lista de selección y el `ORDER BY` (`Q::windows`); en
+  cualquier otro sitio, 3593. Un bucle por fila que recalcula un marco llama a `tick`.
+- Un `UPDATE` o un `DELETE` de varias tablas, o de una con subconsultas, va por el
+  planificador (`exec/query/write.rs`): las lecturas de las tablas que se escriben
+  bloquean cada fila y dan su última versión (`Scan::lock`), se calcula todo antes de
+  escribir nada y cada fila se escribe una vez. Pide `SELECT` sobre lo que lee y el
+  permiso de escritura sobre cada tabla que escribe (`auth::need_table`). El de una
+  tabla sin subconsultas sigue por el camino corto de `exec/dml.rs`.
+- `sql_safe_updates` mira las condiciones (`access::keyed`, `Scan::by_key`), nunca el
+  acceso elegido: el plan depende del coste, y un error no puede depender del plan.
 - Las variables de sistema están todas en `exec/vars.rs`. Una variable o un valor que
   cambiaría una semántica que el motor no tiene se rechaza (1193, 1235); si aún no
   tiene efecto, se acepta con un aviso. `foreign_key_checks = 0` pasa por

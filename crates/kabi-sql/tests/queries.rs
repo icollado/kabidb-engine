@@ -578,6 +578,99 @@ fn unions() {
 }
 
 #[test]
+fn intersections_and_differences() {
+    let mut t = T::new();
+    // Las ciudades son Bilbao (3), Vitoria y Donostia; las personas con pedido, 1, 1, 2,
+    // 3, NULL y 9.
+    assert_eq!(
+        t.rows("select id from people intersect select person from orders order by 1"),
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        t.rows("select id from people except select person from orders order by 1"),
+        ["4", "5"]
+    );
+    assert_eq!(
+        t.rows("select person from orders except select id from people order by 1"),
+        ["NULL", "9"]
+    );
+    // Sin ALL, cada fila sale una vez; con ALL cuentan las repeticiones.
+    assert_eq!(
+        t.rows("select city from people intersect select 'Bilbao'"),
+        ["Bilbao"]
+    );
+    assert_eq!(
+        t.rows("select city from people intersect all (select 'Bilbao' union all select 'Bilbao')"),
+        ["Bilbao", "Bilbao"]
+    );
+    assert_eq!(
+        t.rows("select city from people except all select 'Bilbao' order by 1"),
+        ["Bilbao", "Bilbao", "Donostia", "Vitoria"]
+    );
+    assert_eq!(
+        t.rows("select city from people except select 'Bilbao' order by 1"),
+        ["Donostia", "Vitoria"]
+    );
+    assert_eq!(
+        t.rows("select person from orders except all select 1 order by 1"),
+        ["NULL", "1", "2", "3", "9"]
+    );
+    // Un NULL es igual a otro, como en DISTINCT.
+    assert_eq!(
+        t.rows("select age from people intersect select null"),
+        ["NULL"]
+    );
+    assert_eq!(
+        t.rows("select person from orders except select null order by 1"),
+        ["1", "2", "3", "9"]
+    );
+    // La colación decide qué es igual, y queda la fila de la izquierda.
+    assert_eq!(
+        t.rows("select city from people where id = 1 intersect select 'BILBAO'"),
+        ["Bilbao"]
+    );
+    // INTERSECT liga más fuerte que UNION y EXCEPT, que van de izquierda a derecha.
+    assert_eq!(
+        t.rows("select 1 union select 2 intersect select 3 order by 1"),
+        ["1"]
+    );
+    assert_eq!(
+        t.rows("(select 1 union select 2) intersect select 2"),
+        ["2"]
+    );
+    assert_eq!(t.rows("select 1 union select 2 except select 1"), ["2"]);
+    assert_eq!(t.rows("select 1 except select 1 union select 1"), ["1"]);
+    // Los tipos se unifican como en una unión.
+    assert_eq!(t.rows("select 1 intersect select 1.0"), ["1.0"]);
+    assert_eq!(t.names("select 1 as x except select 2"), ["x"]);
+    // En una subconsulta, en una tabla derivada, con orden y límite.
+    assert_eq!(
+        t.rows("select name from people where id in (select id from people except select person from orders) order by 1"),
+        ["Dani", "Eva"]
+    );
+    assert_eq!(
+        t.rows(
+            "select count(*) from (select city from people intersect select city from people) c"
+        ),
+        ["3"]
+    );
+    assert_eq!(
+        t.rows("select id from people except select person from orders order by id desc limit 1"),
+        ["5"]
+    );
+    assert_eq!(t.err("select 1 intersect select 1, 2"), 1222);
+    assert_eq!(t.err("select 1 except select 1, 2"), 1222);
+    assert_eq!(
+        t.err("select id from people intersect select id from orders for update"),
+        1235
+    );
+    let plan = t.rows("explain select id from people except all select person from orders");
+    assert!(plan[0].contains("Except all"), "{plan:?}");
+    let plan = t.rows("explain select id from people intersect select person from orders");
+    assert!(plan[0].contains("Intersect distinct"), "{plan:?}");
+}
+
+#[test]
 fn insert_from_a_query() {
     let mut t = T::new();
     t.run("create table stats (city varchar(20) primary key, n int, total decimal(10,2))")
@@ -734,5 +827,1132 @@ fn group_by_prefers_the_column_over_an_alias() {
     assert_eq!(
         t.rows("select city as town, count(*) from people group by town order by town"),
         ["Bilbao|3", "Donostia|1", "Vitoria|1"]
+    );
+}
+
+#[test]
+fn common_table_expressions() {
+    let mut t = T::new();
+    assert_eq!(
+        t.rows(
+            "with c as (select id, name from people where age > 26) select name from c order by 1"
+        ),
+        ["Ana", "Carlos"]
+    );
+    // Su lista de columnas las renombra.
+    assert_eq!(
+        t.rows("with c (i, n) as (select id, name from people) select n from c where i = 2"),
+        ["Bea"]
+    );
+    assert_eq!(
+        t.names("with c (i, n) as (select id, name from people) select * from c"),
+        ["i", "n"]
+    );
+    // Cada una ve las anteriores, y se puede nombrar varias veces.
+    assert_eq!(
+        t.rows("with a as (select 1 x), b as (select x + 1 y from a) select y from b"),
+        ["2"]
+    );
+    assert_eq!(
+        t.rows("with c as (select id from people where id < 3) select count(*) from c a join c b"),
+        ["4"]
+    );
+    assert_eq!(
+        t.rows("with c as (select id from people) select a.id from c a join c b on b.id = a.id + 3 order by 1"),
+        ["1", "2"]
+    );
+    // Tapa a la tabla del mismo nombre, salvo que se nombre con su esquema.
+    assert_eq!(
+        t.rows("with people as (select 7 id) select id from people"),
+        ["7"]
+    );
+    assert_eq!(
+        t.rows("with people as (select 7 id) select count(*) from app.people"),
+        ["5"]
+    );
+    // Antes de definirse, su nombre es el de la tabla.
+    assert_eq!(
+        t.rows(
+            "with people as (select id from people where id > 3) select id from people order by 1"
+        ),
+        ["4", "5"]
+    );
+    // En una subconsulta y en una tabla derivada; las de fuera se ven desde dentro, y
+    // una de dentro tapa a la de fuera.
+    assert_eq!(
+        t.rows("select (with c as (select 5 v) select v from c)"),
+        ["5"]
+    );
+    assert_eq!(
+        t.rows("select v from (with c as (select 1 v) select v from c) d"),
+        ["1"]
+    );
+    assert_eq!(
+        t.rows("with c as (select 2 v) select (select v from c), (select max(v) from (select v from c) d)"),
+        ["2|2"]
+    );
+    assert_eq!(
+        t.rows("with c as (select 2 v) select (with c as (select 3 v) select v from c), (select v from c)"),
+        ["3|2"]
+    );
+    assert_eq!(
+        t.rows("with c as (select id from people) select name from people where id in (select id from c where id > 4)"),
+        ["Eva"]
+    );
+    // Con operaciones entre consultas, orden y límite.
+    assert_eq!(
+        t.rows("with c as (select 1 x union select 2) select x from c except select 1"),
+        ["2"]
+    );
+    assert_eq!(
+        t.rows("with c as (select id from people order by id desc limit 2) select id from c order by id"),
+        ["4", "5"]
+    );
+    // En un INSERT.
+    t.run("create table picked (id int primary key)").unwrap();
+    t.run("insert into picked with c as (select id from people where age = 25) select id from c")
+        .unwrap();
+    assert_eq!(t.rows("select id from picked order by 1"), ["2", "5"]);
+    // No ve la consulta de fuera, como una tabla derivada.
+    assert_eq!(
+        t.err("select (with c as (select people.id) select * from c) from people"),
+        1054
+    );
+    assert_eq!(t.err("with c (a) as (select 1, 2) select * from c"), 1353);
+    assert_eq!(t.err("with c as (select 1 a, 2 a) select * from c"), 1060);
+    assert_eq!(
+        t.err("with c (a, A) as (select 1, 2) select * from c"),
+        1060
+    );
+    assert_eq!(
+        t.err("with c as (select 1), C as (select 2) select 1"),
+        1066
+    );
+    // Una que se define después no existe todavía, y sin RECURSIVE tampoco ella misma.
+    assert_eq!(
+        t.err("with a as (select * from b), b as (select 1) select * from a"),
+        1146
+    );
+    assert_eq!(t.err("with c as (select * from c) select * from c"), 1146);
+    // Fuera de la consulta ya no existe.
+    assert_eq!(
+        t.err("select (with c as (select 1 v) select v from c), (select v from c)"),
+        1146
+    );
+    let plan = t.rows("explain with c as (select id from people) select * from c");
+    assert!(plan.join("\n").contains("Materialize CTE c"), "{plan:?}");
+}
+
+#[test]
+fn recursive_table_expressions() {
+    let mut t = T::new();
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 1 from n where i < 5) select i from n"),
+        ["1", "2", "3", "4", "5"]
+    );
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 1 from n where i < 100) select sum(i), count(*) from n"),
+        ["5050|100"]
+    );
+    // Nombrada dos veces en la consulta: se calcula una vez.
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 1 from n where i < 3) select a.i, b.i from n a join n b on b.i = a.i + 1 order by 1"),
+        ["1|2", "2|3"]
+    );
+    // Un árbol: los que cuelgan de alguien, con su nivel y su camino.
+    for sql in [
+        "create table tree (id int primary key, parent int, name varchar(20), key by_parent (parent))",
+        "insert into tree values (1, null, 'raíz'), (2, 1, 'a'), (3, 1, 'b'), (4, 2, 'a1'), (5, 4, 'a11'), (6, 3, 'b1')",
+    ] {
+        t.run(sql).unwrap();
+    }
+    assert_eq!(
+        t.rows(
+            "with recursive d (id, level, path) as (
+               select id, 0, cast(name as char) from tree where parent is null
+               union all
+               select c.id, d.level + 1, concat(d.path, '/', c.name) from d join tree c on c.parent = d.id)
+             select id, level, path from d order by path"
+        ),
+        ["1|0|raíz", "2|1|raíz/a", "4|2|raíz/a/a1", "5|3|raíz/a/a1/a11", "3|1|raíz/b", "6|2|raíz/b/b1"]
+    );
+    // Hacia arriba: de una hoja a la raíz, con la expresión a la derecha del JOIN.
+    assert_eq!(
+        t.rows(
+            "with recursive up as (
+               select id, parent from tree where id = 5
+               union all
+               select p.id, p.parent from tree p join up on p.id = up.parent)
+             select id from up"
+        ),
+        ["5", "4", "2", "1"]
+    );
+    // Un grafo con un ciclo: UNION para porque no repite filas; UNION ALL no para.
+    for sql in [
+        "create table edges (a int, b int, primary key (a, b))",
+        "insert into edges values (1, 2), (2, 3), (3, 1), (3, 4)",
+    ] {
+        t.run(sql).unwrap();
+    }
+    assert_eq!(
+        t.rows("with recursive r (n) as (select 1 union select e.b from edges e join r on e.a = r.n) select n from r order by 1"),
+        ["1", "2", "3", "4"]
+    );
+    assert_eq!(
+        t.err("with recursive r (n) as (select 1 union all select e.b from edges e join r on e.a = r.n) select n from r"),
+        3636
+    );
+    // El tope de vueltas es de la sesión: la última vuelta, la que no da filas, cuenta.
+    t.run("set cte_max_recursion_depth = 10").unwrap();
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 1 from n where i < 10) select count(*) from n"),
+        ["10"]
+    );
+    assert_eq!(
+        t.err("with recursive n (i) as (select 1 union all select i + 1 from n where i < 11) select count(*) from n"),
+        3636
+    );
+    t.run("set cte_max_recursion_depth = 0").unwrap();
+    assert_eq!(
+        t.err("with recursive n (i) as (select 1 union all select i + 1 from n where i < 2) select * from n"),
+        3636
+    );
+    // Sin recursión no hay vueltas que contar.
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select 2) select count(*) from n"),
+        ["2"]
+    );
+    t.run("set cte_max_recursion_depth = default").unwrap();
+    assert_eq!(t.rows("select @@cte_max_recursion_depth"), ["1000"]);
+    // Los tipos son los de la parte ancla: lo que da la recursiva se convierte.
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 0.5 from n where i < 3) select i from n"),
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        t.rows("with recursive s (v) as (select 'a' union all select concat(v, 'a') from s where length(v) < 3) select v from s"),
+        ["a", "aa", "aaa"]
+    );
+    // Varias consultas ancla y varias recursivas: cada vuelta ve las filas de la anterior.
+    assert_eq!(
+        t.rows(
+            "with recursive n (i) as (
+               select 1 union all select 10
+               union all select i + 1 from n where i < 3
+               union all select i + 100 from n where i = 10)
+             select i from n order by 1"
+        ),
+        ["1", "2", "3", "10", "110"]
+    );
+    // Con RECURSIVE, una que no se nombra a sí misma es una expresión cualquiera.
+    assert_eq!(
+        t.rows("with recursive c as (select 1 v), n (i) as (select v from c union all select i + 1 from n where i < 2) select i from n"),
+        ["1", "2"]
+    );
+    // En una subconsulta que depende de fuera se calcula una sola vez.
+    assert_eq!(
+        t.rows("with recursive n (i) as (select 1 union all select i + 1 from n where i < 5) select name from people p where exists (select 1 from n where n.i = p.id and p.age > 26) order by 1"),
+        ["Ana", "Carlos"]
+    );
+    // Lo que no se admite.
+    let n = "with recursive n (i) as";
+    assert_eq!(
+        t.err(&format!("{n} (select i + 1 from n) select * from n")),
+        3573
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select i + 1 from n union all select 1) select * from n"
+        )),
+        3574
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select i + 1 from n union all select 2) select * from n"
+        )),
+        3574
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select max(i) from n) select * from n"
+        )),
+        3575
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select i from n group by i) select * from n"
+        )),
+        3575
+    );
+    assert_eq!(
+        t.err(&format!("{n} (select 1 union all select p.id from people p left join n on n.i = p.id) select * from n")),
+        3576
+    );
+    assert_eq!(
+        t.err(&format!("{n} (select 1 union all select n.i from n right join people p on n.i = p.id) select * from n")),
+        3576
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select a.i from n a join n b) select * from n"
+        )),
+        3577
+    );
+    assert_eq!(
+        t.err(&format!("{n} (select 1 union all select 2 from dual where exists (select 1 from n)) select * from n")),
+        3577
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select i from (select i from n) d) select * from n"
+        )),
+        3577
+    );
+    assert_eq!(
+        t.err(&format!("{n} (select 1 union all select i + 1 from n where i < 3 union select 9 from n) select * from n")),
+        1235
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select distinct i from n) select * from n"
+        )),
+        1235
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 intersect select i from n) select * from n"
+        )),
+        1235
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select i + 1 from n where i < 3 limit 2) select * from n"
+        )),
+        1235
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{n} (select 1 union all select i, i from n) select * from n"
+        )),
+        1222
+    );
+    let plan = t.rows(&format!(
+        "explain {n} (select 1 union all select i + 1 from n where i < 3) select * from n"
+    ));
+    let plan = plan.join("\n");
+    assert!(plan.contains("Materialize recursive CTE n"), "{plan}");
+    assert!(plan.contains("Repeat until convergence"), "{plan}");
+}
+
+#[test]
+fn window_functions() {
+    let mut t = T::new();
+    // Las edades son 30, 25, 41, NULL y 25; por ciudad, Bilbao (1, 3 y 4), Vitoria (2)
+    // y Donostia (5).
+    assert_eq!(
+        t.rows("select id, row_number() over (order by id desc) from people order by id"),
+        ["1|5", "2|4", "3|3", "4|2", "5|1"]
+    );
+    assert_eq!(
+        t.rows("select id, row_number() over (partition by city order by id) rn from people order by id"),
+        ["1|1", "2|1", "3|2", "4|3", "5|1"]
+    );
+    // Las filas iguales en el orden comparten puesto: RANK deja hueco y DENSE_RANK no.
+    assert_eq!(
+        t.rows("select id, rank() over w, dense_rank() over w from people window w as (order by age) order by id"),
+        ["1|4|3", "2|2|2", "3|5|4", "4|1|1", "5|2|2"]
+    );
+    assert_eq!(
+        t.rows("select id, percent_rank() over w, cume_dist() over w from people window w as (order by age) order by id"),
+        ["1|0.75|0.8", "2|0.25|0.6", "3|1|1", "4|0|0.2", "5|0.25|0.6"]
+    );
+    assert_eq!(
+        t.rows("select percent_rank() over (), cume_dist() over () from people where id = 1"),
+        ["0|1"]
+    );
+    assert_eq!(
+        t.rows("select ntile(2) over w, ntile(3) over w, ntile(7) over w from people window w as (order by id) order by id"),
+        ["1|1|1", "1|1|2", "1|2|3", "2|2|4", "2|3|5"]
+    );
+    // LAG y LEAD: la fila de antes o de después en la partición, o el valor por defecto.
+    assert_eq!(
+        t.rows("select id, lag(id) over w, lead(id, 2, 0) over w, lag(id, 0) over w from people window w as (order by id) order by id"),
+        ["1|NULL|3|1", "2|1|4|2", "3|2|5|3", "4|3|0|4", "5|4|0|5"]
+    );
+    assert_eq!(
+        t.rows("select id, lag(name, 1, '-') over (partition by city order by id) from people order by id"),
+        ["1|-", "2|-", "3|Ana", "4|Carlos", "5|-"]
+    );
+    // El valor por defecto se calcula en la fila actual, y un NULL de verdad se queda.
+    assert_eq!(
+        t.rows("select id, lead(age, 1, id * 100) over (order by id) from people order by id"),
+        ["1|25", "2|41", "3|NULL", "4|25", "5|500"]
+    );
+    // Sin marco escrito, con ORDER BY llega hasta la última fila igual a la actual.
+    assert_eq!(
+        t.rows(
+            "select id, first_value(name) over w,
+               last_value(name) over (w rows between unbounded preceding and unbounded following),
+               nth_value(name, 2) over w
+             from people window w as (partition by city order by id) order by id"
+        ),
+        [
+            "1|Ana|Dani|NULL",
+            "2|Bea|Bea|NULL",
+            "3|Ana|Dani|Carlos",
+            "4|Ana|Dani|Carlos",
+            "5|Eva|Eva|NULL"
+        ]
+    );
+    assert_eq!(
+        t.rows("select id, last_value(id) over (order by age), sum(id) over (order by age) from people order by id"),
+        ["1|1|12", "2|5|11", "3|3|15", "4|4|4", "5|5|11"]
+    );
+    // Agregados: acumulados, por partición y sobre todas las filas.
+    assert_eq!(
+        t.rows("select id, sum(amount) over (order by id) from orders order by id"),
+        [
+            "10|10.50",
+            "11|30.50",
+            "12|35.75",
+            "13|135.75",
+            "14|136.75",
+            "15|143.75"
+        ]
+    );
+    assert_eq!(
+        t.rows("select id, sum(amount) over (partition by status), count(*) over (partition by status) from orders order by id"),
+        ["10|122.75|4", "11|21.00|2", "12|122.75|4", "13|122.75|4", "14|21.00|2", "15|122.75|4"]
+    );
+    assert_eq!(
+        t.rows("select count(*) over (), count(person) over (), max(amount) over (), avg(id) over () from orders limit 1"),
+        ["6|5|100.00|12.5000"]
+    );
+    // Marcos ROWS: cuentan filas.
+    assert_eq!(
+        t.rows("select id, sum(amount) over (order by id rows between 1 preceding and 1 following) from orders order by id"),
+        ["10|30.50", "11|35.75", "12|125.25", "13|106.25", "14|108.00", "15|8.00"]
+    );
+    assert_eq!(
+        t.rows("select id, max(amount) over (order by id rows 1 preceding), min(amount) over (order by id rows between current row and unbounded following) from orders order by id"),
+        ["10|10.50|1.00", "11|20.00|1.00", "12|20.00|1.00", "13|100.00|1.00", "14|100.00|1.00", "15|7.00|7.00"]
+    );
+    // Un marco sin filas: la suma es NULL y la cuenta, cero.
+    assert_eq!(
+        t.rows("select id, sum(amount) over w, count(*) over w, first_value(id) over w from orders window w as (order by id rows between 2 preceding and 1 preceding) order by id limit 2"),
+        ["10|NULL|0|NULL", "11|10.50|1|10"]
+    );
+    assert_eq!(
+        t.rows("select id, count(*) over (order by id rows between 1 following and 2 following) from orders order by id"),
+        ["10|2", "11|2", "12|2", "13|2", "14|1", "15|0"]
+    );
+    // Marcos RANGE con un número: comparan valores de la clave, y una fila con la clave
+    // a NULL solo tiene en su marco a las que también la tienen.
+    assert_eq!(
+        t.rows("select id, sum(id) over (order by age range between 5 preceding and current row) from people order by id"),
+        ["1|8", "2|7", "3|3", "4|4", "5|7"]
+    );
+    assert_eq!(
+        t.rows("select id, sum(id) over (order by age desc range between 5 preceding and current row) from people order by id"),
+        ["1|1", "2|8", "3|3", "4|4", "5|8"]
+    );
+    assert_eq!(
+        t.rows("select id, sum(id) over (order by age range between 1 following and 10 following) from people order by id"),
+        ["1|NULL", "2|1", "3|NULL", "4|4", "5|1"]
+    );
+    assert_eq!(
+        t.rows("select id, count(*) over (order by age desc range between 11 following and unbounded following) from people order by id"),
+        ["1|1", "2|1", "3|4", "4|1", "5|1"]
+    );
+    assert_eq!(
+        t.rows("select id, count(*) over (order by amount range between 5 preceding and 5 following) from orders order by id"),
+        ["10|2", "11|1", "12|3", "13|1", "14|2", "15|3"]
+    );
+    // Sobre una consulta agrupada: ve los grupos y sus agregados.
+    assert_eq!(
+        t.rows("select city, count(*), sum(count(*)) over (), rank() over (order by count(*) desc) from people group by city order by city"),
+        ["Bilbao|3|5|1", "Donostia|1|5|2", "Vitoria|1|5|2"]
+    );
+    // En el ORDER BY, y dentro de una expresión.
+    assert_eq!(
+        t.rows("select id from people order by row_number() over (order by age desc, id)"),
+        ["3", "1", "2", "5", "4"]
+    );
+    assert_eq!(
+        t.rows("select row_number() over (order by id) * 10 + row_number() over (order by id) from people order by 1 limit 2"),
+        ["11", "22"]
+    );
+    // Una ventana con nombre se hereda: quien hereda añade el orden o el marco.
+    assert_eq!(
+        t.rows("select id, sum(id) over (w order by id) from people window w as (partition by city) order by id"),
+        ["1|1", "2|2", "3|4", "4|8", "5|5"]
+    );
+    assert_eq!(
+        t.rows("select id, sum(id) over (v rows 1 preceding) from people window w as (partition by city), v as (w order by id) order by id"),
+        ["1|1", "2|2", "3|4", "4|7", "5|5"]
+    );
+    // Con DISTINCT, en una tabla derivada (los primeros de cada grupo) y sin filas.
+    assert_eq!(
+        t.rows("select distinct count(*) over (partition by city) from people order by 1"),
+        ["1", "3"]
+    );
+    assert_eq!(
+        t.rows("select id from (select id, row_number() over (partition by city order by age desc) rn from people) d where rn = 1 order by id"),
+        ["2", "3", "5"]
+    );
+    assert_eq!(
+        t.rows("select row_number() over (), sum(id) over () from people where id > 99"),
+        Vec::<String>::new()
+    );
+    let plan =
+        t.rows("explain select row_number() over (partition by city order by id) from people");
+    assert!(
+        plan.join("\n")
+            .contains("Window: ROW_NUMBER (1 partition key(s), 1 order key(s))"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn window_functions_refuse_what_they_cannot_do() {
+    let mut t = T::new();
+    // Solo en la lista de selección y en el ORDER BY, y no una dentro de otra.
+    for sql in [
+        "select id from people where row_number() over () = 1",
+        "select count(*) from people group by row_number() over ()",
+        "select city from people group by city having rank() over () = 1",
+        "select row_number() over () rn from people group by rn",
+        "select row_number() over () rn from people group by city having rn = 1",
+        "select sum(row_number() over ()) over () from people",
+        "select row_number() over (order by rank() over ()) from people",
+        "select * from people a join people b on row_number() over () = 1",
+        "update people set age = row_number() over ()",
+        "delete from people where row_number() over () = 1",
+    ] {
+        assert_eq!(t.err(sql), 3593, "{sql}");
+    }
+    assert_eq!(t.err("select row_number() from people"), 1064);
+    // Ventanas con nombre.
+    let w = "select row_number() over";
+    assert_eq!(t.err(&format!("{w} w from people")), 3579);
+    assert_eq!(t.err(&format!("{w} (w) from people")), 3579);
+    assert_eq!(t.err(&format!("{w} () from people window v as (w)")), 3579);
+    assert_eq!(
+        t.err(&format!("{w} () from people window w as (), W as ()")),
+        3591
+    );
+    assert_eq!(
+        t.err(&format!("{w} () from people window a as (b), b as (a)")),
+        3580
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{w} (w partition by id) from people window w as (order by id)"
+        )),
+        3581
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{w} (w) from people window w as (rows unbounded preceding)"
+        )),
+        3582
+    );
+    assert_eq!(
+        t.err(&format!(
+            "{w} (w order by id) from people window w as (order by id)"
+        )),
+        3583
+    );
+    // Una ventana con nombre se comprueba aunque nadie la use.
+    assert_eq!(
+        t.err("select 1 from people window w as (order by nope)"),
+        1054
+    );
+    // Marcos.
+    let f = |frame: &str| format!("select sum(id) over (order by id {frame}) from people");
+    assert_eq!(
+        t.err(&f(
+            "rows between unbounded following and unbounded following"
+        )),
+        3584
+    );
+    assert_eq!(
+        t.err(&f("rows between current row and unbounded preceding")),
+        3585
+    );
+    assert_eq!(t.err(&f("rows between current row and 1 preceding")), 3586);
+    assert_eq!(t.err(&f("rows between 1 following and current row")), 3586);
+    assert_eq!(
+        t.err("select sum(id) over (range 1 preceding) from people"),
+        3587
+    );
+    assert_eq!(
+        t.err("select sum(id) over (order by id, age range 1 preceding) from people"),
+        3587
+    );
+    assert_eq!(
+        t.err("select sum(id) over (order by name range 1 preceding) from people"),
+        3589
+    );
+    assert_eq!(
+        t.err("select sum(id) over (order by cast('2020-01-01' as date) range 1 preceding) from people"),
+        1235
+    );
+    // Sin número, RANGE vale con cualquier orden.
+    assert_eq!(
+        t.rows("select count(*) over (order by name range between current row and unbounded following) from people order by 1 desc limit 1"),
+        ["5"]
+    );
+    // Argumentos.
+    assert_eq!(t.err("select ntile(0) over () from people"), 1210);
+    assert_eq!(t.err("select ntile(id) over () from people"), 1210);
+    assert_eq!(t.err("select nth_value(id, 0) over () from people"), 1210);
+    assert_eq!(t.err("select lag(id, -1) over () from people"), 1210);
+    assert_eq!(t.err("select lag(id, null) over () from people"), 1210);
+    assert_eq!(t.err("select ntile() over () from people"), 1582);
+    assert_eq!(t.err("select rank(id) over () from people"), 1582);
+    assert_eq!(t.err("select lag(id, 1, 2, 3) over () from people"), 1582);
+    // Sobre una consulta agrupada solo ve los grupos.
+    assert_eq!(
+        t.err("select city, row_number() over (order by id) from people group by city"),
+        1055
+    );
+    assert_eq!(t.err("select sum((select 1)) over () from people"), 1235);
+    assert_eq!(
+        t.err("with recursive n (i) as (select 1 union all select row_number() over () from n) select * from n"),
+        3575
+    );
+}
+
+impl T {
+    /// Filas que cambió una sentencia.
+    fn done(&mut self, sql: &str) -> u64 {
+        match self.run(sql) {
+            Ok(Outcome::Done { affected }) => affected,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn updates_of_several_tables() {
+    let mut t = T::new();
+    // Cada fila se escribe una vez, aunque el JOIN la dé varias: Ana tiene dos pedidos.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.age = p.age + 1"),
+        3
+    );
+    assert_eq!(
+        t.rows("select id, age from people order by id"),
+        ["1|31", "2|26", "3|42", "4|NULL", "5|25"]
+    );
+    // Dos tablas a la vez: una persona y sus dos pedidos.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.city = 'X', o.status = 'done' where p.id = 1"),
+        3
+    );
+    assert_eq!(t.rows("select city from people where id = 1"), ["X"]);
+    assert_eq!(
+        t.rows("select id from orders where status = 'done' order by id"),
+        ["10", "11"]
+    );
+    // Lo que ya tiene ese valor no cuenta.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.city = 'X', o.status = 'done' where p.id = 1"),
+        0
+    );
+    // Cada asignación ve las anteriores, también las de la otra tabla.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set o.amount = p.age, p.age = 0 where o.id = 12"),
+        2
+    );
+    assert_eq!(t.rows("select amount from orders where id = 12"), ["26.00"]);
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.age = 7, o.amount = p.age where o.id = 13"),
+        2
+    );
+    assert_eq!(t.rows("select amount from orders where id = 13"), ["7.00"]);
+    // Con comas y la condición en el WHERE; el nombre de la tabla vale si no hay alias.
+    assert_eq!(
+        t.done("update people, orders set orders.status = people.name where orders.person = people.id and people.id = 3"),
+        1
+    );
+    assert_eq!(
+        t.rows("select status from orders where id = 13"),
+        ["Carlos"]
+    );
+    // Sin calificar, si solo una tabla tiene esa columna.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set amount = 1 where p.id = 2"),
+        1
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set id = 1"),
+        1052
+    );
+    // LEFT JOIN: quien no tiene pareja no tiene fila que escribir en la otra tabla.
+    assert_eq!(
+        t.done("update people p left join orders o on o.person = p.id set p.city = 'solo', o.status = 'nadie' where o.id is null"),
+        2
+    );
+    assert_eq!(
+        t.rows("select id from people where city = 'solo' order by id"),
+        ["4", "5"]
+    );
+    assert_eq!(
+        t.rows("select count(*) from orders where status = 'nadie'"),
+        ["0"]
+    );
+    // Una tabla derivada da valores, pero no se escribe.
+    assert_eq!(
+        t.done("update people p join (select person, count(*) n from orders group by person) c on c.person = p.id set p.age = c.n"),
+        3
+    );
+    assert_eq!(
+        t.rows("select id, age from people where id < 4 order by id"),
+        ["1|2", "2|1", "3|1"]
+    );
+    assert_eq!(
+        t.err("update people p join (select 1 as id) c on c.id = p.id set c.id = 2"),
+        1288
+    );
+    assert_eq!(
+        t.err("update people p join information_schema.tables t on t.table_name = p.name set t.table_name = 'x'"),
+        1288
+    );
+    // La misma tabla dos veces, con dos alias: cada alias escribe sus columnas.
+    assert_eq!(
+        t.done("update people a join people b on b.id = a.id + 1 set a.name = 'primero', b.city = 'segundo' where a.id = 1"),
+        2
+    );
+    assert_eq!(
+        t.rows("select id, name, city from people where id < 3 order by id"),
+        ["1|primero|X", "2|Bea|segundo"]
+    );
+    // DEFAULT, y los errores de siempre.
+    assert_eq!(
+        t.done(
+            "update people p join orders o on o.person = p.id set o.person = default where p.id = 2"
+        ),
+        1
+    );
+    assert_eq!(t.rows("select person from orders where id = 12"), ["NULL"]);
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set o.status = default"),
+        1364
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set p.nope = 1"),
+        1054
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set o.amount = 'abc'"),
+        1366
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set p.age = count(*)"),
+        1111
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set p.age = 1 order by p.id"),
+        1221
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set p.age = 1 limit 1"),
+        1221
+    );
+    // Si falla a medias, no queda nada escrito.
+    assert_eq!(
+        t.err("update people p join orders o on o.person = p.id set p.city = 'roto', o.amount = 1 / (o.id - 11)"),
+        1365
+    );
+    assert_eq!(
+        t.rows("select count(*) from people where city = 'roto'"),
+        ["0"]
+    );
+    let plan = t.rows("explain update people p join orders o on o.person = p.id set p.age = 1");
+    assert!(plan[0].contains("Update"), "{plan:?}");
+}
+
+#[test]
+fn deletes_of_several_tables() {
+    let mut t = T::new();
+    // Los pedidos de la gente de Bilbao: 10 y 11 (Ana) y 13 (Carlos).
+    assert_eq!(
+        t.done("delete o from orders o join people p on p.id = o.person where p.city = 'Bilbao'"),
+        3
+    );
+    assert_eq!(
+        t.rows("select id from orders order by id"),
+        ["12", "14", "15"]
+    );
+    assert_eq!(t.rows("select count(*) from people"), ["5"]);
+    // De las dos tablas a la vez.
+    assert_eq!(
+        t.done("delete p, o from people p join orders o on o.person = p.id where p.id = 2"),
+        2
+    );
+    assert_eq!(t.rows("select count(*) from people where id = 2"), ["0"]);
+    assert_eq!(t.rows("select id from orders order by id"), ["14", "15"]);
+    // La forma con USING, y los pedidos sin persona.
+    assert_eq!(
+        t.done(
+            "delete from o using orders o left join people p on p.id = o.person where p.id is null"
+        ),
+        2
+    );
+    assert_eq!(t.rows("select count(*) from orders"), ["0"]);
+    // Quien no tiene pareja en un LEFT JOIN no tiene fila que borrar en la otra tabla.
+    assert_eq!(
+        t.done("delete p, o from people p left join orders o on o.person = p.id where p.id = 5"),
+        1
+    );
+    assert_eq!(t.rows("select id from people order by id"), ["1", "3", "4"]);
+    // Sin alias, por el nombre de la tabla; con `.*` detrás, lo mismo.
+    assert_eq!(
+        t.done("delete people.* from people, (select 4 as id) d where people.id = d.id"),
+        1
+    );
+    assert_eq!(
+        t.done("delete from app.people using people where id = 3"),
+        1
+    );
+    // Hay que nombrarla por su alias, estar en el FROM y ser una tabla.
+    assert_eq!(
+        t.err("delete people from people p join orders o on o.person = p.id"),
+        1109
+    );
+    assert_eq!(t.err("delete x from people p, orders o"), 1109);
+    assert_eq!(t.err("delete other.p from people p, orders o"), 1109);
+    assert_eq!(t.err("delete p, P from people p, orders o"), 1066);
+    assert_eq!(
+        t.err("delete d from people p, (select 1 as id) d where d.id = p.id"),
+        1288
+    );
+    assert_eq!(
+        t.err("delete p from people p, orders o order by p.id"),
+        1221
+    );
+    assert_eq!(t.err("delete p from people p, orders o limit 1"), 1221);
+    let plan = t.rows("explain delete p from people p join orders o on o.person = p.id");
+    assert!(plan[0].contains("Delete"), "{plan:?}");
+}
+
+#[test]
+fn writes_with_subqueries() {
+    let mut t = T::new();
+    assert_eq!(
+        t.done("delete from orders where person in (select id from people where city = 'Vitoria')"),
+        1
+    );
+    assert_eq!(t.rows("select count(*) from orders where id = 12"), ["0"]);
+    // Una subconsulta que depende de la fila, en el SET y en el WHERE.
+    assert_eq!(
+        t.done(
+            "update people set age = (select count(*) from orders o where o.person = people.id)
+             where exists (select 1 from orders o where o.person = people.id)"
+        ),
+        2
+    );
+    assert_eq!(
+        t.rows("select id, age from people order by id"),
+        ["1|2", "2|25", "3|1", "4|NULL", "5|25"]
+    );
+    // Puede leer la tabla que escribe: ve lo de antes de la sentencia.
+    assert_eq!(
+        t.done("update people set age = (select max(age) from people) where id < 4"),
+        2
+    );
+    assert_eq!(
+        t.rows("select id, age from people order by id"),
+        ["1|25", "2|25", "3|25", "4|NULL", "5|25"]
+    );
+    t.run("update people set age = id * 10").unwrap();
+    assert_eq!(
+        t.done("delete from people where age > (select avg(age) from people)"),
+        2
+    );
+    assert_eq!(t.rows("select id from people order by id"), ["1", "2", "3"]);
+    // Con orden y límite: el pedido más caro de los de alguien que existe.
+    assert_eq!(
+        t.done("delete from orders where person in (select id from people) order by amount desc limit 1"),
+        1
+    );
+    assert_eq!(
+        t.rows("select id from orders order by id"),
+        ["10", "11", "14", "15"]
+    );
+    assert_eq!(
+        t.done("update orders set status = 'last' where person in (select id from people) order by id desc limit 1"),
+        1
+    );
+    assert_eq!(
+        t.rows("select id from orders where status = 'last'"),
+        ["11"]
+    );
+    // Cada asignación ve las anteriores, como sin subconsultas.
+    assert_eq!(
+        t.done("update people set age = 1, name = concat('n', age), city = (select 'x') where id in (select 2)"),
+        1
+    );
+    assert_eq!(
+        t.rows("select age, name, city from people where id = 2"),
+        ["1|n1|x"]
+    );
+    // Con alias, y una subconsulta en el ORDER BY.
+    assert_eq!(
+        t.done("delete from orders o where o.amount < (select 2) order by (select o.id) limit 5"),
+        1
+    );
+    assert_eq!(t.rows("select count(*) from orders where id = 14"), ["0"]);
+    assert_eq!(
+        t.err("update people set age = (select id from people)"),
+        1242
+    );
+    assert_eq!(
+        t.err("delete from people where id in (select nope from orders)"),
+        1054
+    );
+    assert_eq!(
+        t.err("delete from people where id in (select 1) order by count(*)"),
+        1111
+    );
+    // Si falla a medias, no queda nada escrito.
+    assert_eq!(
+        t.err("update people set name = 'roto', age = 1 / (id - (select 2))"),
+        1365
+    );
+    assert_eq!(
+        t.rows("select count(*) from people where name = 'roto'"),
+        ["0"]
+    );
+    let plan = t.rows("explain delete from people where id in (select person from orders)");
+    assert!(plan.join("\n").contains("Subquery (IN"), "{plan:?}");
+}
+
+#[test]
+fn safe_updates_ask_for_a_key_in_every_written_table() {
+    let mut t = T::new();
+    t.run("set sql_safe_updates = 1").unwrap();
+    // La tabla que se escribe se recorrería entera.
+    assert_eq!(
+        t.err("delete from orders where person in (select id from people)"),
+        1175
+    );
+    assert_eq!(
+        t.err("update people p join orders o on o.status = p.name set p.age = 1"),
+        1175
+    );
+    assert_eq!(
+        t.err("delete o from orders o join people p on p.id + 0 = o.person + 0 where p.id = 1"),
+        1175
+    );
+    assert_eq!(t.rows("select count(*) from orders"), ["6"]);
+    // Con LIMIT, o leyéndola por una clave, sí.
+    assert_eq!(
+        t.done("delete from orders where person in (select id from people where id = 2) limit 10"),
+        1
+    );
+    assert_eq!(
+        t.done("update people p join orders o on p.id = o.person set p.age = 1 where o.id = 10"),
+        1
+    );
+    assert_eq!(
+        t.done("delete o from orders o join people p on o.person = p.id where p.id = 3"),
+        1
+    );
+    assert_eq!(
+        t.done("delete from orders where id = 11 and exists (select 1 from people)"),
+        1
+    );
+    // Con un JOIN externo el orden de las tablas es el escrito: valen las condiciones
+    // de cada una.
+    assert_eq!(
+        t.done(
+            "update people p left join orders o on o.person = p.id set p.age = 2 where p.id = 4"
+        ),
+        1
+    );
+    assert_eq!(
+        t.err("update people p left join orders o on o.person = p.id set p.age = 3 where p.name = 'Dani'"),
+        1175
+    );
+}
+
+#[test]
+fn a_join_write_sees_the_last_committed_row() {
+    let mut t = T::new();
+    let mut other = t.e.session();
+    t.e.execute(&mut other, "use app", &[]).unwrap();
+    // La transacción ya tiene su instantánea cuando otra sesión cambia la fila.
+    t.run("begin").unwrap();
+    assert_eq!(t.rows("select age from people where id = 1"), ["30"]);
+    t.e.execute(&mut other, "update people set age = 99 where id = 1", &[])
+        .unwrap();
+    // La escritura bloquea la fila y parte de su última versión.
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.name = concat(p.name, p.age) where o.id = 10"),
+        1
+    );
+    assert_eq!(t.rows("select name from people where id = 1"), ["Ana99"]);
+    // Y si ya no cumple la condición, no se toca.
+    t.e.execute(
+        &mut other,
+        "update orders set status = 'gone' where id = 12",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        t.done("delete o from orders o join people p on p.id = o.person where o.status = 'paid' and p.id = 2"),
+        0
+    );
+    t.run("commit").unwrap();
+    assert_eq!(t.rows("select status from orders where id = 12"), ["gone"]);
+}
+
+/// El modo seguro mira si la sentencia busca por una clave, no el acceso que el
+/// optimizador elige: en una tabla de una fila, recorrerla es más barato.
+#[test]
+fn safe_updates_do_not_depend_on_the_plan() {
+    let mut t = T::new();
+    for sql in [
+        "create table one (id int primary key, v int, w int, key by_w (w))",
+        "insert into one values (1, 1, 1)",
+        "analyze table one",
+        "set sql_safe_updates = 1",
+    ] {
+        t.run(sql).unwrap();
+    }
+    let plan = t.rows("explain select * from one where id = 1");
+    assert!(plan.join("\n").contains("Table scan"), "{plan:?}");
+    assert_eq!(t.done("update one set v = 2 where id = 1"), 1);
+    assert_eq!(t.done("update one set v = 3 where w >= 1"), 1);
+    assert_eq!(
+        t.done("update one set v = 4 where id in (select 1) and id = 1"),
+        1
+    );
+    assert_eq!(t.err("update one set v = 5 where v = 4"), 1175);
+    assert_eq!(t.err("update one set v = 5 where id + 0 = 1"), 1175);
+    // Un índice descendente sirve para una igualdad, no para un rango.
+    t.run("create index by_v on one (v desc)").unwrap();
+    assert_eq!(t.err("update one set w = 2 where v >= 4"), 1175);
+    assert_eq!(t.done("update one set w = 2 where v = 4"), 1);
+    assert_eq!(t.err("delete from one"), 1175);
+    // En un JOIN vale la condición que une las tablas, se lean en el orden que se lean.
+    for sql in [
+        "create table two (id int primary key, one_id int)",
+        "insert into two values (1, 1)",
+        "analyze table two",
+    ] {
+        t.run(sql).unwrap();
+    }
+    assert_eq!(
+        t.done("update one join two on two.one_id = one.id set one.v = 9"),
+        1
+    );
+    assert_eq!(
+        t.done("update two join one on two.one_id = one.id set one.v = 8"),
+        1
+    );
+    assert_eq!(
+        t.err("update one join two on two.one_id = one.id set two.one_id = 1, one.v = 7"),
+        1175
+    );
+    assert_eq!(t.done("delete from one where id = 1"), 1);
+}
+
+/// Con la subconsulta solo en el orden, la sentencia también va por el planificador.
+#[test]
+fn an_order_with_a_subquery_goes_through_the_planner() {
+    let mut t = T::new();
+    assert_eq!(
+        t.done("delete from orders order by (select amount) desc limit 1"),
+        1
+    );
+    assert_eq!(t.rows("select count(*) from orders where id = 13"), ["0"]);
+    assert_eq!(
+        t.done("update people set age = 0 order by (select id) desc limit 2"),
+        2
+    );
+    assert_eq!(
+        t.rows("select id from people where age = 0 order by id"),
+        ["4", "5"]
+    );
+}
+
+/// Una fila que el JOIN da varias veces se escribe una: con los valores de la primera.
+#[test]
+fn a_row_joined_twice_is_written_once() {
+    let mut t = T::new();
+    assert_eq!(
+        t.rows("select o.id from people p join orders o on o.person = p.id where p.id = 1"),
+        ["10", "11"]
+    );
+    assert_eq!(
+        t.done("update people p join orders o on o.person = p.id set p.age = o.id where p.id = 1"),
+        1
+    );
+    assert_eq!(t.rows("select age from people where id = 1"), ["10"]);
+}
+
+/// Un valor mayor en la columna AUTO_INCREMENT adelanta el contador, también desde un
+/// UPDATE de varias tablas.
+#[test]
+fn a_join_update_moves_the_auto_increment_counter() {
+    let mut t = T::new();
+    t.run("create table seq (id int auto_increment primary key, v int)")
+        .unwrap();
+    t.run("insert into seq (v) values (1)").unwrap();
+    assert_eq!(
+        t.done("update seq s join (select 50 as n) d set s.id = d.n"),
+        1
+    );
+    t.run("insert into seq (v) values (2)").unwrap();
+    assert_eq!(t.rows("select id from seq order by id"), ["50", "51"]);
+}
+
+/// Una expresión de un WITH se calcula una vez, la lean cuantos la lean.
+#[test]
+fn a_table_expression_is_computed_once() {
+    let mut t = T::new();
+    let plan = t.rows(
+        "explain analyze with c as (select id from people) \
+         select a.id, (select count(*) from c) from c a join c b on b.id = a.id",
+    );
+    let reads: Vec<&str> = plan[0]
+        .lines()
+        .filter(|l| l.contains("Table scan on people"))
+        .collect();
+    assert_eq!(reads.len(), 3, "{plan:?}");
+    for line in reads {
+        assert!(line.contains("actual rows=5 loops=1"), "{line}");
+    }
+}
+
+/// La tabla de trabajo de una expresión recursiva cambia en cada vuelta: lo que se
+/// lee de ella no se guarda, tampoco su tabla hash.
+#[test]
+fn the_working_table_is_read_again_every_turn() {
+    let mut t = T::new();
+    let sql = "with recursive r (n) as (select id from people union all \
+               select r.n + 10 from (select 1 k union all select 11 union all select 21) d \
+               join r on r.n = d.k) select * from r";
+    let plan = t.rows(&format!("explain {sql}"));
+    assert!(plan[0].contains("Hash lookup on r"), "{plan:?}");
+    assert_eq!(t.rows(sql), ["1", "2", "3", "4", "5", "11", "21", "31"]);
+}
+
+/// Entre valores iguales para la colación, MIN da el primero y MAX el último, también
+/// como funciones de ventana.
+#[test]
+fn min_and_max_of_equal_values() {
+    let mut t = T::new();
+    let d = "(select 'a' x union all select 'A' union all select 'á') d";
+    assert_eq!(t.rows(&format!("select min(x), max(x) from {d}")), ["a|á"]);
+    assert_eq!(
+        t.rows(&format!(
+            "select min(x) over (), max(x) over () from {d} limit 1"
+        )),
+        ["a|á"]
     );
 }

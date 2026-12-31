@@ -596,6 +596,22 @@ fn every_loop_counts_its_work() {
             "select (select count(*) from seven where w > v) from five",
             61,
         ),
+        // Una operación entre consultas: cada lado, y comparar sus filas.
+        ("select x from five intersect select y from seven", 27),
+        // Una expresión recursiva: cada vuelta lee la tabla de trabajo y da sus filas.
+        (
+            "with recursive n (i) as (select 1 union all select i + 1 from n where i < 3) select * from n",
+            19,
+        ),
+        // Una función de ventana: ordenar las filas; y un marco que no empieza al
+        // principio se recalcula en cada fila.
+        ("select x, row_number() over (order by v) from five", 12),
+        (
+            "select x, sum(v) over (order by x rows between 1 preceding and current row) from five",
+            17,
+        ),
+        // Un acumulado no se recalcula: no cuesta más que numerar las filas.
+        ("select x, sum(v) over (order by x) from five", 12),
         // Las sentencias que escriben: leer las filas y cambiar cada una.
         ("update five set v = v + 1", 10),
         ("update five set v = v + 1 where x = 3", 2),
@@ -610,6 +626,16 @@ fn every_loop_counts_its_work() {
         ("select count(*) from five", 11),
         // Un grupo sin filas también cuenta: la lectura, el grupo y su fila.
         ("select count(*) from five where x > 1000", 3),
+        // Por el planificador: la consulta, calcular lo de cada fila y escribirla.
+        ("update five join seven on y = x set v = w", 44),
+        (
+            "delete from five where x in (select y from seven where w > 5)",
+            27,
+        ),
+        (
+            "delete five from five join seven on y = x where w > 100",
+            10,
+        ),
         ("delete from five", 16),
     ];
     let got: Vec<(&str, usize)> = cases

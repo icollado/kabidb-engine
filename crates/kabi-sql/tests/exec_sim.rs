@@ -14,7 +14,10 @@
 //!   de la transacción.
 //! - **Consultas.** Con una segunda tabla: `JOIN` interno y externo (con y sin índice en
 //!   la tabla interior), `GROUP BY` con agregados, `DISTINCT`, subconsultas escalares,
-//!   `EXISTS` e `IN` (con sus `NULL`) y `UNION`.
+//!   `EXISTS` e `IN` (con sus `NULL`), `UNION`, `INTERSECT` y `EXCEPT`, `WITH` (también
+//!   recursivo) y funciones de ventana.
+//! - **Escrituras por el planificador.** `UPDATE` y `DELETE` de varias tablas, y de una
+//!   con subconsultas: mismas filas afectadas y mismo estado en las dos tablas.
 //! - **`AUTO_INCREMENT`.** El contador no retrocede con un `ROLLBACK` ni se repite tras
 //!   reabrir la base de datos.
 //!
@@ -1354,7 +1357,7 @@ impl Sim {
             .map(|(k, (r, g))| (*k, *r, *g))
             .collect();
         let some = |n: i64| Some(n);
-        match self.rng.below(10) {
+        match self.rng.below(13) {
             // JOIN interno, con la condición en el ON o en el WHERE.
             0 | 1 => {
                 let mut want = Vec::new();
@@ -1502,20 +1505,126 @@ impl Sim {
                 let sql = format!("select id from t where {sql}{and} order by id");
                 self.expect_ints(&sql, want);
             }
-            // UNION y UNION ALL.
+            // UNION, INTERSECT y EXCEPT, con y sin ALL: como multiconjuntos.
             8 => {
                 let all = self.rng.chance(0.5);
-                let mut want: Vec<Option<i64>> = rows.iter().map(|t| some(t.a)).collect();
-                want.extend(other.iter().map(|(_, r, _)| *r));
-                want.sort_unstable();
+                let op = self.rng.below(3);
+                let mut left: Vec<Option<i64>> = rows.iter().map(|t| some(t.a)).collect();
+                let mut right: Vec<Option<i64>> = other.iter().map(|(_, r, _)| *r).collect();
+                left.sort_unstable();
+                right.sort_unstable();
                 if !all {
-                    want.dedup();
+                    left.dedup();
+                    right.dedup();
+                }
+                let mut want = Vec::new();
+                match op {
+                    0 => {
+                        want = left;
+                        want.extend(right);
+                        want.sort_unstable();
+                        if !all {
+                            want.dedup();
+                        }
+                    }
+                    _ => {
+                        // Cada fila de la derecha empareja con una igual de la izquierda.
+                        for v in left {
+                            let pair = right.iter().position(|r| *r == v);
+                            if let Some(i) = pair {
+                                right.remove(i);
+                            }
+                            if pair.is_some() == (op == 1) {
+                                want.push(v);
+                            }
+                        }
+                    }
                 }
                 let sql = format!(
-                    "select a from t{wh} union {}select r from u order by 1",
+                    "select a from t{wh} {} {}select r from u order by 1",
+                    ["union", "intersect", "except"][op as usize],
                     if all { "all " } else { "" }
                 );
                 self.expect_ints(&sql, want.into_iter().map(|v| vec![v]).collect());
+            }
+            // WITH: dos expresiones, una de ellas leída dos veces.
+            10 => {
+                let n = rows.len() as i64;
+                let want = rows
+                    .iter()
+                    .filter(|t| other.iter().any(|(_, r, _)| *r == Some(t.id)))
+                    .map(|t| vec![some(t.id), some(n)])
+                    .collect();
+                let sql = format!(
+                    "with c as (select id from t{wh}), \
+                     o as (select distinct r from u where r is not null) \
+                     select c.id, (select count(*) from c) from c join o on o.r = c.id order by 1"
+                );
+                self.expect_ints(&sql, want);
+            }
+            // WITH RECURSIVE: una serie contra la tabla, y un camino por un grafo que
+            // puede tener ciclos (UNION no repite filas, y por eso acaba).
+            11 => {
+                if self.rng.chance(0.5) {
+                    let m = self.rng.range(1, 40) as i64;
+                    let want = (1..=m)
+                        .filter(|i| !self.cur.rows.contains_key(i))
+                        .map(|i| vec![some(i)])
+                        .collect();
+                    let sql = format!(
+                        "with recursive n (i) as (select 1 union all select i + 1 from n where i < {m}) \
+                         select n.i from n left join t on t.id = n.i where t.id is null order by 1"
+                    );
+                    self.expect_ints(&sql, want);
+                } else {
+                    let start = self.rng.range(1, 30) as i64;
+                    let mut seen = vec![start];
+                    let mut at = start;
+                    while let Some((Some(r), _)) = self.cur.other.get(&at) {
+                        if seen.contains(r) {
+                            break;
+                        }
+                        seen.push(*r);
+                        at = *r;
+                    }
+                    seen.sort_unstable();
+                    let sql = format!(
+                        "with recursive w (n) as (select {start} union \
+                         select u.r from u join w on u.k = w.n where u.r is not null) \
+                         select n from w order by 1"
+                    );
+                    self.expect_ints(&sql, seen.into_iter().map(|n| vec![some(n)]).collect());
+                }
+            }
+            // Funciones de ventana: puesto, acumulado por partición, cuenta y fila anterior.
+            12 => {
+                let mut by_a = rows.clone();
+                by_a.sort_by_key(|t| (t.a, t.id));
+                let mut want: Vec<Vec<Option<i64>>> = rows
+                    .iter()
+                    .map(|t| {
+                        let place = by_a.iter().position(|x| x.id == t.id).expect("está");
+                        let rank = rows.iter().filter(|x| x.a < t.a).count();
+                        let mine = || rows.iter().filter(|x| x.b == t.b);
+                        let running: i64 = mine().filter(|x| x.id <= t.id).map(|x| x.a).sum();
+                        let before = rows.iter().map(|x| x.id).filter(|i| *i < t.id).max();
+                        vec![
+                            some(t.id),
+                            some(place as i64 + 1),
+                            some(rank as i64 + 1),
+                            some(running),
+                            some(mine().count() as i64),
+                            before,
+                        ]
+                    })
+                    .collect();
+                want.sort();
+                let sql = format!(
+                    "select id, row_number() over (order by a, id), rank() over (order by a), \
+                     sum(a) over (partition by b order by id), count(*) over (partition by b), \
+                     lag(id) over (order by id) from t{wh} order by id"
+                );
+                self.expect_ints(&sql, want);
             }
             // DISTINCT.
             _ => {
@@ -1530,6 +1639,84 @@ impl Sim {
         }
     }
 
+    /// Escrituras que van por el planificador de consultas: de varias tablas y con
+    /// subconsultas.
+    fn join_write(&mut self) {
+        let p = self.filter();
+        let rows = self.matching(&p);
+        let wh = p
+            .as_ref()
+            .map_or(String::new(), |p| format!(" where {}", p.sql()));
+        let and = p
+            .as_ref()
+            .map_or(String::new(), |p| format!(" and {}", p.sql()));
+        let g = self.rng.below(4) as i64;
+        let mut st = self.cur.clone();
+        let mut affected = 0;
+        let sql = match self.rng.below(5) {
+            // UPDATE de una tabla con los valores de la otra.
+            0 => {
+                for (k, (_, g)) in st.other.iter_mut() {
+                    if let Some(t) = rows.iter().find(|t| t.id == *k)
+                        && *g != t.a
+                    {
+                        *g = t.a;
+                        affected += 1;
+                    }
+                }
+                format!("update u join t on t.id = u.k set u.g = t.a{wh}")
+            }
+            // DELETE de una de las dos tablas de un JOIN, o de las dos.
+            both @ (1 | 2) => {
+                let both = both == 2;
+                for t in &rows {
+                    if st.other.get(&t.id).is_some_and(|(_, x)| *x == g) {
+                        st.rows.remove(&t.id);
+                        affected += 1;
+                        if both {
+                            st.other.remove(&t.id);
+                            affected += 1;
+                        }
+                    }
+                }
+                let targets = if both { "t, u" } else { "t" };
+                format!("delete {targets} from t join u on u.k = t.id where u.g = {g}{and}")
+            }
+            // DELETE con una subconsulta.
+            3 => {
+                for t in &rows {
+                    let hit = |(r, x): &(Option<i64>, i64)| *r == Some(t.id) && *x == g;
+                    if self.cur.other.values().any(hit) {
+                        st.rows.remove(&t.id);
+                        affected += 1;
+                    }
+                }
+                format!("delete from t where id in (select r from u where g = {g}){and}")
+            }
+            // UPDATE con subconsultas en el SET y en el WHERE; la del SET depende de la
+            // fila.
+            _ => {
+                for (k, (_, g)) in st.other.iter_mut() {
+                    if rows.iter().any(|t| t.id == *k) {
+                        let n = self.cur.rows.values().filter(|t| t.a == *k).count() as i64;
+                        if *g != n {
+                            *g = n;
+                            affected += 1;
+                        }
+                    }
+                }
+                format!(
+                    "update u set g = (select count(*) from t where t.a = u.k) \
+                     where k in (select id from t{wh})"
+                )
+            }
+        };
+        self.expect_done(&sql, affected);
+        self.cur = st;
+        self.settle();
+        self.totals.writes += affected;
+    }
+
     fn run_all(mut self) -> Totals {
         for step in 0..300 {
             match self.rng.below(135) {
@@ -1538,7 +1725,8 @@ impl Sim {
                 129..=131 => self.as_other(),
                 124..=125 => self.catalog(),
                 120..=123 => self.analyze(),
-                100..=107 => self.write_other(),
+                100..=104 => self.write_other(),
+                105..=107 => self.join_write(),
                 108..=119 => self.query(),
                 0..=34 => self.select(),
                 35..=59 => self.insert(),

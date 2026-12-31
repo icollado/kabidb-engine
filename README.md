@@ -37,9 +37,10 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 >   desbordamientos y modo estricto. Se guardan como texto normalizado y como árbol
 >   serializado y validado; las funciones no deterministas quedan marcadas. Límites de
 >   tamaño, anidamiento y longitud de resultados frente a entradas hostiles.
-> - Analizador de sentencias de MySQL 8.4 (`kabi-sql`): `SELECT` con `JOIN`, subconsultas
->   y `UNION`, `INSERT`, `UPDATE`, `DELETE`, DDL, transacciones, `SET`, `SHOW` y
->   `EXPLAIN`, más `FLASHBACK TABLE`, `PURGE` y `EXPORT SCHEMA`. Errores con el código de
+> - Analizador de sentencias de MySQL 8.4 (`kabi-sql`): `SELECT` con `JOIN`,
+>   subconsultas, `WITH`, funciones de ventana y `UNION`, `INTERSECT` y `EXCEPT`;
+>   `INSERT`, `UPDATE` y `DELETE` (también de varias tablas), DDL, transacciones, `SET`,
+>   `SHOW` y `EXPLAIN`, más `FLASHBACK TABLE`, `PURGE` y `EXPORT SCHEMA`. Errores con el código de
 >   MySQL, la línea y el texto cercano. Lo que MySQL admite y aquí aún no existe se
 >   rechaza con 1235 en vez de ignorarse: `MATCH FULL` o un `REFERENCES` de columna, que
 >   MySQL acepta sin hacer nada, aquí fallan o crean la clave. Una sola sentencia por
@@ -53,8 +54,26 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 > - Consultas: `JOIN` interno, `LEFT` y `RIGHT` (con `ON` o `USING`), `GROUP BY` y
 >   `HAVING` con `COUNT`, `SUM`, `AVG`, `MIN` y `MAX` (también `DISTINCT`), `DISTINCT`,
 >   tablas derivadas, subconsultas escalares, `EXISTS` e `IN` (correlacionadas o no), y
->   `UNION [ALL]`. Un `JOIN` busca en la tabla interior por su índice con los valores de
->   cada fila exterior; sin índice, la lee una sola vez. Se impone `ONLY_FULL_GROUP_BY`.
+>   `UNION`, `INTERSECT` y `EXCEPT`, con `ALL` o sin él (`INTERSECT` liga más fuerte,
+>   como en el estándar). Un `JOIN` busca en la tabla interior por su índice con los
+>   valores de cada fila exterior; sin índice, la lee una sola vez. Se impone
+>   `ONLY_FULL_GROUP_BY`.
+> - Expresiones de tabla comunes: `WITH`, que se calcula una vez por sentencia la lean
+>   cuantos la lean, y `WITH RECURSIVE` para series, árboles y grafos. Con `UNION` una
+>   fila que ya salió no vuelve a salir, así que un grafo con ciclos acaba; con
+>   `UNION ALL`, el tope `cte_max_recursion_depth` corta la que no acaba y el error dice
+>   cuál es. Una expresión con un error se rechaza aunque nadie la lea.
+> - Funciones de ventana: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
+>   `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` y los
+>   agregados con `OVER`; particiones, orden, marcos `ROWS` y `RANGE`, y ventanas con
+>   nombre (`WINDOW`) que se heredan.
+> - `UPDATE` y `DELETE` de varias tablas (`UPDATE a JOIN b ... SET`, `DELETE a, b FROM
+>   ...`), y de una tabla con subconsultas. Las filas que se escriben se leen bloqueadas
+>   y en su última versión; primero se lee todo y después se escribe, así que una
+>   subconsulta puede leer la tabla que se cambia (MySQL lo prohíbe con el error 1093).
+> - `sql_safe_updates` pide una condición sobre una clave de cada tabla que se escribe,
+>   no que el optimizador haya elegido el índice: en una tabla de dos filas recorrerla
+>   es más barato, y `UPDATE t SET ... WHERE id = 1` sigue siendo seguro.
 > - Optimizador por coste: `ANALYZE TABLE` guarda en el catálogo las filas de la tabla y
 >   un histograma por columna; con ellos se elige el índice, el orden de las tablas de
 >   un `JOIN` interno y entre buscar por índice o un hash join. De una tabla sin
@@ -439,7 +458,11 @@ Cada semilla ejecuta cientos de sentencias SQL al azar:
 - transacciones, puntos de guardado y DDL dentro de la transacción;
 - con una segunda tabla: `JOIN` interno y externo (con y sin índice en la interior),
   `GROUP BY` con agregados, `DISTINCT`, subconsultas escalares, `EXISTS`, `IN` y `NOT IN`
-  con sus `NULL`, y `UNION`;
+  con sus `NULL`; `UNION`, `INTERSECT` y `EXCEPT` como multiconjuntos; `WITH` con una
+  expresión leída dos veces, series recursivas y caminos por un grafo con ciclos; y
+  funciones de ventana (puesto, acumulado por partición, fila anterior);
+- `UPDATE` y `DELETE` de varias tablas y con subconsultas: mismas filas afectadas y
+  mismo estado en las dos tablas;
 - `ANALYZE TABLE` se ejecuta en momentos al azar, así que las mismas consultas corren
   con y sin estadísticas, y con estadísticas viejas: el orden de las tablas, el índice
   o el hash join que elija el optimizador no pueden cambiar el resultado. `EXPLAIN` y

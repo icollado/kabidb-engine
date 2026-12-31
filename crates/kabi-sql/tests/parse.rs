@@ -118,6 +118,68 @@ fn joins_and_subqueries_normalize() {
             "SELECT 1 UNION (SELECT 2 UNION ALL SELECT 3)",
         ),
         ("((select 1))", "SELECT 1"),
+        (
+            "with recursive c (a, b) as (select 1, 2 union all select a, b from c), d as (select 1) select * from c, d",
+            "WITH RECURSIVE `c` (`a`, `b`) AS (SELECT 1, 2 UNION ALL SELECT `a`, `b` FROM `c`), `d` AS (SELECT 1) SELECT * FROM `c`, `d`",
+        ),
+        (
+            "select (with c as (select 1) select * from c) from (with d as (select 2) select * from d) e",
+            "SELECT (WITH `c` AS (SELECT 1) SELECT * FROM `c`) FROM (WITH `d` AS (SELECT 2) SELECT * FROM `d`) AS `e`",
+        ),
+        (
+            "with c as (select 1) (select * from c) union (with d as (select 2) select * from d) limit 1",
+            "WITH `c` AS (SELECT 1) SELECT * FROM `c` UNION (WITH `d` AS (SELECT 2) SELECT * FROM `d`) LIMIT 1",
+        ),
+        (
+            "select a in (with c as (select 1) select * from c)",
+            "SELECT (`a` IN (WITH `c` AS (SELECT 1) SELECT * FROM `c`))",
+        ),
+        (
+            "select row_number() over (partition by a order by b desc rows 2 preceding), sum(x) over w, count(*) over (w order by c range between unbounded preceding and 1 following) from t window w as (partition by a), v as (w order by b)",
+            "SELECT ROW_NUMBER() OVER (PARTITION BY `a` ORDER BY `b` DESC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), SUM(`x`) OVER `w`, COUNT(*) OVER (`w` ORDER BY `c` RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM `t` WINDOW `w` AS (PARTITION BY `a`), `v` AS (`w` ORDER BY `b`)",
+        ),
+        (
+            "select lag(a, 1, 0) respect nulls over (), nth_value(a, 2) from first over (rows between ? preceding and unbounded following) from t",
+            "SELECT LAG(`a`, 1, 0) OVER (), NTH_VALUE(`a`, 2) OVER (ROWS BETWEEN ? PRECEDING AND UNBOUNDED FOLLOWING) FROM `t`",
+        ),
+        (
+            "update t join u on u.a = t.a set t.x = 1, u.y = default where t.b > 1",
+            "UPDATE (`t` INNER JOIN `u` ON (`u`.`a` = `t`.`a`)) SET `t`.`x` = 1, `u`.`y` = DEFAULT WHERE (`t`.`b` > 1)",
+        ),
+        (
+            "update t, u as v set x = 1, s.v.y = 2",
+            "UPDATE `t`, `u` AS `v` SET `x` = 1, `s`.`v`.`y` = 2",
+        ),
+        (
+            "update (select 1 as a) d join t on t.a = d.a set t.b = d.a",
+            "UPDATE ((SELECT 1 AS `a`) AS `d` INNER JOIN `t` ON (`t`.`a` = `d`.`a`)) SET `t`.`b` = `d`.`a`",
+        ),
+        (
+            "delete t, s.u.* from t join u",
+            "DELETE `t`, `s`.`u` FROM (`t` INNER JOIN `u`)",
+        ),
+        (
+            "delete from t.*, u using t, u where t.a = u.a",
+            "DELETE `t`, `u` FROM `t`, `u` WHERE (`t`.`a` = `u`.`a`)",
+        ),
+        ("delete from t using t, u", "DELETE `t` FROM `t`, `u`"),
+        (
+            "delete from t using_ where a = 1",
+            "DELETE FROM `t` AS `using_` WHERE (`a` = 1)",
+        ),
+        // `INTERSECT` liga más fuerte que `UNION` y `EXCEPT`.
+        (
+            "select 1 union select 2 intersect select 3 except all select 4",
+            "SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3) EXCEPT ALL SELECT 4",
+        ),
+        (
+            "(select 1 union select 2) intersect distinct select 3 intersect all select 4",
+            "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3 INTERSECT ALL SELECT 4",
+        ),
+        (
+            "select 1 except (select 2 except select 3)",
+            "SELECT 1 EXCEPT (SELECT 2 EXCEPT SELECT 3)",
+        ),
     ];
     for (sql, want) in cases {
         assert_eq!(norm(sql), want, "{sql}");
@@ -516,16 +578,19 @@ fn pending_features_are_refused_not_ignored() {
         "alter table t modify a int",
         "alter table t add a int after b",
         "select a from t natural join u",
-        "select row_number() over () from t",
-        "select count(*) over () from t",
+        "select count(distinct a) over () from t",
+        "select sum(a) over (order by b groups 1 preceding) from t",
+        "select lag(a) ignore nulls over () from t",
+        "select sum(a) over (order by b range interval 1 day preceding) from t",
+        "select sum(a) over (order by b rows 1.5 preceding) from t",
+        "select nth_value(a, 1) from last over () from t",
+        "select sum(a) over (rows unbounded preceding exclude current row) from t",
         "select group_concat(a) from t",
         "select a from t group by a with rollup",
-        "select 1 intersect select 2",
         "select a into @x from t",
         "select a from t use index (i)",
-        "with c as (select 1) select * from c",
-        "update t, u set t.a = 1",
-        "delete t from t join u",
+        "with c as (select 1) update t set a = 1",
+        "with c as (select 1) delete from t",
         "insert into t values (1) on duplicate key update a = values(a)",
         "truncate table t",
         "commit and chain",

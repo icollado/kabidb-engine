@@ -215,6 +215,27 @@ struct Bounds {
     hi: Option<usize>,
 }
 
+/// `true` si alguno de los predicados `sargs` sirve para buscar por la clave primaria o
+/// por un índice de `src`: una igualdad o un límite sobre su primera columna. Es lo que
+/// pide `sql_safe_updates`, y no depende del acceso que se elija: en una tabla de dos
+/// filas recorrerla entera es más barato, y la sentencia sigue buscando por su clave.
+pub(crate) fn keyed(src: &Source<'_>, sargs: &[Sarg]) -> bool {
+    let Some(d) = src.d else { return false };
+    let first = |idx: &Index| {
+        let (p, desc) = idx.columns.first()?;
+        let col = d.visible().position(|(i, _)| i == usize::from(*p))?;
+        Some((col, *desc))
+    };
+    std::iter::once(&d.primary)
+        .chain(&d.secondary)
+        .filter_map(first)
+        .any(|(col, desc)| {
+            sargs
+                .iter()
+                .any(|s| s.col == col && (s.op == BinOp::Eq || !desc))
+        })
+}
+
 /// Elige el acceso a `src` para `n` ejecuciones con los predicados `sargs` (su `col` es
 /// la posición visible de la columna). `other` es la parte de las filas que dejan las
 /// demás condiciones.

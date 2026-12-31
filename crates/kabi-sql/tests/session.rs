@@ -715,3 +715,20 @@ fn export_schema() {
         qualified.len()
     );
 }
+
+/// Sin comprobar claves foráneas, un `DELETE` de varias tablas tampoco las comprueba, y
+/// dejan de ser fiables.
+#[test]
+fn unchecked_join_writes_distrust_the_foreign_keys() {
+    let mut t = T::family();
+    let trusted = |t: &mut T| {
+        t.rows("select trusted from information_schema.referential_constraints")[0].clone()
+    };
+    let children = t.rows("select count(*) from child where p = 1");
+    assert_ne!(children, ["0"]);
+    t.ok("set foreign_key_checks = 0");
+    t.ok("delete m from child c join parent m on c.p = m.id where m.id = 1");
+    assert_eq!(t.rows("select count(*) from parent where id = 1"), ["0"]);
+    assert_eq!(t.rows("select count(*) from child where p = 1"), children);
+    assert_eq!(trusted(&mut t), "NO");
+}

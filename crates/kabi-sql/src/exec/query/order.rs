@@ -186,8 +186,9 @@ impl<D: Disk> Q<'_, '_, D> {
     }
 
     /// Orden en que unir las tablas del grupo: el de menor coste estimado. A igual
-    /// coste, el escrito.
-    fn join_order(&self, g: &Group) -> Vec<usize> {
+    /// coste, el escrito. Dice también, de cada tabla, si alguna condición del grupo
+    /// sirve para buscarla por una clave: no depende del orden que se elija.
+    fn join_order(&self, g: &Group) -> (Vec<usize>, Vec<bool>) {
         let n = g.units.len();
         let types: Vec<ColumnType> = g.fields.iter().map(|f| f.ty).collect();
         let env = self.env_types();
@@ -228,6 +229,19 @@ impl<D: Disk> Q<'_, '_, D> {
             });
         }
         let cols: Vec<Vec<ColumnType>> = g.units.iter().map(|p| scan_of(p).types()).collect();
+        let keyable: Vec<bool> = (0..n)
+            .map(|u| {
+                let mut sargs = Vec::new();
+                for (s, su) in conds.iter().flat_map(|c: &Cond| &c.sargs) {
+                    if *su == u {
+                        let mut s = s.clone();
+                        s.col -= g.starts[u];
+                        sargs.push(s);
+                    }
+                }
+                access::keyed(&scan_of(&g.units[u]).source(&cols[u]), &sargs)
+            })
+            .collect();
         // Acceso a la tabla `u` con las de `placed` ya en su entorno.
         let step = |u: usize, placed: u64, loops: f64| -> Choice {
             let bit = 1u64 << u;
@@ -288,7 +302,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     }
                 }
             }
-            return best.pop().flatten().expect("orden").order;
+            return (best.pop().flatten().expect("orden").order, keyable);
         }
         // Demasiadas tablas: en cada paso, la que menos cuesta añadir.
         let mut cur = start;
@@ -306,7 +320,7 @@ impl<D: Disk> Q<'_, '_, D> {
             cur = pick.expect("queda alguna");
             placed |= 1 << cur.order[cur.order.len() - 1];
         }
-        cur.order
+        (cur.order, keyable)
     }
 
     /// Elige el orden del grupo y construye su plan. Sus columnas quedan en el orden
@@ -317,7 +331,7 @@ impl<D: Disk> Q<'_, '_, D> {
                 self.sample(p)?;
             }
         }
-        let order = self.join_order(&g);
+        let (order, keyable) = self.join_order(&g);
         let mut units: Vec<Option<Plan>> =
             std::mem::take(&mut g.units).into_iter().map(Some).collect();
         let mut conds: Vec<Option<(PlainExpr, u64)>> = g
@@ -334,6 +348,7 @@ impl<D: Disk> Q<'_, '_, D> {
             let Node::Scan(s) = &mut p.node else {
                 unreachable!("las tablas de un grupo son lecturas")
             };
+            s.keyable = keyable[u];
             // Su entorno: las tablas ya puestas y, detrás, el del grupo.
             s.env_ids.splice(0..0, left.iter().map(|f| f.id));
             s.env_types.splice(0..0, left.iter().map(|f| f.ty));

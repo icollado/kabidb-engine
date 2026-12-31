@@ -1204,14 +1204,26 @@ impl<D: Disk> Engine<D> {
                 let (columns, rows) = query::query(db, cx, txn, q)?;
                 Ok(Outcome::Rows { columns, rows })
             }
-            Statement::Insert(i) => {
-                unchecked(db, cx, txn, &i.table, |db, cx| dml::insert(db, cx, txn, i))
+            Statement::Insert(i) => unchecked(db, cx, txn, &[&i.table], |db, cx| {
+                dml::insert(db, cx, txn, i)
+            }),
+            Statement::Update(u) => unchecked(db, cx, txn, &[&u.table], |db, cx| {
+                dml::update(db, cx, txn, u)
+            }),
+            Statement::Delete(d) => unchecked(db, cx, txn, &[&d.table], |db, cx| {
+                dml::delete(db, cx, txn, d)
+            }),
+            // Sin comprobar claves foráneas, dejan de ser fiables las de todas las
+            // tablas que nombran: de más, nunca de menos.
+            Statement::UpdateJoin(u) => {
+                unchecked(db, cx, txn, &dml::tables_of(&u.from), |db, cx| {
+                    dml::update_join(db, cx, txn, u)
+                })
             }
-            Statement::Update(u) => {
-                unchecked(db, cx, txn, &u.table, |db, cx| dml::update(db, cx, txn, u))
-            }
-            Statement::Delete(d) => {
-                unchecked(db, cx, txn, &d.table, |db, cx| dml::delete(db, cx, txn, d))
+            Statement::DeleteJoin(d) => {
+                unchecked(db, cx, txn, &dml::tables_of(&d.from), |db, cx| {
+                    dml::delete_join(db, cx, txn, d)
+                })
             }
             Statement::Show(what) => {
                 let (columns, rows) = show::show(db, cx, txn, what)?;
@@ -1383,24 +1395,26 @@ fn too_many() -> Failure {
     )
 }
 
-/// Ejecuta una escritura sobre `table`. Con `foreign_key_checks = 0` no comprueba las
-/// claves foráneas, y antes marca como no fiables las de la tabla y las que apuntan a
+/// Ejecuta una escritura sobre `tables`. Con `foreign_key_checks = 0` no comprueba las
+/// claves foráneas, y antes marca como no fiables las de cada tabla y las que apuntan a
 /// ella: lo que se escriba ya no está validado.
 fn unchecked<D: Disk>(
     db: &mut Database<D>,
     cx: &mut Cx<'_>,
     txn: TxnId,
-    table: &ObjectName,
+    tables: &[&ObjectName],
     write: impl FnOnce(&mut Database<D>, &mut Cx<'_>) -> Run<Outcome>,
 ) -> Run<Outcome> {
     if vars::on(cx.s, "foreign_key_checks") {
         return write(db, cx);
     }
-    let schema = cx.schema_of(&table.schema)?;
-    match db.distrust_foreign_keys(txn, &schema, &table.name) {
-        // El error lo da la sentencia.
-        Err(DbError::NoSuchTable) => {}
-        r => r?,
+    for table in tables {
+        let schema = cx.schema_of(&table.schema)?;
+        match db.distrust_foreign_keys(txn, &schema, &table.name) {
+            // El error lo da la sentencia.
+            Err(DbError::NoSuchTable) => {}
+            r => r?,
+        }
     }
     db.set_foreign_key_checks(false);
     let r = write(db, cx);

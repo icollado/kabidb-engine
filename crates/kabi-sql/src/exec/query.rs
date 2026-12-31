@@ -20,7 +20,7 @@ use super::bind::{self, Scope};
 use super::{Cx, Origin, ResultColumn, Run, fail, pending};
 use crate::ast::{
     AggFunc, Expr, Ext, JoinKind, JoinOn, Lock, LockWait, OrderItem, PlainExpr, Query, Select,
-    SelectItem, SetExpr, TableRef,
+    SelectItem, SetExpr, SetOp, TableRef,
 };
 use kabi_catalog::{Database, DbError, Rows, TableDef, TableStats, privs};
 use kabi_env::Disk;
@@ -35,6 +35,11 @@ use std::sync::Arc;
 
 mod explain;
 mod order;
+mod window;
+mod with;
+mod write;
+
+pub(crate) use write::{Change, Read, write};
 
 pub(crate) use explain::explain;
 
@@ -193,6 +198,11 @@ enum Src {
     Derived(Box<QueryPlan>),
     /// Tabla de `information_schema`: sus filas ya están en la lectura.
     Catalog,
+    /// Expresión de un `WITH`: todas sus referencias comparten las filas.
+    Cte(Rc<with::CtePlan>),
+    /// Tabla de trabajo de una expresión recursiva: cambia en cada vuelta, así que
+    /// nada de lo que se lee de ella se guarda.
+    Work { work: with::Work, est: f64 },
 }
 
 /// Clave de un acceso: el valor con el que se compara una columna.
@@ -249,6 +259,13 @@ struct Scan {
     where_ok: bool,
     /// `FOR UPDATE`.
     lock: bool,
+    /// Cada fila lleva detrás su clave primaria: la quiere quien va a escribirla.
+    keyed: bool,
+    /// Alguna de sus condiciones busca por una clave (`sql_safe_updates`).
+    by_key: bool,
+    /// En un grupo de tablas: alguna condición del grupo la busca por una clave, quede
+    /// donde quede en el orden que se elija.
+    keyable: bool,
     /// Acceso elegido y lo que se espera de él.
     choice: Choice,
     exec: Exec,
@@ -353,6 +370,8 @@ struct SelectPlan {
     /// Claves de grupo y agregados; `None` si la consulta no agrega.
     agg: Option<(Vec<Compiled>, Vec<AggSpec>)>,
     having: Option<Compiled>,
+    /// Funciones de ventana: cada una añade una columna a la fila.
+    windows: Vec<window::WinPlan>,
     items: Vec<Compiled>,
     distinct: bool,
     keys: Vec<(Key, bool)>,
@@ -361,7 +380,8 @@ struct SelectPlan {
 #[derive(Debug)]
 enum Body {
     Select(Box<SelectPlan>),
-    Union {
+    Set {
+        op: SetOp,
         left: Box<QueryPlan>,
         right: Box<QueryPlan>,
         all: bool,
@@ -398,6 +418,37 @@ struct Q<'a, 'c, D> {
     /// Más de cero dentro del lado que un `JOIN` externo rellena con `NULL`.
     null_side: u32,
     next_id: u32,
+    /// Expresiones de los `WITH` a la vista: la última definida gana.
+    ctes: Vec<with::CteDef>,
+    /// Tablas derivadas, subconsultas y expresiones dentro de las que se planifica.
+    nested: u32,
+    /// Las funciones de ventana que se van viendo, mientras se resuelve una parte de
+    /// la consulta que las admite; `None` en las demás.
+    windows: RefCell<Option<window::Scope>>,
+    /// En un `UPDATE` o un `DELETE`, las tablas de su `FROM`: cada una da también la
+    /// clave primaria de sus filas.
+    writable: Option<Vec<write::Writable>>,
+}
+
+impl<'a, 'c, D: Disk> Q<'a, 'c, D> {
+    /// Estado para planificar y ejecutar una sentencia. `strict`: las conversiones que
+    /// pierden algo son errores, como en las sentencias que escriben.
+    fn new(db: &'a mut Database<D>, cx: &'a Cx<'c>, txn: TxnId, strict: bool) -> Self {
+        Q {
+            db,
+            cx,
+            txn,
+            ev: cx.eval(strict),
+            frames: Vec::new(),
+            block: 0,
+            null_side: 0,
+            next_id: 0,
+            ctes: Vec::new(),
+            nested: 0,
+            windows: RefCell::new(None),
+            writable: None,
+        }
+    }
 }
 
 /// Cuenta de un `LIMIT`: un entero no negativo.
@@ -451,6 +502,48 @@ fn classes(keys: &[Row], tys: &[Ty]) -> (Vec<usize>, usize) {
         }
     }
     (class, n)
+}
+
+/// Qué filas quedan de una operación entre dos consultas. `class` es la clase de cada
+/// fila (dos iguales tienen la misma, y un `NULL` es igual a otro, como en `DISTINCT`);
+/// las `nleft` primeras son las del lado izquierdo. Lo que queda sale en el orden en
+/// que estaba, y de la intersección y la diferencia solo quedan filas de la izquierda.
+///
+/// Con `ALL` cuentan las repeticiones: de una fila que está `l` veces a la izquierda y
+/// `r` a la derecha, la intersección deja `min(l, r)` y la diferencia `l - r`.
+fn set_keep(op: SetOp, all: bool, class: &[usize], n: usize, nleft: usize) -> Vec<bool> {
+    // Veces que cada clase está a la derecha.
+    let mut right = vec![0usize; n];
+    for c in &class[nleft..] {
+        right[*c] += 1;
+    }
+    let mut seen = vec![false; n];
+    class
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let first = !std::mem::replace(&mut seen[*c], true);
+            match (op, all) {
+                (SetOp::Union, true) => true,
+                (SetOp::Union, false) => first,
+                (_, _) if i >= nleft => false,
+                (SetOp::Intersect, false) => first && right[*c] > 0,
+                (SetOp::Except, false) => first && right[*c] == 0,
+                // Cada fila de la derecha empareja con una de la izquierda, por orden.
+                (SetOp::Intersect, true) => take(&mut right[*c]),
+                (SetOp::Except, true) => !take(&mut right[*c]),
+            }
+        })
+        .collect()
+}
+
+/// Gasta una de las `n` que quedan; `false` si no quedaba ninguna.
+fn take(n: &mut usize) -> bool {
+    if *n == 0 {
+        return false;
+    }
+    *n -= 1;
+    true
 }
 
 fn and(conds: &[PlainExpr]) -> Option<PlainExpr> {
@@ -654,6 +747,9 @@ impl<D: Disk> Q<'_, '_, D> {
             reach: 0,
             where_ok: self.null_side == 0,
             lock: false,
+            keyed: false,
+            by_key: false,
+            keyable: false,
             choice: Choice::default(),
             exec: Exec::Full,
             rows: RefCell::new(None),
@@ -767,6 +863,15 @@ impl<D: Disk> Q<'_, '_, D> {
                         };
                         col('a', j)
                     }
+                    Ext::Window { func, args, over } => {
+                        // Mientras se resuelve, dentro no puede ir otra.
+                        let Some(mut scope) = self.windows.borrow_mut().take() else {
+                            return Err(window::misplaced(func));
+                        };
+                        let r = self.lower_window(&mut scope, func, &args, &over, own, aggs);
+                        *self.windows.borrow_mut() = Some(scope);
+                        col('w', r?)
+                    }
                     Ext::Subquery(query) => sub(PSub::Scalar(query)),
                     Ext::Exists(query) => sub(PSub::Exists(query)),
                     Ext::InSubquery { e, query, negated } => {
@@ -821,7 +926,9 @@ impl<D: Disk> Q<'_, '_, D> {
             // La subconsulta ve esta fila como su entorno más cercano.
             self.frames.push(own.to_vec());
             let null_side = std::mem::take(&mut self.null_side);
+            self.nested += 1;
             let plan = self.plan_query(&query);
+            self.nested -= 1;
             self.null_side = null_side;
             self.frames.pop();
             let plan = plan?;
@@ -902,6 +1009,15 @@ impl<D: Disk> Q<'_, '_, D> {
     }
 
     fn scan(&mut self, name: &crate::ast::ObjectName, alias: &Option<String>) -> Run<Plan> {
+        // Una expresión de un `WITH` tapa a la tabla del mismo nombre.
+        if name.schema.is_none()
+            && let Some(i) = self
+                .ctes
+                .iter()
+                .rposition(|c| c.name().eq_ignore_ascii_case(&name.name))
+        {
+            return self.cte_ref(i, alias);
+        }
         if self
             .cx
             .schema_of(&name.schema)?
@@ -942,7 +1058,37 @@ impl<D: Disk> Q<'_, '_, D> {
                 origin: Some(Rc::new(origin)),
             });
         }
-        Ok(self.source(Src::Table { d, stats }, label, scope.cols, fields))
+        // En una sentencia que escribe, la fila lleva detrás su clave primaria. La
+        // columna no tiene nombre: no se ve en `*` ni se puede nombrar.
+        let keyed = self.nested == 0 && self.writable.is_some();
+        if keyed {
+            let pk = self.id();
+            let ids = fields.iter().map(|f| f.id).collect();
+            fields.push(Field {
+                id: pk,
+                schema: None,
+                table: Some(label.clone()),
+                name: None,
+                ty: ColumnType::VarBinary { len: u16::MAX },
+                hidden: true,
+                origin: None,
+            });
+            self.writable
+                .as_mut()
+                .expect("comprobado")
+                .push(write::Writable {
+                    d: d.clone(),
+                    schema: schema.clone(),
+                    label: label.clone(),
+                    ids,
+                    pk,
+                });
+        }
+        let mut plan = self.source(Src::Table { d, stats }, label, scope.cols, fields);
+        if let Node::Scan(s) = &mut plan.node {
+            s.keyed = keyed;
+        }
+        Ok(plan)
     }
 
     /// Añade a `r` una condición sobre sus filas, ya en su contexto: a la lectura de la
@@ -973,7 +1119,9 @@ impl<D: Disk> Q<'_, '_, D> {
                 let frames = std::mem::take(&mut self.frames);
                 let (block, null_side) = (self.block, std::mem::take(&mut self.null_side));
                 self.block = 0;
+                self.nested += 1;
                 let plan = self.plan_query(query);
+                self.nested -= 1;
                 self.frames = frames;
                 self.block = block;
                 self.null_side = null_side;
@@ -1146,7 +1294,9 @@ impl<D: Disk> Q<'_, '_, D> {
         lock: Option<Lock>,
     ) -> Run<(SelectPlan, Vec<ResultColumn>)> {
         let block = std::mem::replace(&mut self.block, self.frames.len());
+        let windows = self.windows.take();
         let r = self.plan_select_in(sel, order_by, lock);
+        *self.windows.borrow_mut() = windows;
         self.block = block;
         r
     }
@@ -1253,10 +1403,18 @@ impl<D: Disk> Q<'_, '_, D> {
                 .position(|(_, a, _)| a.is_some_and(|a| a.eq_ignore_ascii_case(c)))
         };
         let unknown = |q: &Self, c: &str| matches!(q.resolve(&own, None, None, c), Err(super::Failure::Error(e)) if e.code == 1054);
+        self.check_windows(&sel.windows, &own)?;
+        // Las funciones de ventana solo van en la lista de selección y en el ORDER BY.
+        let scope = |list| window::Scope {
+            named: sel.windows.clone(),
+            list,
+        };
+        *self.windows.borrow_mut() = Some(scope(Vec::new()));
         let mut pend_items = Vec::with_capacity(items.len());
         for (_, _, src) in &items {
             pend_items.push(item_expr(self, src, Some(&aggs))?);
         }
+        let wins = self.windows.take().map_or_else(Vec::new, |s| s.list);
         // Un elemento que es una columna de una tabla, tal cual, dice de cuál.
         let origins: Vec<Option<Origin>> = pend_items
             .iter()
@@ -1287,6 +1445,7 @@ impl<D: Disk> Q<'_, '_, D> {
             Out(usize),
             Expr(Pending),
         }
+        *self.windows.borrow_mut() = Some(scope(wins));
         let mut pend_keys = Vec::with_capacity(order_by.len());
         for o in order_by {
             let k = match &o.expr {
@@ -1312,6 +1471,7 @@ impl<D: Disk> Q<'_, '_, D> {
             };
             pend_keys.push((k, o.desc));
         }
+        let mut wins = self.windows.take().map_or_else(Vec::new, |s| s.list);
         let grouped = !sel.group_by.is_empty() || !aggs.borrow().is_empty();
         if sel.having.is_some() && !grouped {
             return Err(pending("HAVING sin GROUP BY ni agregados"));
@@ -1382,7 +1542,7 @@ impl<D: Disk> Q<'_, '_, D> {
             }
             let mut specs = Vec::new();
             for a in aggs.borrow().iter() {
-                let (spec, ty) = self.agg_spec(a, &own)?;
+                let (spec, ty) = self.agg_spec(a, &own, 0)?;
                 let id = self.id();
                 post.push(Field {
                     id,
@@ -1396,6 +1556,10 @@ impl<D: Disk> Q<'_, '_, D> {
                 specs.push(spec);
             }
             agg = Some((keys, specs));
+            wins = wins
+                .into_iter()
+                .map(|w| w.into_post(&groups))
+                .collect::<Run<Vec<_>>>()?;
             let items = pend_items
                 .into_iter()
                 .map(|p| to_post(p, &groups))
@@ -1416,14 +1580,34 @@ impl<D: Disk> Q<'_, '_, D> {
             (items, having, keys)
         };
 
-        let mut out_items = Vec::with_capacity(pend_items.len());
-        for p in pend_items {
-            out_items.push(self.finish(p, &post, ngroups)?);
-        }
         let having = match having {
             None => None,
             Some(h) => Some(self.finish(h, &post, ngroups)?),
         };
+        // Cada función de ventana añade una columna a la fila, detrás de las demás.
+        let mut windows = Vec::with_capacity(wins.len());
+        let width = post.len();
+        let mut wide = post.clone();
+        for w in &wins {
+            let (plan, ty) = self.window_plan(w, &post, ngroups)?;
+            let id = self.id();
+            wide.push(Field {
+                id,
+                schema: None,
+                table: None,
+                name: None,
+                ty,
+                hidden: false,
+                origin: None,
+            });
+            windows.push(plan);
+        }
+        let post = wide;
+        let widen = |p: Pending| rename(p, &|k, i| (k == b'w').then(|| col('o', width + i)));
+        let mut out_items = Vec::with_capacity(pend_items.len());
+        for p in pend_items {
+            out_items.push(self.finish(widen(p), &post, ngroups)?);
+        }
         let mut keys = Vec::with_capacity(pend_keys.len());
         for (k, desc) in pend_keys {
             let k = match k {
@@ -1435,7 +1619,7 @@ impl<D: Disk> Q<'_, '_, D> {
                         "con DISTINCT, el ORDER BY solo puede usar la lista de selección",
                     ));
                 }
-                PKey::Expr(p) => Key::Expr(self.finish(p, &post, ngroups)?),
+                PKey::Expr(p) => Key::Expr(self.finish(widen(p), &post, ngroups)?),
             };
             keys.push((k, desc));
         }
@@ -1476,6 +1660,7 @@ impl<D: Disk> Q<'_, '_, D> {
                 filters,
                 agg,
                 having,
+                windows,
                 items: out_items,
                 distinct: sel.distinct,
                 keys,
@@ -1487,7 +1672,12 @@ impl<D: Disk> Q<'_, '_, D> {
     /// Agregado listo para ejecutar, con el tipo de su resultado. `SUM` de enteros o
     /// decimales es `DECIMAL`, y `AVG` añade cuatro decimales, como MySQL; con
     /// cualquier otro tipo son `DOUBLE`.
-    fn agg_spec(&mut self, a: &AggAst, own: &[Field]) -> Run<(AggSpec, ColumnType)> {
+    fn agg_spec(
+        &mut self,
+        a: &AggAst,
+        own: &[Field],
+        ngroups: usize,
+    ) -> Run<(AggSpec, ColumnType)> {
         let simple = |plain: PlainExpr| Pending {
             plain,
             subs: Vec::new(),
@@ -1500,7 +1690,7 @@ impl<D: Disk> Q<'_, '_, D> {
             };
             return Ok((spec, ColumnType::BigInt { unsigned: false }));
         };
-        let base = self.finish(simple(arg.clone()), own, 0)?;
+        let base = self.finish(simple(arg.clone()), own, ngroups)?;
         let ty = base.typed.ty();
         let decimal = |scale: u8| ColumnType::Decimal {
             precision: 65,
@@ -1520,7 +1710,7 @@ impl<D: Disk> Q<'_, '_, D> {
                 match scale {
                     Some(s) => {
                         let cast = PlainExpr::Cast(Box::new(arg.clone()), CastType::Decimal(65, s));
-                        let c = self.finish(simple(cast), own, 0)?;
+                        let c = self.finish(simple(cast), own, ngroups)?;
                         if avg {
                             (AggOut::AvgDecimal, c, decimal((s + 4).min(30)))
                         } else {
@@ -1533,7 +1723,7 @@ impl<D: Disk> Q<'_, '_, D> {
                             Box::new(arg.clone()),
                             Box::new(PlainExpr::Lit(Lit::Double(0.0))),
                         );
-                        let c = self.finish(simple(sum), own, 0)?;
+                        let c = self.finish(simple(sum), own, ngroups)?;
                         let out = if avg {
                             AggOut::AvgDouble
                         } else {
@@ -1559,14 +1749,22 @@ impl<D: Disk> Q<'_, '_, D> {
                 Ok(select_plan(plan, columns))
             }
             SetExpr::Query(q) => self.plan_query(q),
-            SetExpr::Union { left, right, all } => {
+            SetExpr::Set {
+                op,
+                left,
+                right,
+                all,
+            } => {
                 let l = self.plan_set(left)?;
                 let r = self.plan_set(right)?;
                 if l.columns.len() != r.columns.len() {
                     // `ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT`.
                     return Err(fail(
                         1222,
-                        "las consultas de un UNION tienen distinto número de columnas",
+                        format!(
+                            "las consultas de un {} tienen distinto número de columnas",
+                            op.name()
+                        ),
                     ));
                 }
                 let mut unify = Vec::with_capacity(l.columns.len());
@@ -1591,8 +1789,16 @@ impl<D: Disk> Q<'_, '_, D> {
                 }
                 let reach = l.reach.max(r.reach);
                 let (l_est, r_est, l_cost, r_cost) = (l.est, r.est, l.cost, r.cost);
+                // De una intersección o una diferencia no salen más filas que de su
+                // lado izquierdo.
+                let est = match op {
+                    SetOp::Union => l_est + r_est,
+                    SetOp::Intersect => l_est.min(r_est),
+                    SetOp::Except => l_est,
+                };
                 Ok(QueryPlan {
-                    body: Body::Union {
+                    body: Body::Set {
+                        op: *op,
                         left: Box::new(l),
                         right: Box::new(r),
                         all: *all,
@@ -1602,7 +1808,7 @@ impl<D: Disk> Q<'_, '_, D> {
                     order: Vec::new(),
                     limit: None,
                     reach,
-                    est: l_est + r_est,
+                    est,
                     cost: l_cost + r_cost + (l_est + r_est) * access::CPU,
                     stat: Cell::new((0, 0)),
                 })
@@ -1611,6 +1817,14 @@ impl<D: Disk> Q<'_, '_, D> {
     }
 
     fn plan_query(&mut self, query: &Query) -> Run<QueryPlan> {
+        match &query.with {
+            Some(with) => self.plan_with(with, query),
+            None => self.plan_body(query),
+        }
+    }
+
+    /// La consulta sin su `WITH`.
+    fn plan_body(&mut self, query: &Query) -> Run<QueryPlan> {
         let limit = query
             .limit
             .as_ref()
@@ -1667,6 +1881,7 @@ fn select_plan(plan: SelectPlan, columns: Vec<ResultColumn>) -> QueryPlan {
             .for_each(&mut see);
     }
     plan.having.iter().for_each(&mut see);
+    plan.windows.iter().for_each(|w| w.each(&mut see));
     plan.items.iter().for_each(&mut see);
     for (k, _) in &plan.keys {
         if let Key::Expr(c) = k {
@@ -1738,7 +1953,8 @@ fn seal(p: &mut Plan, loops: f64) -> Run<()> {
             s.seal(loops)?;
             let inner = match &s.src {
                 Src::Derived(plan) => plan.cost,
-                Src::Table { .. } | Src::Catalog => 0.0,
+                Src::Cte(c) => c.cost,
+                Src::Table { .. } | Src::Catalog | Src::Work { .. } => 0.0,
             };
             (s.choice.out, inner + s.choice.total(loops))
         }
@@ -1825,6 +2041,20 @@ impl Scan {
                 cols,
                 cached: true,
             },
+            Src::Cte(c) => Source {
+                d: None,
+                stats: None,
+                rows: c.est.max(1.0),
+                cols,
+                cached: false,
+            },
+            Src::Work { est, .. } => Source {
+                d: None,
+                stats: None,
+                rows: est.max(1.0),
+                cols,
+                cached: false,
+            },
         }
     }
 
@@ -1865,6 +2095,7 @@ impl Scan {
                 other *= access::default_sel(c);
             }
         }
+        self.by_key = self.keyable || access::keyed(&self.source(&cols), &sargs);
         let choice = access::choose(&self.source(&cols), &sargs, other, loops);
         let key = |i: usize| -> Run<Seek> {
             let s = &sargs[i];
@@ -1915,7 +2146,9 @@ impl Scan {
     /// Su tabla hash sobre las columnas de `keys`, construida la primera vez. `None` si
     /// algún valor no cabe en el tipo de su columna: entonces decide el filtro.
     fn table(&self, rows: &Rows, keys: &[Seek]) -> Option<Rc<HashTable>> {
-        if let Some(t) = self.hash.borrow().as_ref() {
+        // La tabla de trabajo cambia en cada vuelta: su tabla hash no se guarda.
+        let fixed = !matches!(self.src, Src::Work { .. });
+        if fixed && let Some(t) = self.hash.borrow().as_ref() {
             return t.clone();
         }
         let build = || {
@@ -1936,7 +2169,9 @@ impl Scan {
             Some(Rc::new(t))
         };
         let t = build();
-        *self.hash.borrow_mut() = Some(t.clone());
+        if fixed {
+            *self.hash.borrow_mut() = Some(t.clone());
+        }
         t
     }
 }
@@ -2018,7 +2253,15 @@ fn push_where(from: &mut Plan, p: Pending) -> Run<Option<Pending>> {
 fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<Row>> {
     // Todas sus filas: se leen una vez y después se recorren en memoria.
     let all = |q: &mut Q<'_, '_, D>| -> Run<Rc<Rows>> {
+        if let Src::Work { work, .. } = &s.src {
+            return Ok(work.borrow().clone());
+        }
         if let Some(rows) = s.rows.borrow().clone() {
+            return Ok(rows);
+        }
+        if let Src::Cte(c) = &s.src {
+            let rows = with::rows(q, c)?;
+            *s.rows.borrow_mut() = Some(rows.clone());
             return Ok(rows);
         }
         let rows: Rows = match &s.src {
@@ -2032,6 +2275,7 @@ fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<
                 .map(|r| (Vec::new(), r))
                 .collect(),
             Src::Catalog => unreachable!("sus filas se cargan al planificar"),
+            Src::Cte(_) | Src::Work { .. } => unreachable!("se leen arriba"),
         };
         let rows = Rc::new(rows);
         *s.rows.borrow_mut() = Some(rows.clone());
@@ -2116,13 +2360,19 @@ fn scan_rows<D: Disk>(q: &mut Q<'_, '_, D>, s: &Scan, env: &[Value]) -> Run<Vec<
             out.push(row.clone());
             return Ok(());
         };
-        if !s.lock {
-            out.push(row.clone());
+        let mut row = if !s.lock {
+            row.clone()
         } else if let Some(row) = q.db.get_for_update(q.txn, d, pk)?
             && passes(q, &row)?
         {
-            out.push(row);
+            row
+        } else {
+            return Ok(());
+        };
+        if s.keyed {
+            row.push(Value::Bytes(pk.clone()));
         }
+        out.push(row);
         Ok(())
     };
     match pick {
@@ -2224,60 +2474,104 @@ fn aggregate<D: Disk>(
         vals.sort_by(|x, y| kabi_expr::order(x, y, ty));
         vals.dedup_by(|x, y| kabi_expr::order(x, y, ty).is_eq());
     }
-    let overflow = || fail(1690, "el resultado de un agregado no cabe en DECIMAL");
-    let decimal_sum = |vals: &[Value]| -> Run<Option<Decimal>> {
-        let mut sum: Option<Decimal> = None;
-        for v in vals {
-            let Value::Decimal(d) = v else { continue };
-            sum = Some(match sum {
-                None => d.clone(),
-                Some(s) => s.add(d).ok_or_else(overflow)?,
-            });
+    let mut acc = Acc::new(a);
+    for v in &vals {
+        acc.add(v)?;
+    }
+    acc.value()
+}
+
+/// Acumulador de un agregado: recibe valores, de uno en uno, y da el resultado de los
+/// que lleva. Los `NULL` no cuentan.
+struct Acc<'a> {
+    out: &'a AggOut,
+    ty: Ty,
+    /// Valores que no son `NULL`.
+    n: usize,
+    decimal: Option<Decimal>,
+    double: Option<f64>,
+    /// El menor o el mayor.
+    best: Option<Value>,
+}
+
+impl<'a> Acc<'a> {
+    fn new(a: &'a AggSpec) -> Acc<'a> {
+        Acc {
+            out: &a.out,
+            ty: a.arg.as_ref().map_or(Ty::Int, |c| c.typed.ty()),
+            n: 0,
+            decimal: None,
+            double: None,
+            best: None,
         }
-        Ok(sum)
-    };
-    let double_sum = |vals: &[Value]| -> Option<f64> {
-        let mut it = vals.iter().filter_map(|v| match v {
-            Value::Double(x) => Some(*x),
-            _ => None,
-        });
-        let first = it.next()?;
-        Some(it.fold(first, |a, b| a + b))
-    };
-    let n = vals.len();
-    Ok(match a.out {
-        AggOut::Count => Value::Int(n as i64),
-        AggOut::SumDecimal => decimal_sum(&vals)?.map_or(Value::Null, Value::Decimal),
-        AggOut::AvgDecimal => match decimal_sum(&vals)? {
-            None => Value::Null,
-            Some(s) => Value::Decimal(
-                s.div(&Decimal::from_i128(n as i128), 4)
-                    .ok_or_else(overflow)?,
-            ),
-        },
-        AggOut::SumDouble | AggOut::AvgDouble => match double_sum(&vals) {
-            None => Value::Null,
-            Some(s) => {
-                let x = if matches!(a.out, AggOut::AvgDouble) {
-                    s / n as f64
-                } else {
-                    s
-                };
-                if !x.is_finite() {
-                    return Err(fail(1690, "el resultado de un agregado no cabe en DOUBLE"));
-                }
-                Value::Double(x)
+    }
+
+    fn overflow() -> super::Failure {
+        fail(1690, "el resultado de un agregado no cabe en DECIMAL")
+    }
+
+    fn add(&mut self, v: &Value) -> Run<()> {
+        if *v == Value::Null {
+            return Ok(());
+        }
+        self.n += 1;
+        match (self.out, v) {
+            (AggOut::SumDecimal | AggOut::AvgDecimal, Value::Decimal(d)) => {
+                self.decimal = Some(match self.decimal.take() {
+                    None => d.clone(),
+                    Some(s) => s.add(d).ok_or_else(Self::overflow)?,
+                });
             }
-        },
-        AggOut::Min => vals
-            .into_iter()
-            .min_by(|x, y| kabi_expr::order(x, y, ty))
-            .unwrap_or(Value::Null),
-        AggOut::Max => vals
-            .into_iter()
-            .max_by(|x, y| kabi_expr::order(x, y, ty))
-            .unwrap_or(Value::Null),
-    })
+            (AggOut::SumDouble | AggOut::AvgDouble, Value::Double(x)) => {
+                self.double = Some(self.double.map_or(*x, |s| s + x));
+            }
+            // A igualdad, el menor es el primero que llegó y el mayor, el último.
+            (AggOut::Min, v) => {
+                let less = |b: &Value| kabi_expr::order(v, b, self.ty).is_lt();
+                if self.best.as_ref().is_none_or(less) {
+                    self.best = Some(v.clone());
+                }
+            }
+            (AggOut::Max, v) => {
+                let more = |b: &Value| kabi_expr::order(v, b, self.ty).is_ge();
+                if self.best.as_ref().is_none_or(more) {
+                    self.best = Some(v.clone());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn value(&self) -> Run<Value> {
+        let n = self.n;
+        Ok(match self.out {
+            AggOut::Count => Value::Int(n as i64),
+            AggOut::SumDecimal => self.decimal.clone().map_or(Value::Null, Value::Decimal),
+            AggOut::AvgDecimal => match &self.decimal {
+                None => Value::Null,
+                Some(s) => Value::Decimal(
+                    s.div(&Decimal::from_i128(n as i128), 4)
+                        .ok_or_else(Self::overflow)?,
+                ),
+            },
+            AggOut::SumDouble | AggOut::AvgDouble => match self.double {
+                None => Value::Null,
+                Some(s) => {
+                    let x = if matches!(self.out, AggOut::AvgDouble) {
+                        s / n as f64
+                    } else {
+                        s
+                    };
+                    if !x.is_finite() {
+                        return Err(fail(1690, "el resultado de un agregado no cabe en DOUBLE"));
+                    }
+                    Value::Double(x)
+                }
+            },
+            AggOut::Min | AggOut::Max => self.best.clone().unwrap_or(Value::Null),
+        })
+    }
 }
 
 fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> Run<Vec<Row>> {
@@ -2336,6 +2630,9 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
         }
         rows = kept;
     }
+    if !p.windows.is_empty() {
+        window::apply(q, &p.windows, &mut rows, env)?;
+    }
     // Lista de selección y claves de orden.
     let mut out: Vec<(Row, Row)> = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -2387,13 +2684,15 @@ fn run_select<D: Disk>(q: &mut Q<'_, '_, D>, p: &SelectPlan, env: &[Value]) -> R
 fn run_query<D: Disk>(q: &mut Q<'_, '_, D>, p: &QueryPlan, env: &[Value]) -> Run<Vec<Row>> {
     let mut rows = match &p.body {
         Body::Select(s) => run_select(q, s, env)?,
-        Body::Union {
+        Body::Set {
+            op,
             left,
             right,
             all,
             unify,
         } => {
             let mut rows = Vec::new();
+            let mut nleft = 0;
             for (side, plan) in [left, right].into_iter().enumerate() {
                 for row in run_query(q, plan, env)? {
                     let mut out = Vec::with_capacity(row.len());
@@ -2408,17 +2707,20 @@ fn run_query<D: Disk>(q: &mut Q<'_, '_, D>, p: &QueryPlan, env: &[Value]) -> Run
                     }
                     rows.push(out);
                 }
+                if side == 0 {
+                    nleft = rows.len();
+                }
             }
-            if !*all {
-                let tys: Vec<Ty> = unify.iter().map(Typed::ty).collect();
-                let (class, _) = classes(&rows, &tys);
-                let mut seen = std::collections::BTreeSet::new();
-                let mut i = 0;
-                rows.retain(|_| {
-                    i += 1;
-                    seen.insert(class[i - 1])
-                });
-            }
+            // Comparar las filas de los dos lados también es trabajo.
+            q.cx.tick(q.db, rows.len())?;
+            let tys: Vec<Ty> = unify.iter().map(Typed::ty).collect();
+            let (class, n) = classes(&rows, &tys);
+            let keep = set_keep(*op, *all, &class, n, nleft);
+            let mut i = 0;
+            rows.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
             rows
         }
     };
@@ -2454,16 +2756,7 @@ pub(crate) fn query<D: Disk>(
     query: &Query,
 ) -> Run<Table> {
     let (out, ev) = {
-        let mut q = Q {
-            db,
-            cx: &*cx,
-            txn,
-            ev: cx.eval(false),
-            frames: Vec::new(),
-            block: 0,
-            null_side: 0,
-            next_id: 0,
-        };
+        let mut q = Q::new(db, &*cx, txn, false);
         let plan = q.plan_query(query)?;
         let rows = run_query(&mut q, &plan, &[])?;
         ((plan.columns, rows), q.ev)

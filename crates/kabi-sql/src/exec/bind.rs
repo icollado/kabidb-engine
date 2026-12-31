@@ -143,6 +143,11 @@ pub(crate) fn lower(cx: &Cx<'_>, e: &Expr, scope: Option<&Scope>) -> Run<PlainEx
                     )),
                 },
                 Ext::Agg { .. } => Err(pending("los agregados aquí")),
+                // `ER_WINDOW_INVALID_WINDOW_FUNC_USE`.
+                Ext::Window { func, .. } => Err(fail(
+                    3593,
+                    format!("la función de ventana {} no puede ir aquí", func.name()),
+                )),
                 _ => Err(pending("las subconsultas aquí")),
             }
         },

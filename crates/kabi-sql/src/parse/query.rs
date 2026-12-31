@@ -5,8 +5,8 @@ use super::{
     object_name, string, unsupported, word,
 };
 use crate::ast::{
-    Expr, Ext, JoinKind, JoinOn, Limit, Lock, LockWait, ObjectName, OrderItem, Query, Select,
-    SelectItem, SetExpr, TableRef,
+    Bound, Cte, Expr, Ext, Frame, JoinKind, JoinOn, Limit, Lock, LockWait, NamedWindow, ObjectName,
+    OrderItem, Over, Query, Select, SelectItem, SetExpr, SetOp, TableRef, WindowSpec, With,
 };
 use kabi_expr::{Lit, Tok};
 
@@ -20,7 +20,7 @@ pub(crate) fn starts_query(p: &P, from: usize) -> bool {
             return false;
         }
     }
-    matches!(p.peek_at(i), Tok::Word(w) if w.eq_ignore_ascii_case("SELECT"))
+    matches!(p.peek_at(i), Tok::Word(w) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
 }
 
 fn nest(p: &mut P) -> Res<()> {
@@ -47,6 +47,10 @@ pub(crate) fn subquery(p: &mut P) -> Res<Query> {
 
 /// Consulta completa.
 pub(crate) fn query(p: &mut P) -> Res<Query> {
+    let with = with(p)?;
+    if with.is_some() && (p.is_kw("UPDATE") || p.is_kw("DELETE")) {
+        return Err(unsupported(p, "WITH delante de UPDATE o DELETE"));
+    }
     let body = set_expr(p)?;
     let order_by = order_by(p)?;
     let limit = limit(p)?;
@@ -54,8 +58,9 @@ pub(crate) fn query(p: &mut P) -> Res<Query> {
     if p.is_kw("INTO") {
         return Err(unsupported(p, "SELECT ... INTO"));
     }
-    // Una consulta entre paréntesis sin nada detrás es ella misma.
-    if order_by.is_empty()
+    // Una consulta entre paréntesis sin nada delante ni detrás es ella misma.
+    if with.is_none()
+        && order_by.is_empty()
         && limit.is_none()
         && lock.is_none()
         && let SetExpr::Query(q) = body
@@ -63,6 +68,7 @@ pub(crate) fn query(p: &mut P) -> Res<Query> {
         return Ok(*q);
     }
     Ok(Query {
+        with,
         body,
         order_by,
         limit,
@@ -70,32 +76,82 @@ pub(crate) fn query(p: &mut P) -> Res<Query> {
     })
 }
 
-fn set_expr(p: &mut P) -> Res<SetExpr> {
-    let mut left = set_term(p)?;
-    let mut terms = 1;
+/// `WITH [RECURSIVE] nombre [(columnas)] AS (consulta), ...`, si lo hay.
+fn with(p: &mut P) -> Res<Option<With>> {
+    if !p.eat_kw("WITH") {
+        return Ok(None);
+    }
+    let recursive = p.eat_kw("RECURSIVE");
+    let mut ctes: Vec<Cte> = Vec::new();
     loop {
-        if p.is_kw("INTERSECT") || p.is_kw("EXCEPT") {
-            return Err(unsupported(p, "INTERSECT y EXCEPT"));
-        }
-        if !p.eat_kw("UNION") {
-            return Ok(left);
-        }
-        terms += 1;
-        if terms > MAX_UNION {
+        if ctes.len() == MAX_TABLES {
             return Err(coded(
                 p,
-                1235,
-                format!("más de {MAX_UNION} consultas unidas"),
+                1116,
+                format!("demasiadas expresiones: un WITH admite {MAX_TABLES}"),
             ));
         }
-        let all = if p.eat_kw("ALL") {
-            true
+        let name = name(p)?;
+        if ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+            // `ER_NONUNIQ_TABLE`.
+            return Err(coded(
+                p,
+                1066,
+                format!("el WITH tiene dos expresiones con el nombre '{name}'"),
+            ));
+        }
+        let columns = if p.is_op("(") {
+            name_list(p)?
         } else {
-            p.eat_kw("DISTINCT");
-            false
+            Vec::new()
         };
-        let right = set_term(p)?;
-        left = SetExpr::Union {
+        p.expect_kw("AS")?;
+        p.expect_op("(")?;
+        let query = Box::new(subquery(p)?);
+        ctes.push(Cte {
+            name,
+            columns,
+            query,
+        });
+        if !p.eat_op(",") {
+            return Ok(Some(With { recursive, ctes }));
+        }
+    }
+}
+
+/// `ALL` o `DISTINCT` tras una operación entre consultas; cuenta un término más.
+fn set_all(p: &mut P, terms: &mut usize) -> Res<bool> {
+    *terms += 1;
+    if *terms > MAX_UNION {
+        return Err(coded(
+            p,
+            1235,
+            format!("más de {MAX_UNION} consultas unidas"),
+        ));
+    }
+    if p.eat_kw("ALL") {
+        return Ok(true);
+    }
+    p.eat_kw("DISTINCT");
+    Ok(false)
+}
+
+/// `UNION` y `EXCEPT`, de izquierda a derecha, entre términos de `INTERSECT`.
+fn set_expr(p: &mut P) -> Res<SetExpr> {
+    let mut terms = 1;
+    let mut left = intersections(p, &mut terms)?;
+    loop {
+        let op = if p.eat_kw("UNION") {
+            SetOp::Union
+        } else if p.eat_kw("EXCEPT") {
+            SetOp::Except
+        } else {
+            return Ok(left);
+        };
+        let all = set_all(p, &mut terms)?;
+        let right = intersections(p, &mut terms)?;
+        left = SetExpr::Set {
+            op,
             left: Box::new(left),
             right: Box::new(right),
             all,
@@ -103,16 +159,36 @@ fn set_expr(p: &mut P) -> Res<SetExpr> {
     }
 }
 
+/// `INTERSECT` liga más fuerte que `UNION` y `EXCEPT`, como en el estándar y en MySQL.
+fn intersections(p: &mut P, terms: &mut usize) -> Res<SetExpr> {
+    let mut left = set_term(p)?;
+    while p.eat_kw("INTERSECT") {
+        let all = set_all(p, terms)?;
+        let right = set_term(p)?;
+        left = SetExpr::Set {
+            op: SetOp::Intersect,
+            left: Box::new(left),
+            right: Box::new(right),
+            all,
+        };
+    }
+    Ok(left)
+}
+
 fn set_term(p: &mut P) -> Res<SetExpr> {
     if p.eat_op("(") {
         let q = subquery(p)?;
         return Ok(
-            if q.order_by.is_empty() && q.limit.is_none() && q.lock.is_none() {
+            if q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.lock.is_none() {
                 q.body
             } else {
                 SetExpr::Query(Box::new(q))
             },
         );
+    }
+    if p.is_kw("WITH") {
+        // Un `WITH` en medio de una unión solo vale entre paréntesis.
+        return Err(p.syntax("un WITH va al principio de la consulta o entre paréntesis"));
     }
     if !p.is_kw("SELECT") {
         return Err(p.syntax("se esperaba SELECT"));
@@ -178,8 +254,33 @@ fn select(p: &mut P) -> Res<Select> {
     } else {
         None
     };
-    if p.is_kw("WINDOW") {
-        return Err(unsupported(p, "WINDOW"));
+    let mut windows: Vec<NamedWindow> = Vec::new();
+    if p.eat_kw("WINDOW") {
+        loop {
+            if windows.len() == MAX_TABLES {
+                return Err(coded(
+                    p,
+                    1235,
+                    format!("más de {MAX_TABLES} ventanas con nombre"),
+                ));
+            }
+            let name = name(p)?;
+            if windows.iter().any(|w| w.name.eq_ignore_ascii_case(&name)) {
+                // `ER_WINDOW_DUPLICATE_NAME`.
+                return Err(coded(
+                    p,
+                    3591,
+                    format!("hay dos ventanas con el nombre '{name}'"),
+                ));
+            }
+            p.expect_kw("AS")?;
+            p.expect_op("(")?;
+            let (spec, _) = window_spec(p)?;
+            windows.push(NamedWindow { name, spec });
+            if !p.eat_op(",") {
+                break;
+            }
+        }
     }
     Ok(Select {
         distinct,
@@ -188,7 +289,122 @@ fn select(p: &mut P) -> Res<Select> {
         filter,
         group_by,
         having,
+        windows,
     })
+}
+
+/// `OVER nombre` u `OVER (...)`, con el cursor en `OVER`. Da también la profundidad de
+/// sus expresiones.
+pub(crate) fn over(p: &mut P) -> Res<(Over, usize)> {
+    p.expect_kw("OVER")?;
+    if p.eat_op("(") {
+        let (spec, depth) = window_spec(p)?;
+        return Ok((Over::Spec(Box::new(spec)), depth));
+    }
+    Ok((Over::Named(name(p)?), 0))
+}
+
+/// `[base] [PARTITION BY ...] [ORDER BY ...] [marco])`, con el cursor tras el
+/// paréntesis que abre; consume el que cierra.
+fn window_spec(p: &mut P) -> Res<(WindowSpec, usize)> {
+    let mut depth = 0;
+    let base = match p.peek() {
+        Tok::Quoted(_) => Some(name(p)?),
+        Tok::Word(w)
+            if !["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"]
+                .contains(&w.to_ascii_uppercase().as_str()) =>
+        {
+            Some(name(p)?)
+        }
+        _ => None,
+    };
+    let mut partition_by = Vec::new();
+    if eat_kws(p, &["PARTITION", "BY"]) {
+        loop {
+            let (e, d) = p.expr()?;
+            depth = depth.max(d);
+            partition_by.push(e);
+            if !p.eat_op(",") {
+                break;
+            }
+        }
+    }
+    let mut order_by = Vec::new();
+    if eat_kws(p, &["ORDER", "BY"]) {
+        loop {
+            let (expr, d) = p.expr()?;
+            depth = depth.max(d);
+            let desc = if p.eat_kw("DESC") {
+                true
+            } else {
+                p.eat_kw("ASC");
+                false
+            };
+            order_by.push(OrderItem { expr, desc });
+            if !p.eat_op(",") {
+                break;
+            }
+        }
+    }
+    if p.is_kw("GROUPS") {
+        return Err(unsupported(p, "los marcos GROUPS"));
+    }
+    let frame = if p.is_kw("ROWS") || p.is_kw("RANGE") {
+        let rows = p.eat_kw("ROWS");
+        if !rows {
+            p.bump();
+        }
+        let (start, end) = if p.eat_kw("BETWEEN") {
+            let start = bound(p)?;
+            p.expect_kw("AND")?;
+            (start, bound(p)?)
+        } else {
+            (bound(p)?, Bound::CurrentRow)
+        };
+        if p.is_kw("EXCLUDE") {
+            return Err(unsupported(p, "EXCLUDE en un marco"));
+        }
+        Some(Frame { rows, start, end })
+    } else {
+        None
+    };
+    p.expect_op(")")?;
+    Ok((
+        WindowSpec {
+            base,
+            partition_by,
+            order_by,
+            frame,
+        },
+        depth,
+    ))
+}
+
+/// Límite de un marco.
+fn bound(p: &mut P) -> Res<Bound> {
+    if p.eat_kw("UNBOUNDED") {
+        if p.eat_kw("PRECEDING") {
+            return Ok(Bound::UnboundedPreceding);
+        }
+        p.expect_kw("FOLLOWING")?;
+        return Ok(Bound::UnboundedFollowing);
+    }
+    if p.eat_kw("CURRENT") {
+        p.expect_kw("ROW")?;
+        return Ok(Bound::CurrentRow);
+    }
+    if p.is_kw("INTERVAL") {
+        return Err(unsupported(p, "un intervalo en un marco"));
+    }
+    if matches!(p.peek(), Tok::Lit(Lit::Decimal(_) | Lit::Double(_))) {
+        return Err(unsupported(p, "un límite de marco que no es un entero"));
+    }
+    let n = limit_value(p)?;
+    if p.eat_kw("PRECEDING") {
+        return Ok(Bound::Preceding(n));
+    }
+    p.expect_kw("FOLLOWING")?;
+    Ok(Bound::Following(n))
 }
 
 fn select_item(p: &mut P) -> Res<SelectItem> {

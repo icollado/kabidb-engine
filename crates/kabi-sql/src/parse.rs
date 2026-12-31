@@ -12,7 +12,7 @@ mod ddl;
 mod dml;
 mod query;
 
-use crate::ast::{AggFunc, Expr, Ext, ObjectName, PlainExpr, Statement, VarScope};
+use crate::ast::{AggFunc, Expr, Ext, ObjectName, PlainExpr, Statement, VarScope, WinFunc};
 use kabi_expr::{Deep, Dialect, Lit, ParseError, ParseErrorKind, Parsed, Parser, Tok};
 use std::fmt;
 
@@ -194,25 +194,14 @@ const RESERVED: [&str; 96] = [
     "ZEROFILL",
 ];
 
-/// Agregados y funciones de ventana de MySQL que aún no existen aquí.
-const AGG_PENDING: [&str; 24] = [
+/// Agregados de MySQL que aún no existen aquí.
+const AGG_PENDING: [&str; 13] = [
     "BIT_AND",
     "BIT_OR",
     "BIT_XOR",
-    "CUME_DIST",
-    "DENSE_RANK",
-    "FIRST_VALUE",
     "GROUP_CONCAT",
     "JSON_ARRAYAGG",
     "JSON_OBJECTAGG",
-    "LAG",
-    "LAST_VALUE",
-    "LEAD",
-    "NTH_VALUE",
-    "NTILE",
-    "PERCENT_RANK",
-    "RANK",
-    "ROW_NUMBER",
     "STD",
     "STDDEV",
     "STDDEV_POP",
@@ -269,6 +258,9 @@ impl Dialect for Sql {
                 if let Some(func) = AggFunc::by_name(&up) {
                     return Some(aggregate(p, func));
                 }
+                if let Some(func) = WinFunc::by_name(&up) {
+                    return Some(window_call(p, func));
+                }
                 if AGG_PENDING.binary_search(&up.as_str()).is_ok() {
                     return Some(Err(unsupported(p, &up)));
                 }
@@ -295,7 +287,7 @@ impl Dialect for Sql {
         let pos = p.pos();
         // `IN ((SELECT 1), 2)` es una lista que empieza como una subconsulta entre
         // paréntesis: si no lo es, se vuelve atrás.
-        let direct = p.is_kw("SELECT");
+        let direct = p.is_kw("SELECT") || p.is_kw("WITH");
         let (mark, params) = (p.mark(), p.state.params);
         match query::subquery(p) {
             Ok(q) => kabi_expr::node(
@@ -401,13 +393,68 @@ fn aggregate(p: &mut P, func: AggFunc) -> Parsed<Ext> {
     };
     p.expect_op(")")?;
     if p.is_kw("OVER") {
-        return Err(unsupported(p, "las funciones de ventana (OVER)"));
+        if distinct {
+            return Err(unsupported(p, "DISTINCT en una función de ventana"));
+        }
+        let (over, d) = query::over(p)?;
+        return kabi_expr::node(
+            Expr::Ext(Ext::Window {
+                func: WinFunc::Agg(func),
+                args: arg.into_iter().map(|a| *a).collect(),
+                over: Box::new(over),
+            }),
+            depth.max(d) + 1,
+            pos,
+        );
     }
     kabi_expr::node(
         Expr::Ext(Ext::Agg {
             func,
             distinct,
             arg,
+        }),
+        depth + 1,
+        pos,
+    )
+}
+
+/// `ROW_NUMBER() OVER (...)`, `LAG(x, 1) OVER w`...: las funciones que solo existen
+/// con una ventana.
+fn window_call(p: &mut P, func: WinFunc) -> Parsed<Ext> {
+    let pos = p.pos();
+    p.bump();
+    p.expect_op("(")?;
+    let (args, mut depth) = p.args()?;
+    let (min, max) = func.arity();
+    if args.len() < min || args.len() > max {
+        // `ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT`.
+        return Err(coded(
+            p,
+            1582,
+            format!("número de argumentos incorrecto para {}", func.name()),
+        ));
+    }
+    if func == WinFunc::NthValue && p.eat_kw("FROM") && !p.eat_kw("FIRST") {
+        return Err(unsupported(p, "NTH_VALUE ... FROM LAST"));
+    }
+    if eat_kws(p, &["RESPECT", "NULLS"]) {
+        // Es lo que se hace siempre.
+    } else if are_kws(p, &["IGNORE", "NULLS"]) {
+        return Err(unsupported(p, "IGNORE NULLS"));
+    }
+    if !p.is_kw("OVER") {
+        return Err(p.syntax(&format!(
+            "{} necesita una ventana: se esperaba OVER",
+            func.name()
+        )));
+    }
+    let (over, d) = query::over(p)?;
+    depth = depth.max(d);
+    kabi_expr::node(
+        Expr::Ext(Ext::Window {
+            func,
+            args,
+            over: Box::new(over),
         }),
         depth + 1,
         pos,
@@ -661,7 +708,7 @@ fn statement(p: &mut P) -> Res<Statement> {
         return Err(p.syntax("se esperaba una sentencia"));
     };
     match w.as_str() {
-        "SELECT" => Ok(Statement::Select(query::query(p)?)),
+        "SELECT" | "WITH" => Ok(Statement::Select(query::query(p)?)),
         "INSERT" | "REPLACE" => dml::insert(p),
         "UPDATE" => dml::update(p),
         "DELETE" => dml::delete(p),
@@ -736,7 +783,6 @@ fn statement(p: &mut P) -> Res<Statement> {
                 _ => Err(unsupported(p, "KILL con una expresión")),
             }
         }
-        "WITH" => Err(unsupported(p, "WITH (expresiones de tabla comunes)")),
         "CALL" | "TRUNCATE" | "RENAME" | "OPTIMIZE" | "LOAD" | "HANDLER" | "DO" | "TABLE"
         | "VALUES" | "FLUSH" | "RESET" | "CHECK" | "REPAIR" | "XA" | "INSTALL" | "UNINSTALL" => {
             Err(unsupported(p, &format!("la sentencia {w}")))

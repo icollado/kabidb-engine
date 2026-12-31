@@ -785,8 +785,6 @@ fn pending_execution_is_refused() {
         "set names utf8mb4 collate utf8mb4_0900_bin",
         "start transaction read only",
         "export schema app target 'mysql' to datasource d",
-        "update people set age = 1 where id in (select 1)",
-        "delete from people where exists (select 1)",
     ] {
         assert_eq!(t.err(sql), 1235, "{sql}");
     }

@@ -69,6 +69,146 @@ impl AggFunc {
     }
 }
 
+/// Función de ventana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinFunc {
+    /// `ROW_NUMBER()`: posición de la fila en su partición.
+    RowNumber,
+    /// `RANK()`: posición de la primera fila igual a ella, con huecos.
+    Rank,
+    /// `DENSE_RANK()`: lo mismo, sin huecos.
+    DenseRank,
+    /// `PERCENT_RANK()`: `(RANK() - 1) / (filas - 1)`.
+    PercentRank,
+    /// `CUME_DIST()`: parte de las filas que van antes o son iguales.
+    CumeDist,
+    /// `NTILE(n)`: en cuál de `n` grupos de igual tamaño cae la fila.
+    Ntile,
+    /// `LAG(e [, n [, por defecto]])`: `e` en la fila `n` puestos antes.
+    Lag,
+    /// `LEAD(e [, n [, por defecto]])`: `e` en la fila `n` puestos después.
+    Lead,
+    /// `FIRST_VALUE(e)`: `e` en la primera fila del marco.
+    FirstValue,
+    /// `LAST_VALUE(e)`: `e` en la última fila del marco.
+    LastValue,
+    /// `NTH_VALUE(e, n)`: `e` en la fila `n` del marco.
+    NthValue,
+    /// Un agregado sobre las filas del marco.
+    Agg(AggFunc),
+}
+
+impl WinFunc {
+    /// Nombre en SQL.
+    pub fn name(self) -> &'static str {
+        match self {
+            WinFunc::RowNumber => "ROW_NUMBER",
+            WinFunc::Rank => "RANK",
+            WinFunc::DenseRank => "DENSE_RANK",
+            WinFunc::PercentRank => "PERCENT_RANK",
+            WinFunc::CumeDist => "CUME_DIST",
+            WinFunc::Ntile => "NTILE",
+            WinFunc::Lag => "LAG",
+            WinFunc::Lead => "LEAD",
+            WinFunc::FirstValue => "FIRST_VALUE",
+            WinFunc::LastValue => "LAST_VALUE",
+            WinFunc::NthValue => "NTH_VALUE",
+            WinFunc::Agg(a) => a.name(),
+        }
+    }
+
+    /// Función que solo existe con `OVER`, por su nombre (en mayúsculas).
+    pub fn by_name(up: &str) -> Option<WinFunc> {
+        Some(match up {
+            "ROW_NUMBER" => WinFunc::RowNumber,
+            "RANK" => WinFunc::Rank,
+            "DENSE_RANK" => WinFunc::DenseRank,
+            "PERCENT_RANK" => WinFunc::PercentRank,
+            "CUME_DIST" => WinFunc::CumeDist,
+            "NTILE" => WinFunc::Ntile,
+            "LAG" => WinFunc::Lag,
+            "LEAD" => WinFunc::Lead,
+            "FIRST_VALUE" => WinFunc::FirstValue,
+            "LAST_VALUE" => WinFunc::LastValue,
+            "NTH_VALUE" => WinFunc::NthValue,
+            _ => return None,
+        })
+    }
+
+    /// Cuántos argumentos admite, como mínimo y como máximo.
+    pub fn arity(self) -> (usize, usize) {
+        match self {
+            WinFunc::RowNumber
+            | WinFunc::Rank
+            | WinFunc::DenseRank
+            | WinFunc::PercentRank
+            | WinFunc::CumeDist => (0, 0),
+            WinFunc::Ntile | WinFunc::FirstValue | WinFunc::LastValue => (1, 1),
+            WinFunc::Lag | WinFunc::Lead => (1, 3),
+            WinFunc::NthValue => (2, 2),
+            // `COUNT(*)` no lleva ninguno.
+            WinFunc::Agg(_) => (0, 1),
+        }
+    }
+}
+
+/// Límite de un marco.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bound {
+    /// `UNBOUNDED PRECEDING`: la primera fila de la partición.
+    UnboundedPreceding,
+    /// `n PRECEDING`: un entero o un marcador.
+    Preceding(Expr),
+    /// `CURRENT ROW`.
+    CurrentRow,
+    /// `n FOLLOWING`.
+    Following(Expr),
+    /// `UNBOUNDED FOLLOWING`: la última fila de la partición.
+    UnboundedFollowing,
+}
+
+/// Marco de una ventana: `ROWS|RANGE BETWEEN inicio AND fin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// `ROWS`: cuenta filas. Si no (`RANGE`), valores de la clave de orden.
+    pub rows: bool,
+    /// Inicio.
+    pub start: Bound,
+    /// Fin; sin `BETWEEN` es `CURRENT ROW`.
+    pub end: Bound,
+}
+
+/// Ventana: `([base] [PARTITION BY ...] [ORDER BY ...] [marco])`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    /// Ventana con nombre de la que hereda la partición y el orden.
+    pub base: Option<String>,
+    /// `PARTITION BY`.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY`.
+    pub order_by: Vec<OrderItem>,
+    /// Marco.
+    pub frame: Option<Frame>,
+}
+
+/// Lo que va tras `OVER`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Over {
+    /// `OVER nombre`: una ventana de la cláusula `WINDOW`, tal cual.
+    Named(String),
+    /// `OVER (...)`.
+    Spec(Box<WindowSpec>),
+}
+
+/// `nombre AS (...)` de una cláusula `WINDOW`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedWindow {
+    /// Nombre.
+    pub name: String,
+    /// Ventana.
+    pub spec: WindowSpec,
+}
+
 /// Nodos de expresión que solo existen en las sentencias.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ext {
@@ -101,6 +241,15 @@ pub enum Ext {
         /// Argumento.
         arg: Option<Box<Expr>>,
     },
+    /// Función de ventana: `f(args) OVER ventana`.
+    Window {
+        /// Función.
+        func: WinFunc,
+        /// Argumentos; ninguno en `COUNT(*)`.
+        args: Vec<Expr>,
+        /// Ventana.
+        over: Box<Over>,
+    },
     /// Subconsulta escalar.
     Subquery(Box<Query>),
     /// `EXISTS (subconsulta)`.
@@ -116,9 +265,31 @@ pub enum Ext {
     },
 }
 
+/// `WITH [RECURSIVE] nombre [(columnas)] AS (consulta), ...`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct With {
+    /// `RECURSIVE`: una expresión puede nombrarse a sí misma.
+    pub recursive: bool,
+    /// Las expresiones, en orden: cada una ve las anteriores.
+    pub ctes: Vec<Cte>,
+}
+
+/// Expresión de tabla común: una consulta con nombre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    /// Nombre.
+    pub name: String,
+    /// Nombres de sus columnas; vacío si son los de la consulta.
+    pub columns: Vec<String>,
+    /// Consulta.
+    pub query: Box<Query>,
+}
+
 /// Consulta: un `SELECT` o una unión, con su orden y su límite.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    /// `WITH`.
+    pub with: Option<With>,
     /// Cuerpo.
     pub body: SetExpr,
     /// `ORDER BY`.
@@ -136,8 +307,10 @@ pub enum SetExpr {
     Select(Box<Select>),
     /// Consulta entre paréntesis, con su propio orden y límite.
     Query(Box<Query>),
-    /// `UNION [ALL]`.
-    Union {
+    /// `UNION`, `INTERSECT` o `EXCEPT`, con o sin `ALL`.
+    Set {
+        /// Operación.
+        op: SetOp,
         /// Lado izquierdo.
         left: Box<SetExpr>,
         /// Lado derecho.
@@ -145,6 +318,28 @@ pub enum SetExpr {
         /// `ALL`: sin quitar repetidas.
         all: bool,
     },
+}
+
+/// Operación entre dos consultas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    /// `UNION`: las filas de los dos lados.
+    Union,
+    /// `INTERSECT`: las que están en los dos. Liga más fuerte que las otras.
+    Intersect,
+    /// `EXCEPT`: las de la izquierda que no están a la derecha.
+    Except,
+}
+
+impl SetOp {
+    /// Palabra en SQL.
+    pub fn name(self) -> &'static str {
+        match self {
+            SetOp::Union => "UNION",
+            SetOp::Intersect => "INTERSECT",
+            SetOp::Except => "EXCEPT",
+        }
+    }
 }
 
 /// Un `SELECT`.
@@ -162,6 +357,8 @@ pub struct Select {
     pub group_by: Vec<Expr>,
     /// `HAVING`.
     pub having: Option<Expr>,
+    /// `WINDOW`: ventanas con nombre.
+    pub windows: Vec<NamedWindow>,
 }
 
 /// Elemento de la lista de selección.
@@ -516,6 +713,43 @@ pub struct Delete {
     pub limit: Option<Expr>,
 }
 
+/// `[[esquema.]tabla.]columna = valor` de un `UPDATE` de varias tablas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinSet {
+    /// Esquema.
+    pub schema: Option<String>,
+    /// Tabla o alias; sin él, la única tabla del `FROM` que tiene esa columna.
+    pub table: Option<String>,
+    /// Columna.
+    pub column: String,
+    /// Valor.
+    pub value: Assigned,
+}
+
+/// `UPDATE` de varias tablas: `UPDATE a JOIN b ON ... SET a.x = b.y WHERE ...`. Se
+/// escriben las tablas que tienen alguna columna en el `SET`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateJoin {
+    /// Tablas: nunca una sola tabla sin más (eso es un [`Update`]).
+    pub from: Vec<TableRef>,
+    /// `SET`.
+    pub set: Vec<JoinSet>,
+    /// `WHERE`.
+    pub filter: Option<Expr>,
+}
+
+/// `DELETE` de varias tablas: `DELETE a, b FROM a JOIN b ON ... WHERE ...` (o
+/// `DELETE FROM a, b USING ...`). Se borran filas de las tablas que se nombran.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteJoin {
+    /// Tablas de las que se borra, por su alias si lo tienen.
+    pub targets: Vec<ObjectName>,
+    /// Tablas que se leen.
+    pub from: Vec<TableRef>,
+    /// `WHERE`.
+    pub filter: Option<Expr>,
+}
+
 /// Nivel de aislamiento de `SET TRANSACTION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
@@ -782,6 +1016,10 @@ pub enum Statement {
     Update(Update),
     /// `DELETE`.
     Delete(Delete),
+    /// `UPDATE` de varias tablas.
+    UpdateJoin(UpdateJoin),
+    /// `DELETE` de varias tablas.
+    DeleteJoin(DeleteJoin),
     /// `SELECT`.
     Select(Query),
     /// `BEGIN` o `START TRANSACTION`.

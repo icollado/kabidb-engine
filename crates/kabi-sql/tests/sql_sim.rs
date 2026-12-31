@@ -173,6 +173,39 @@ impl Sim {
                 } else {
                     Some(b(self))
                 };
+                if self.rng.chance(0.3) {
+                    // Función de ventana: un agregado o una de las que solo existen así.
+                    let (func, args) = if self.rng.chance(0.5) {
+                        (WinFunc::Agg(func), arg.into_iter().map(|a| *a).collect())
+                    } else {
+                        let func = self.pick(&[
+                            WinFunc::RowNumber,
+                            WinFunc::Rank,
+                            WinFunc::DenseRank,
+                            WinFunc::PercentRank,
+                            WinFunc::CumeDist,
+                            WinFunc::Ntile,
+                            WinFunc::Lag,
+                            WinFunc::Lead,
+                            WinFunc::FirstValue,
+                            WinFunc::LastValue,
+                            WinFunc::NthValue,
+                        ]);
+                        let (min, max) = func.arity();
+                        let n = self.rng.range(min as u64, max as u64 + 1);
+                        (func, (0..n).map(|_| self.expr(d)).collect())
+                    };
+                    let over = if self.rng.chance(0.3) {
+                        Over::Named(self.name())
+                    } else {
+                        Over::Spec(Box::new(self.window(d)))
+                    };
+                    return Expr::Ext(Ext::Window {
+                        func,
+                        args,
+                        over: Box::new(over),
+                    });
+                }
                 Expr::Ext(Ext::Agg {
                     func,
                     distinct: arg.is_some() && self.rng.chance(0.3),
@@ -189,6 +222,29 @@ impl Sim {
         }
     }
 
+    fn bound(&mut self) -> Bound {
+        match self.rng.below(5) {
+            0 => Bound::UnboundedPreceding,
+            1 => Bound::Preceding(self.count()),
+            2 => Bound::CurrentRow,
+            3 => Bound::Following(self.count()),
+            _ => Bound::UnboundedFollowing,
+        }
+    }
+
+    fn window(&mut self, depth: u32) -> WindowSpec {
+        WindowSpec {
+            base: self.opt(0.2, Self::name),
+            partition_by: (0..self.rng.below(3)).map(|_| self.expr(depth)).collect(),
+            order_by: self.order(depth),
+            frame: self.opt(0.4, |s| Frame {
+                rows: s.rng.chance(0.5),
+                start: s.bound(),
+                end: s.bound(),
+            }),
+        }
+    }
+
     fn order(&mut self, depth: u32) -> Vec<OrderItem> {
         (0..self.rng.below(3))
             .map(|_| OrderItem {
@@ -200,6 +256,17 @@ impl Sim {
 
     fn count(&mut self) -> Expr {
         Expr::Lit(Lit::Int(self.rng.below(100) as i64))
+    }
+
+    /// `FROM` de un `UPDATE` de varias tablas: nunca una sola tabla sin más.
+    fn several(&mut self) -> Vec<TableRef> {
+        let mut from: Vec<TableRef> = (0..self.rng.range(1, 3))
+            .map(|_| self.table_ref(2))
+            .collect();
+        if let [TableRef::Table { .. }] = from.as_slice() {
+            from.push(self.table_ref(0));
+        }
+        from
     }
 
     fn table_ref(&mut self, depth: u32) -> TableRef {
@@ -243,6 +310,16 @@ impl Sim {
         let from = (0..self.rng.below(3))
             .map(|_| self.table_ref(depth))
             .collect();
+        let mut windows: Vec<NamedWindow> = Vec::new();
+        if self.rng.chance(0.15) {
+            for _ in 0..self.rng.range(1, 3) {
+                let name = self.name();
+                if windows.iter().all(|w| !w.name.eq_ignore_ascii_case(&name)) {
+                    let spec = self.window(depth);
+                    windows.push(NamedWindow { name, spec });
+                }
+            }
+        }
         Select {
             distinct: self.rng.chance(0.2),
             items,
@@ -250,6 +327,7 @@ impl Sim {
             filter: self.opt(0.5, |s| s.expr(depth)),
             group_by: (0..self.rng.below(2)).map(|_| self.expr(depth)).collect(),
             having: self.opt(0.2, |s| s.expr(depth)),
+            windows,
         }
     }
 
@@ -257,7 +335,8 @@ impl Sim {
     /// si tiene orden, límite o bloqueo.
     fn set_expr(&mut self, depth: u32, unions: u32) -> SetExpr {
         if unions > 0 && self.rng.chance(0.25) {
-            return SetExpr::Union {
+            return SetExpr::Set {
+                op: self.pick(&[SetOp::Union, SetOp::Intersect, SetOp::Except]),
                 left: Box::new(self.set_expr(depth, unions - 1)),
                 right: Box::new(self.set_expr(depth, unions - 1)),
                 all: self.rng.chance(0.5),
@@ -277,7 +356,28 @@ impl Sim {
     }
 
     fn query(&mut self, depth: u32) -> Query {
+        let with = if depth > 0 && self.rng.chance(0.1) {
+            let mut ctes: Vec<Cte> = Vec::new();
+            for _ in 0..self.rng.range(1, 3) {
+                let name = self.name();
+                if ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                ctes.push(Cte {
+                    name,
+                    columns: (0..self.rng.below(3)).map(|_| self.name()).collect(),
+                    query: Box::new(self.query(depth - 1)),
+                });
+            }
+            Some(With {
+                recursive: self.rng.chance(0.3),
+                ctes,
+            })
+        } else {
+            None
+        };
         let mut q = Query {
+            with,
             body: self.set_expr(depth, 2),
             order_by: self.order(depth),
             limit: self.opt(0.3, |s| Limit {
@@ -289,8 +389,9 @@ impl Sim {
                 wait: s.pick(&[LockWait::Wait, LockWait::NoWait, LockWait::SkipLocked]),
             }),
         };
-        // Una consulta entre paréntesis sin nada detrás es ella misma.
-        if q.order_by.is_empty()
+        // Una consulta entre paréntesis sin nada delante ni detrás es ella misma.
+        if q.with.is_none()
+            && q.order_by.is_empty()
             && q.limit.is_none()
             && q.lock.is_none()
             && let SetExpr::Query(inner) = q.body
@@ -562,6 +663,36 @@ impl Sim {
                 order_by: self.order(1),
                 limit: self.opt(0.3, Self::count),
             }),
+            10 if self.rng.chance(0.4) => {
+                let from = self.several();
+                if self.rng.chance(0.5) {
+                    Statement::UpdateJoin(UpdateJoin {
+                        from,
+                        set: (0..self.rng.range(1, 3))
+                            .map(|_| {
+                                let table = self.opt(0.6, Self::name);
+                                JoinSet {
+                                    schema: if table.is_some() {
+                                        self.opt(0.2, Self::name)
+                                    } else {
+                                        None
+                                    },
+                                    table,
+                                    column: self.name(),
+                                    value: self.assigned(),
+                                }
+                            })
+                            .collect(),
+                        filter: self.opt(0.7, |s| s.expr(2)),
+                    })
+                } else {
+                    Statement::DeleteJoin(DeleteJoin {
+                        targets: (0..self.rng.range(1, 3)).map(|_| self.object()).collect(),
+                        from,
+                        filter: self.opt(0.7, |s| s.expr(2)),
+                    })
+                }
+            }
             10 | 11 => Statement::CreateTable(CreateTable {
                 name: self.object(),
                 if_not_exists: self.rng.chance(0.3),

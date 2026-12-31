@@ -135,6 +135,26 @@ fn of_scan(s: &Scan, p: &Plan, analyze: bool) -> Line {
         scan.kids
             .push(line("Materialize", kid.est, kid.cost, vec![kid]));
     }
+    if let Src::Cte(c) = &s.src {
+        let (text, kids) = match &c.body {
+            with::CteBody::Plain(plan) => ("Materialize CTE", vec![of_query(plan, analyze)]),
+            with::CteBody::Recursive { anchor, steps, .. } => {
+                let mut kids = vec![of_query(anchor, analyze)];
+                for (step, _) in steps {
+                    let kid = of_query(step, analyze);
+                    kids.push(line(
+                        "Repeat until convergence",
+                        kid.est,
+                        kid.cost,
+                        vec![kid],
+                    ));
+                }
+                ("Materialize recursive CTE", kids)
+            }
+        };
+        scan.kids
+            .push(line(format!("{text} {}", c.name), c.est, c.cost, kids));
+    }
     if s.conds.is_empty() {
         scan.actual = actual(&p.stat, analyze);
         return scan;
@@ -200,6 +220,9 @@ fn of_select(s: &SelectPlan, q: &QueryPlan, analyze: bool) -> Line {
     if s.having.is_some() {
         wrap("Filter: HAVING".to_string());
     }
+    for w in &s.windows {
+        wrap(format!("Window: {}", w.describe()));
+    }
     if s.distinct {
         wrap("Distinct".to_string());
     }
@@ -229,11 +252,20 @@ fn of_select(s: &SelectPlan, q: &QueryPlan, analyze: bool) -> Line {
 fn of_query(p: &QueryPlan, analyze: bool) -> Line {
     let mut top = match &p.body {
         Body::Select(s) => of_select(s, p, analyze),
-        Body::Union {
-            left, right, all, ..
+        Body::Set {
+            op,
+            left,
+            right,
+            all,
+            ..
         } => {
             let kids = vec![of_query(left, analyze), of_query(right, analyze)];
-            let text = if *all { "Union all" } else { "Union distinct" };
+            let name = match op {
+                SetOp::Union => "Union",
+                SetOp::Intersect => "Intersect",
+                SetOp::Except => "Except",
+            };
+            let text = format!("{name} {}", if *all { "all" } else { "distinct" });
             line(text, p.est, p.cost, kids)
         }
     };
@@ -347,12 +379,9 @@ fn dml<D: Disk>(
     order_by: &[OrderItem],
     limit: &Option<Expr>,
 ) -> Run<Line> {
-    let (schema, d) = bind::table_of(q.db, q.cx, q.txn, table, need)?;
-    // Los mismos límites que la sentencia: su `WHERE` no admite subconsultas.
-    if let Some(f) = filter {
-        bind::lower(q.cx, f, Some(&Scope::new(&schema, &d, alias)))?;
-    }
+    let (_, d) = bind::table_of(q.db, q.cx, q.txn, table, need)?;
     let query = Query {
+        with: None,
         body: SetExpr::Select(Box::new(Select {
             distinct: false,
             items: vec![SelectItem::Star],
@@ -363,6 +392,7 @@ fn dml<D: Disk>(
             filter: filter.clone(),
             group_by: Vec::new(),
             having: None,
+            windows: Vec::new(),
         })),
         order_by: order_by.to_vec(),
         limit: limit.clone().map(|count| Limit {
@@ -380,6 +410,36 @@ fn dml<D: Disk>(
     ))
 }
 
+/// Plan de un `UPDATE` o un `DELETE` de varias tablas: el de la consulta que lee sus
+/// filas.
+fn joined<D: Disk>(
+    q: &mut Q<'_, '_, D>,
+    verb: &str,
+    from: &[TableRef],
+    filter: &Option<Expr>,
+) -> Run<Line> {
+    let query = Query {
+        with: None,
+        body: SetExpr::Select(Box::new(Select {
+            distinct: false,
+            items: vec![SelectItem::Expr {
+                expr: Expr::Lit(Lit::Int(1)),
+                alias: None,
+            }],
+            from: from.to_vec(),
+            filter: filter.clone(),
+            group_by: Vec::new(),
+            having: None,
+            windows: Vec::new(),
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        lock: None,
+    };
+    let kid = of_query(&q.plan_query(&query)?, false);
+    Ok(line(verb, kid.est, kid.cost, vec![kid]))
+}
+
 /// `EXPLAIN [ANALYZE] [FORMAT=...] sentencia`: una fila con el plan.
 pub(crate) fn explain<D: Disk>(
     db: &mut Database<D>,
@@ -390,16 +450,7 @@ pub(crate) fn explain<D: Disk>(
     format: ExplainFormat,
 ) -> Run<Table> {
     let (top, ev) = {
-        let mut q = Q {
-            db,
-            cx: &*cx,
-            txn,
-            ev: cx.eval(false),
-            frames: Vec::new(),
-            block: 0,
-            null_side: 0,
-            next_id: 0,
-        };
+        let mut q = Q::new(db, &*cx, txn, false);
         let top = match statement {
             Statement::Select(query) => {
                 let plan = q.plan_query(query)?;
@@ -446,6 +497,8 @@ pub(crate) fn explain<D: Disk>(
                 &d.order_by,
                 &d.limit,
             )?,
+            Statement::UpdateJoin(u) => joined(&mut q, "Update", &u.from, &u.filter)?,
+            Statement::DeleteJoin(d) => joined(&mut q, "Delete", &d.from, &d.filter)?,
             _ => return Err(pending("EXPLAIN de esta sentencia")),
         };
         (top, q.ev)

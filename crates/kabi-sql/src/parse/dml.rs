@@ -1,14 +1,15 @@
 //! `INSERT`, `UPDATE`, `DELETE`, transacciones, `SET`, `SHOW` y `EXPLAIN`.
 
 use super::ddl::{charset, collation};
-use super::query::{limit_value, order_by, query, starts_query};
+use super::query::{limit_value, order_by, query, starts_query, table_refs};
 use super::{
-    P, Res, coded, eat_any, eat_kws, expr, name, name_any, object_name, string, sys_var,
+    P, Res, are_kws, coded, eat_any, eat_kws, expr, name, name_any, object_name, string, sys_var,
     unsupported, word,
 };
 use crate::ast::{
-    Assigned, Assignment, Delete, ExplainFormat, Expr, Ext, Insert, InsertSource, Isolation,
-    ObjectName, PrepareFrom, SetItem, Show, Statement, Update, VarScope,
+    Assigned, Assignment, Delete, DeleteJoin, ExplainFormat, Expr, Ext, Insert, InsertSource,
+    Isolation, JoinSet, ObjectName, PrepareFrom, SetItem, Show, Statement, Update, UpdateJoin,
+    VarScope,
 };
 use kabi_expr::{Lit, Tok};
 
@@ -94,7 +95,7 @@ pub(crate) fn insert(p: &mut P) -> Res<Statement> {
             .unzip();
         columns = Some(cols);
         InsertSource::Values(vec![row])
-    } else if p.is_kw("SELECT") || p.is_op("(") {
+    } else if p.is_kw("SELECT") || p.is_kw("WITH") || p.is_op("(") {
         InsertSource::Query(Box::new(query(p)?))
     } else if p.is_kw("TABLE") {
         return Err(unsupported(p, "INSERT ... TABLE"));
@@ -162,16 +163,50 @@ pub(crate) fn update(p: &mut P) -> Res<Statement> {
     if p.is_kw("IGNORE") {
         return Err(unsupported(p, "UPDATE IGNORE"));
     }
+    // Con una coma, un `JOIN` o una tabla derivada es un `UPDATE` de varias tablas.
+    let (mark, params) = (p.mark(), p.state.params);
+    let several = p.is_op("(") || {
+        object_name(p)?;
+        table_alias(p)?;
+        p.is_op(",")
+            || matches!(
+                word(p).as_deref(),
+                Some("JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS" | "NATURAL" | "STRAIGHT_JOIN")
+            )
+    };
+    p.rewind(mark);
+    p.state.params = params;
+    if several {
+        let from = table_refs(p)?;
+        p.expect_kw("SET")?;
+        let mut set = Vec::new();
+        loop {
+            let mut parts = vec![name(p)?];
+            while p.eat_op(".") {
+                parts.push(name_any(p)?);
+            }
+            if parts.len() > 3 {
+                return Err(p.syntax("una columna se nombra como esquema.tabla.columna"));
+            }
+            p.expect_op("=")?;
+            let column = parts.pop().expect("al menos una");
+            let table = parts.pop();
+            set.push(JoinSet {
+                schema: parts.pop(),
+                table,
+                column,
+                value: assigned(p)?,
+            });
+            if !p.eat_op(",") {
+                break;
+            }
+        }
+        let filter = filter(p)?;
+        no_order(p, "UPDATE")?;
+        return Ok(Statement::UpdateJoin(UpdateJoin { from, set, filter }));
+    }
     let table = object_name(p)?;
     let alias = table_alias(p)?;
-    if p.is_op(",")
-        || matches!(
-            word(p).as_deref(),
-            Some("JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS")
-        )
-    {
-        return Err(unsupported(p, "UPDATE de varias tablas"));
-    }
     p.expect_kw("SET")?;
     let set = assignments(p)?;
     Ok(Statement::Update(Update {
@@ -191,14 +226,22 @@ pub(crate) fn delete(p: &mut P) -> Res<Statement> {
     if p.is_kw("IGNORE") {
         return Err(unsupported(p, "DELETE IGNORE"));
     }
+    // `DELETE a, b FROM ...` y `DELETE FROM a, b USING ...` borran de varias tablas.
     if !p.eat_kw("FROM") {
-        return Err(unsupported(p, "DELETE de varias tablas"));
+        let targets = delete_targets(p)?;
+        p.expect_kw("FROM")?;
+        return delete_join(p, targets);
     }
+    let (mark, params) = (p.mark(), p.state.params);
+    if let Ok(targets) = delete_targets(p)
+        && p.eat_kw("USING")
+    {
+        return delete_join(p, targets);
+    }
+    p.rewind(mark);
+    p.state.params = params;
     let table = object_name(p)?;
     let alias = table_alias(p)?;
-    if p.is_op(",") || p.is_kw("USING") || p.is_op(".") {
-        return Err(unsupported(p, "DELETE de varias tablas"));
-    }
     Ok(Statement::Delete(Delete {
         table,
         alias,
@@ -206,6 +249,54 @@ pub(crate) fn delete(p: &mut P) -> Res<Statement> {
         order_by: order_by(p)?,
         limit: row_limit(p)?,
     }))
+}
+
+/// Tablas de las que borra un `DELETE` de varias tablas: `a, b.*, s.c`.
+fn delete_targets(p: &mut P) -> Res<Vec<ObjectName>> {
+    let mut out = Vec::new();
+    loop {
+        let mut target = ObjectName {
+            schema: None,
+            name: name(p)?,
+        };
+        if p.eat_op(".") && !p.eat_op("*") {
+            target = ObjectName {
+                schema: Some(target.name),
+                name: name_any(p)?,
+            };
+            if p.eat_op(".") {
+                p.expect_op("*")?;
+            }
+        }
+        out.push(target);
+        if !p.eat_op(",") {
+            return Ok(out);
+        }
+    }
+}
+
+fn delete_join(p: &mut P, targets: Vec<ObjectName>) -> Res<Statement> {
+    let from = table_refs(p)?;
+    let filter = filter(p)?;
+    no_order(p, "DELETE")?;
+    Ok(Statement::DeleteJoin(DeleteJoin {
+        targets,
+        from,
+        filter,
+    }))
+}
+
+/// Un `UPDATE` o un `DELETE` de varias tablas no admite orden ni límite
+/// (`ER_WRONG_USAGE`, 1221): no habría un orden de las filas de cada tabla.
+fn no_order(p: &mut P, verb: &str) -> Res<()> {
+    if are_kws(p, &["ORDER", "BY"]) || p.is_kw("LIMIT") {
+        return Err(coded(
+            p,
+            1221,
+            format!("un {verb} de varias tablas no admite ORDER BY ni LIMIT"),
+        ));
+    }
+    Ok(())
 }
 
 /// `START TRANSACTION [WITH CONSISTENT SNAPSHOT | READ ONLY | READ WRITE], ...`.
@@ -531,7 +622,7 @@ pub(crate) fn explain(p: &mut P) -> Res<Statement> {
         p.is_op("(")
             || matches!(
                 word(p).as_deref(),
-                Some("SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE")
+                Some("SELECT" | "WITH" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE")
             )
     };
     let analyze = p.is_kw("ANALYZE") && !matches!(p.peek2(), Tok::Op(";" | ".") | Tok::End);

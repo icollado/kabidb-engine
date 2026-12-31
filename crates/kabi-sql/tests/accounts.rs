@@ -929,3 +929,62 @@ fn root_is_restored_however_it_was_left() {
     t.e.restore_root(PW).unwrap();
     assert_eq!(t.login("ana", "localhost", PW), 3955);
 }
+
+/// Leer una tabla no da permiso para escribirla desde un JOIN o con una subconsulta.
+#[test]
+fn join_writes_need_the_privilege_on_each_written_table() {
+    let mut t = T::shop();
+    t.ok("grant select on app.item to ana");
+    t.ok("grant select on app.secret to ana");
+    let mut ana = t.user("ana");
+    ana.ok("use app");
+    for sql in [
+        "update item i join secret s on s.id = i.id set i.price = s.v",
+        "delete i from item i join secret s on s.id = i.id",
+        "delete from item where id in (select id from secret)",
+        "update item set price = (select v from secret where id = 1)",
+    ] {
+        assert_eq!(ana.code(sql), 1142, "{sql}");
+    }
+    drop(ana);
+    t.ok("grant update on app.item to ana");
+    let mut ana = t.user("ana");
+    ana.ok("use app");
+    ana.ok("update item i join secret s on s.id = i.id set i.price = s.v");
+    assert_eq!(ana.rows("select price from item order by id"), ["42", "20"]);
+    ana.ok("update item set price = (select v + 1 from secret where id = 1) where id = 2");
+    assert_eq!(ana.rows("select price from item order by id"), ["42", "43"]);
+    // Solo la tabla para la que tiene el permiso, y solo ese permiso.
+    for sql in [
+        "update item i join secret s on s.id = i.id set i.price = 1, s.v = 2",
+        "update item i join secret s on s.id = i.id set s.v = 2",
+        "delete i from item i join secret s on s.id = i.id",
+        "delete from item where id in (select id from secret)",
+    ] {
+        assert_eq!(ana.code(sql), 1142, "{sql}");
+    }
+    assert_eq!(ana.rows("select v from secret"), ["42"]);
+    drop(ana);
+    t.ok("grant delete on app.item to ana");
+    let mut ana = t.user("ana");
+    ana.ok("use app");
+    assert_eq!(
+        ana.code("delete i, s from item i join secret s on s.id = i.id"),
+        1142
+    );
+    ana.ok("delete i from item i join secret s on s.id = i.id");
+    assert_eq!(ana.rows("select id from item"), ["2"]);
+    drop(ana);
+    // Una tabla que no puede ver sigue sin existir para ella.
+    t.ok("revoke select on app.secret from ana");
+    let mut ana = t.user("ana");
+    ana.ok("use app");
+    assert_eq!(
+        ana.code("update item i join secret s on s.id = i.id set i.price = 1"),
+        1146
+    );
+    assert_eq!(
+        ana.code("delete from item where id in (select id from secret)"),
+        1146
+    );
+}

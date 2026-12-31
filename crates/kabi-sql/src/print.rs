@@ -80,6 +80,18 @@ impl Display for Ext {
                 Some(a) if *distinct => write!(f, "{}(DISTINCT {a})", func.name()),
                 Some(a) => write!(f, "{}({a})", func.name()),
             },
+            Ext::Window { func, args, over } => {
+                write!(f, "{}(", func.name())?;
+                if args.is_empty() && matches!(func, WinFunc::Agg(_)) {
+                    f.write_char('*')?;
+                }
+                join(f, args, ", ", |f, a| write!(f, "{a}"))?;
+                f.write_str(") OVER ")?;
+                match &**over {
+                    Over::Named(n) => ident(f, n),
+                    Over::Spec(s) => write!(f, "{s}"),
+                }
+            }
             Ext::Subquery(q) => write!(f, "({q})"),
             Ext::Exists(q) => write!(f, "EXISTS ({q})"),
             Ext::InSubquery { e, query, negated } => {
@@ -104,8 +116,77 @@ fn order(f: &mut Formatter<'_>, items: &[OrderItem]) -> fmt::Result {
     })
 }
 
+impl Display for Bound {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Bound::UnboundedPreceding => f.write_str("UNBOUNDED PRECEDING"),
+            Bound::Preceding(n) => write!(f, "{n} PRECEDING"),
+            Bound::CurrentRow => f.write_str("CURRENT ROW"),
+            Bound::Following(n) => write!(f, "{n} FOLLOWING"),
+            Bound::UnboundedFollowing => f.write_str("UNBOUNDED FOLLOWING"),
+        }
+    }
+}
+
+impl Display for WindowSpec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // Cada parte, separada de la anterior por un espacio.
+        let mut first = true;
+        let mut gap = |f: &mut Formatter<'_>| {
+            if std::mem::replace(&mut first, false) {
+                Ok(())
+            } else {
+                f.write_char(' ')
+            }
+        };
+        f.write_char('(')?;
+        if let Some(b) = &self.base {
+            gap(f)?;
+            ident(f, b)?;
+        }
+        if !self.partition_by.is_empty() {
+            gap(f)?;
+            f.write_str("PARTITION BY ")?;
+            join(f, &self.partition_by, ", ", |f, e| write!(f, "{e}"))?;
+        }
+        if !self.order_by.is_empty() {
+            gap(f)?;
+            f.write_str("ORDER BY ")?;
+            join(f, &self.order_by, ", ", |f, o| {
+                write!(f, "{}", o.expr)?;
+                if o.desc {
+                    f.write_str(" DESC")?;
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(fr) = &self.frame {
+            gap(f)?;
+            let unit = if fr.rows { "ROWS" } else { "RANGE" };
+            write!(f, "{unit} BETWEEN {} AND {}", fr.start, fr.end)?;
+        }
+        f.write_char(')')
+    }
+}
+
 impl Display for Query {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(w) = &self.with {
+            f.write_str(if w.recursive {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            })?;
+            join(f, &w.ctes, ", ", |f, c| {
+                ident(f, &c.name)?;
+                if !c.columns.is_empty() {
+                    f.write_char(' ')?;
+                    names(f, &c.columns)?;
+                }
+                write!(f, " AS ({})", c.query)
+            })?;
+            f.write_char(' ')?;
+        }
         write!(f, "{}", self.body)?;
         order(f, &self.order_by)?;
         if let Some(l) = &self.limit {
@@ -135,14 +216,28 @@ impl Display for SetExpr {
         match self {
             SetExpr::Select(s) => write!(f, "{s}"),
             SetExpr::Query(q) => write!(f, "({q})"),
-            SetExpr::Union { left, right, all } => {
-                write!(f, "{left} UNION ")?;
+            SetExpr::Set {
+                op,
+                left,
+                right,
+                all,
+            } => {
+                // `INTERSECT` liga más fuerte: una unión a su izquierda, entre paréntesis.
+                match **left {
+                    SetExpr::Set { op: inner, .. }
+                        if *op == SetOp::Intersect && inner != SetOp::Intersect =>
+                    {
+                        write!(f, "({left})")?
+                    }
+                    _ => write!(f, "{left}")?,
+                }
+                write!(f, " {} ", op.name())?;
                 if *all {
                     f.write_str("ALL ")?;
                 }
-                // La unión asocia por la izquierda: a la derecha, entre paréntesis.
+                // Asocian por la izquierda: a la derecha, entre paréntesis.
                 match **right {
-                    SetExpr::Union { .. } => write!(f, "({right})"),
+                    SetExpr::Set { .. } => write!(f, "({right})"),
                     _ => write!(f, "{right}"),
                 }
             }
@@ -181,6 +276,13 @@ impl Display for Select {
         }
         if let Some(e) = &self.having {
             write!(f, " HAVING {e}")?;
+        }
+        if !self.windows.is_empty() {
+            f.write_str(" WINDOW ")?;
+            join(f, &self.windows, ", ", |f, w| {
+                ident(f, &w.name)?;
+                write!(f, " AS {}", w.spec)
+            })?;
         }
         Ok(())
     }
@@ -710,6 +812,27 @@ impl Display for Statement {
                 write!(f, "DELETE FROM {}", d.table)?;
                 alias(f, &d.alias)?;
                 tail(f, &d.filter, &d.order_by, &d.limit)
+            }
+            Statement::UpdateJoin(u) => {
+                f.write_str("UPDATE ")?;
+                join(f, &u.from, ", ", |f, t| write!(f, "{t}"))?;
+                f.write_str(" SET ")?;
+                join(f, &u.set, ", ", |f, a| {
+                    for part in [&a.schema, &a.table].into_iter().flatten() {
+                        ident(f, part)?;
+                        f.write_char('.')?;
+                    }
+                    ident(f, &a.column)?;
+                    write!(f, " = {}", a.value)
+                })?;
+                tail(f, &u.filter, &[], &None)
+            }
+            Statement::DeleteJoin(d) => {
+                f.write_str("DELETE ")?;
+                join(f, &d.targets, ", ", |f, t| write!(f, "{t}"))?;
+                f.write_str(" FROM ")?;
+                join(f, &d.from, ", ", |f, t| write!(f, "{t}"))?;
+                tail(f, &d.filter, &[], &None)
             }
             Statement::Select(q) => write!(f, "{q}"),
             Statement::Begin { read_only } => f.write_str(if *read_only {

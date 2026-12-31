@@ -22,7 +22,8 @@ pub(crate) enum Kind {
     Hint,
     /// Segundos (un entero positivo) que aún no cambian nada: igual.
     Seconds,
-    /// Milisegundos, o 0 para «sin límite»; cambia el comportamiento de la sesión.
+    /// Un entero que no es negativo y cambia el comportamiento de la sesión:
+    /// milisegundos (0 es «sin límite») o una cuenta.
     Millis,
     /// No se puede cambiar.
     ReadOnly,
@@ -69,6 +70,7 @@ pub(crate) const VARS: &[Var] = &[
     ),
     var("collation_database", AI_CI, Def::Str("utf8mb4_0900_ai_ci")),
     var("collation_server", AI_CI, Def::Str("utf8mb4_0900_ai_ci")),
+    var("cte_max_recursion_depth", Kind::Millis, Def::Int(1000)),
     var("default_storage_engine", Kind::ReadOnly, Def::Str("KabiDB")),
     var("explain_format", Kind::Fixed(&["TREE"]), Def::Str("TREE")),
     var("foreign_key_checks", Kind::Bool, Def::Int(1)),

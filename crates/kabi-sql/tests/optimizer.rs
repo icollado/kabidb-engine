@@ -624,10 +624,10 @@ fn explain_shows_the_plan() {
     assert_eq!(t.code("explain analyze update big set c = 1"), 1235);
     assert_eq!(t.code("explain analyze format=json select 1"), 1235);
     assert_eq!(t.code("explain format=traditional select 1"), 1235);
-    assert_eq!(
-        t.code("explain delete from big where id in (select id from small)"),
-        1235
-    );
+    // Con una subconsulta va por el planificador de consultas, y enseña su plan.
+    let plan = t.rows("explain delete from big where id in (select id from small)");
+    assert!(plan[0].contains("Delete from big"), "{plan:?}");
+    assert!(plan[0].contains("Subquery (IN; run once)"), "{plan:?}");
     assert_eq!(t.code("explain update nope set c = 1"), 1146);
     assert_eq!(t.code("explain insert into nope values (1)"), 1146);
     assert_eq!(t.code("explain select * from nope"), 1146);
