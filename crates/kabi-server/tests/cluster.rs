@@ -7,6 +7,7 @@ use kabi_server::cluster::{
     Cluster, ClusterConfig, ClusterError, Identity, Peer, StateMachine, Status, accept_config,
     dial_config, read_message, write_message,
 };
+use kabi_storage::{Encryption, Entropy, LocalMasterKey};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -71,6 +72,7 @@ struct Group {
     nodes: Vec<Option<Cluster>>,
     lists: Vec<List>,
     compact_every: u64,
+    encrypted: bool,
 }
 
 fn bind(addr: SocketAddr) -> TcpListener {
@@ -86,6 +88,10 @@ fn bind(addr: SocketAddr) -> TcpListener {
 
 impl Group {
     fn new(name: &str, compact_every: u64) -> Group {
+        Group::with(name, compact_every, true)
+    }
+
+    fn with(name: &str, compact_every: u64, encrypted: bool) -> Group {
         let dir = temp(name);
         std::fs::create_dir_all(&dir).unwrap();
         let mut group = Group {
@@ -96,6 +102,7 @@ impl Group {
             nodes: Vec::new(),
             lists: Vec::new(),
             compact_every,
+            encrypted,
         };
         let mut listeners = Vec::new();
         for n in 0..3 {
@@ -146,9 +153,32 @@ impl Group {
             tick: TICK,
             raft: kabi_raft::Config::default(),
             compact_every: self.compact_every,
+            encryption: self.encryption(n),
         };
         let machine = Box::new(self.lists[n].clone());
         self.nodes[n] = Some(Cluster::start(config, machine).unwrap());
+    }
+
+    /// Cada nodo cifra su log con su propia clave maestra.
+    fn encryption(&self, n: usize) -> Encryption {
+        if !self.encrypted {
+            return Encryption::Off;
+        }
+        Encryption::On {
+            master: Arc::new(LocalMasterKey::new("nodo", [n as u8 + 1; 32])),
+            entropy: Entropy::System,
+        }
+    }
+
+    /// `true` si en los ficheros del log de algún nodo se lee `needle`.
+    fn on_disk(&self, needle: &[u8]) -> bool {
+        (0..3).any(|n| {
+            ["raft-a.log", "raft-b.log"].iter().any(|file| {
+                let path = self.dir.join(format!("node{n}")).join(file);
+                let bytes = std::fs::read(path).unwrap_or_default();
+                bytes.windows(needle.len()).any(|w| w == needle)
+            })
+        })
     }
 
     fn start(&mut self, n: usize) {
@@ -316,6 +346,54 @@ fn a_restart_recovers_from_disk() {
     for n in 0..3 {
         group.wait_for(n, &all);
     }
+}
+
+/// Lo replicado no se lee en los ficheros del log, ni antes ni después de compactar, y
+/// un nodo no abre su log con otra clave maestra.
+#[test]
+fn the_log_on_disk_is_encrypted() {
+    let plain = Group::with("plain", 4, false);
+    plain.propose(b"valor a la vista");
+    for n in 0..3 {
+        plain.wait_for(n, &[b"valor a la vista".to_vec()]);
+    }
+    assert!(plain.on_disk(b"valor a la vista"));
+    drop(plain);
+
+    let mut group = Group::new("sealed", 4);
+    let mut all = Vec::new();
+    for i in 0..10 {
+        let value = format!("valor a la vista {i}").into_bytes();
+        group.propose(&value);
+        all.push(value);
+        assert!(!group.on_disk(b"valor a la vista"), "tras {i}");
+    }
+    for n in 0..3 {
+        group.wait_for(n, &all);
+    }
+    assert!(!group.on_disk(b"valor a la vista"));
+
+    // Con la clave maestra de otro nodo, el log no se abre.
+    group.stop(0);
+    let (cert, key) = &group.certs[0];
+    let config = ClusterConfig {
+        id: 1,
+        dir: group.dir.join("node0"),
+        listener: bind(group.addrs[0]),
+        identity: Identity::load(cert, key).unwrap(),
+        peers: group.peers(0),
+        boot: Membership::of(&[1, 2, 3]),
+        tick: TICK,
+        raft: kabi_raft::Config::default(),
+        compact_every: 4,
+        encryption: group.encryption(1),
+    };
+    match Cluster::start(config, Box::new(List::default())) {
+        Err(ClusterError::Io(e)) => assert!(e.to_string().contains("su clave no se abre"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    group.start(0);
+    group.wait_for(0, &all);
 }
 
 #[test]

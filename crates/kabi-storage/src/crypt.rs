@@ -477,6 +477,74 @@ impl Crypto {
     }
 }
 
+/// Una clave de datos para un fichero que no es del almacén (el log de Raft), envuelta
+/// con la clave maestra. Cifra como el resto: una clave por escritura, derivada de
+/// esta con bytes aleatorios, y AES-256-GCM.
+pub struct Sealer {
+    ring: Keyring,
+    entropy: Entropy,
+}
+
+impl fmt::Debug for Sealer {
+    /// La clave no se enseña.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sealer")
+    }
+}
+
+impl Sealer {
+    fn with(key: Secret, entropy: Entropy) -> Self {
+        let ring = Keyring::new(BTreeMap::from([(DATA_KEY, key)]));
+        Self { ring, entropy }
+    }
+
+    /// Clave nueva. Devuelve también su envoltura, que es lo que se guarda.
+    pub fn create(
+        master: &dyn MasterKey,
+        mut entropy: Entropy,
+    ) -> Result<(Self, Vec<u8>), KeyError> {
+        let key = entropy.key();
+        let wrapped = master.wrap(&key)?;
+        Ok((Self::with(key, entropy), wrapped))
+    }
+
+    /// La clave de una envoltura guardada. Falla con otra clave maestra.
+    pub fn open(
+        master: &dyn MasterKey,
+        wrapped: &[u8],
+        entropy: Entropy,
+    ) -> Result<Self, KeyError> {
+        Ok(Self::with(master.unwrap(wrapped)?, entropy))
+    }
+
+    /// Cifra `data` en su sitio. `aad` se autentica sin cifrarse. Devuelve los bytes
+    /// aleatorios y la etiqueta, que hay que guardar con los datos.
+    pub fn seal(
+        &mut self,
+        label: &[u8],
+        aad: &[u8],
+        data: &mut [u8],
+    ) -> (NonceBytes, [u8; TAG_LEN]) {
+        let nonce = self.entropy.nonce();
+        let tag = self.ring.seal(DATA_KEY, label, &nonce, aad, data);
+        (nonce, tag)
+    }
+
+    /// Descifra `data` en su sitio. `false` si algo no cuadra; entonces `data` queda
+    /// indeterminado.
+    #[must_use]
+    pub fn unseal(
+        &self,
+        label: &[u8],
+        nonce: &NonceBytes,
+        aad: &[u8],
+        tag: &[u8],
+        data: &mut [u8],
+    ) -> bool {
+        self.ring.open(DATA_KEY, label, nonce, aad, tag, data)
+    }
+}
+
 /// Cifrado del almacén al abrirlo.
 #[derive(Debug)]
 pub enum Encryption {
@@ -608,6 +676,47 @@ mod tests {
         assert_eq!(r.state(id), Known::Shredded);
         assert_eq!(r.state(id + 10), Known::Unknown);
         assert_eq!(r.state(NO_KEY), Known::Unknown);
+    }
+
+    #[test]
+    fn a_sealer_round_trips_and_detects_changes() {
+        let master = LocalMasterKey::new("m", [7; KEY_LEN]);
+        let other = LocalMasterKey::new("o", [8; KEY_LEN]);
+        let (mut sealer, wrapped) = Sealer::create(&master, Entropy::seeded(Rng::new(1))).unwrap();
+        let plain = b"una entrada del log".to_vec();
+        let mut data = plain.clone();
+        let (nonce, tag) = sealer.seal(b"etiqueta", b"aad", &mut data);
+        assert_ne!(data, plain);
+        // Dos escrituras de lo mismo no se parecen.
+        let mut again = plain.clone();
+        let (nonce2, _) = sealer.seal(b"etiqueta", b"aad", &mut again);
+        assert_ne!(nonce, nonce2);
+        assert_ne!(again, data);
+
+        let reopened = Sealer::open(&master, &wrapped, Entropy::seeded(Rng::new(2))).unwrap();
+        let mut back = data.clone();
+        assert!(reopened.unseal(b"etiqueta", &nonce, b"aad", &tag, &mut back));
+        assert_eq!(back, plain);
+
+        // Otra etiqueta, otros datos autenticados, un bit cambiado u otra etiqueta de
+        // GCM: nada de eso se abre.
+        let tries: [(&[u8], &[u8], usize); 3] = [
+            (b"otra", b"aad", 0),
+            (b"etiqueta", b"aad2", 0),
+            (b"etiqueta", b"aad", 1),
+        ];
+        for (label, aad, flip) in tries {
+            let mut bad = data.clone();
+            bad[0] ^= flip as u8;
+            assert!(!reopened.unseal(label, &nonce, aad, &tag, &mut bad));
+        }
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        assert!(!reopened.unseal(b"etiqueta", &nonce, b"aad", &bad_tag, &mut data.clone()));
+
+        // Con otra clave maestra no hay clave.
+        assert!(Sealer::open(&other, &wrapped, Entropy::seeded(Rng::new(3))).is_err());
+        assert_eq!(format!("{sealer:?}"), "Sealer");
     }
 
     #[test]

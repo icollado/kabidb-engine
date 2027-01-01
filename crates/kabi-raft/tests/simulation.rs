@@ -38,10 +38,12 @@ use kabi_raft::{
     Snapshot, Term,
 };
 use kabi_sim::{EventQueue, MILLIS, NetConfig, Network, NodeId, Rng, SimDisk};
+use kabi_storage::crypt::NonceAudit;
+use kabi_storage::{Encryption, Entropy, LocalMasterKey};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const SECOND: u64 = 1000 * MILLIS;
 const CHAOS_END: u64 = 20 * SECOND;
@@ -92,7 +94,7 @@ impl Machine {
 enum Node {
     Up {
         raft: Box<Raft>,
-        store: LogStore<SimDisk>,
+        store: Box<LogStore<SimDisk>>,
         machine: Machine,
     },
     Down {
@@ -218,6 +220,9 @@ struct Sim {
     /// Lecturas pedidas: lo último confirmado cuando se pidió cada una.
     reads: BTreeMap<u64, Index>,
     next_read: u64,
+    /// Aleatoriedad de los logs cifrados y los nonces que han usado.
+    crypt_rng: Rng,
+    nonces: NonceAudit,
     /// Cesiones en marcha: el término en que el destino sería líder.
     handing: BTreeMap<Term, NodeId>,
     trace: u64,
@@ -262,6 +267,8 @@ impl Sim {
             next_value: 0,
             reads: BTreeMap::new(),
             next_read: 0,
+            crypt_rng: Rng::new(seed ^ 0x6b61_6269),
+            nonces: NonceAudit::default(),
             handing: BTreeMap::new(),
             trace: 0xcbf2_9ce4_8422_2325,
         };
@@ -293,7 +300,17 @@ impl Sim {
         let Some(Node::Down { disks: [a, b] }) = self.nodes.remove(&id) else {
             panic!("start({id}) sobre un nodo que no está caído");
         };
-        let (store, recovered) = LogStore::open(a, b).expect("el disco simulado no falla al leer");
+        // La mitad de las semillas, con el log cifrado: una caída nunca puede parecer
+        // una manipulación, y ningún nonce se repite.
+        let encryption = match self.seed % 2 {
+            0 => Encryption::Off,
+            _ => Encryption::On {
+                master: Arc::new(LocalMasterKey::new("nodo", [id as u8; 32])),
+                entropy: Entropy::audited(self.crypt_rng.fork(), self.nonces.clone()),
+            },
+        };
+        let (store, recovered) = LogStore::open_with(a, b, encryption)
+            .unwrap_or_else(|e| panic!("semilla {}: el nodo {id} no abre su log: {e}", self.seed));
         let machine = recovered
             .snapshot
             .as_ref()
@@ -309,7 +326,7 @@ impl Sim {
             id,
             Node::Up {
                 raft: Box::new(raft),
-                store,
+                store: Box::new(store),
                 machine,
             },
         );

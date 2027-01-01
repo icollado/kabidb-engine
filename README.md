@@ -313,6 +313,10 @@ sus ficheros y sus conexiones, aunque `kabid` todavía arranca con un solo nodo:
   máximo.
 - **Nada sale antes de estar en disco.** Si escribir o sincronizar el log falla, el
   grupo se para en ese nodo.
+- **El log de Raft va cifrado en disco**, con la clave maestra del nodo y una clave
+  nueva en cada compactación. Un registro cambiado, movido de sitio o traído de otra
+  generación impide abrir el log; una escritura rota por una caída no: es el final del
+  log, como siempre.
 
 En la simulación los miembros cambian, los nodos compactan, el líder cede el puesto y se
 piden lecturas durante el caos. Se comprueba

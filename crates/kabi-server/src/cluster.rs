@@ -15,6 +15,9 @@
 //!   pide, en su orden: escribir y sincronizar, enviar, instalar y aplicar. Si escribir
 //!   o sincronizar falla, el grupo se para en este nodo: no se reintenta un `fsync`.
 //!
+//! El log del grupo va cifrado en disco con la clave maestra del nodo
+//! ([`ClusterConfig::encryption`]), con una clave nueva en cada compactación.
+//!
 //! Lo que se replica es opaco: lo entiende la [`StateMachine`] del anfitrión. La libreta
 //! de direcciones es fija: los cambios de miembros de Raft solo pueden nombrar nodos que
 //! ya están en ella.
@@ -26,6 +29,7 @@ use kabi_raft::{
     Role, Term, TransferError,
 };
 use kabi_runtime::FileDisk;
+use kabi_storage::Encryption;
 use kabi_wire::tls::Fingerprint;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -322,6 +326,9 @@ pub struct ClusterConfig {
     pub raft: kabi_raft::Config,
     /// Entradas aplicadas entre dos compactaciones del log.
     pub compact_every: u64,
+    /// Cifrado del log del grupo en disco: con la clave maestra del nodo, como el
+    /// almacén.
+    pub encryption: Encryption,
 }
 
 type Reply<T> = Sender<Result<T, ClusterError>>;
@@ -369,11 +376,12 @@ impl Cluster {
             tick,
             raft,
             compact_every,
+            encryption,
         } = config;
         std::fs::create_dir_all(&dir).map_err(ClusterError::Io)?;
         let a = FileDisk::open(dir.join("raft-a.log")).map_err(ClusterError::Io)?;
         let b = FileDisk::open(dir.join("raft-b.log")).map_err(ClusterError::Io)?;
-        let (store, recovered) = LogStore::open(a, b).map_err(ClusterError::Io)?;
+        let (store, recovered) = LogStore::open_with(a, b, encryption).map_err(ClusterError::Io)?;
         if let Some(snapshot) = &recovered.snapshot {
             machine.restore(&snapshot.data);
         }

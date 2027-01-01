@@ -37,6 +37,9 @@ de `kabi-env`.
   remitente de un mensaje es el dueño del certificado de la conexión, no un campo del
   mensaje. `codec::decode` no reserva memoria por una longitud o una cuenta que llega de
   la red. El hilo del grupo sincroniza antes de enviar y se para si no puede.
+  En el `LogStore`, el CRC de cada registro cubre su generación (registros de otra no
+  valen) y, cifrado, la autenticación cubre generación y offset. CRC mal es una caída
+  (final del log); CRC bien y autenticación mal es manipulación y el log no se abre.
   Un cambio en el buffer manager, lo mismo con
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en
