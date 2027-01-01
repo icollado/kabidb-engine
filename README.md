@@ -301,6 +301,19 @@ de un servidor, todavía sin conectar a él:
 - **Ceder el liderazgo:** el líder pone al día a otro votante y le pasa el puesto sin
   esperar a un plazo de elección, para vaciar un nodo antes de pararlo.
 
+Fuera del simulador, un grupo ya funciona entre procesos (`kabi-server::cluster`), con
+sus ficheros y sus conexiones, aunque `kabid` todavía arranca con un solo nodo:
+
+- **TLS mutuo entre nodos, con la huella fijada.** Solo TLS 1.3. Cada nodo conoce la
+  huella del certificado de cada compañero: quien llama solo acepta al nodo al que
+  llama y quien escucha solo acepta a sus compañeros. El remitente de un mensaje es el
+  dueño del certificado de la conexión, nunca algo que el mensaje diga.
+- **Mensajes que no se fían de la red.** El formato (`kabi-raft::codec`) no reserva
+  memoria por lo que diga una longitud, no admite nada que sobre y tiene un tamaño
+  máximo.
+- **Nada sale antes de estar en disco.** Si escribir o sincronizar el log falla, el
+  grupo se para en ese nodo.
+
 En la simulación los miembros cambian, los nodos compactan, el líder cede el puesto y se
 piden lecturas durante el caos. Se comprueba
 que hay un líder por término, que ningún índice se confirma con dos entradas, que cada

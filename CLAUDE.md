@@ -33,6 +33,10 @@ de `kabi-env`.
   Una lectura (`Raft::read`) solo se responde con respuestas de una mayoría a su ronda
   (`seq`) o a una posterior, del mismo término; nunca por reloj. `force` en `Vote` solo
   salta el plazo del líder pegajoso, no las reglas del voto.
+  Entre nodos (`kabi-server::cluster`): TLS 1.3 mutuo con huellas fijadas, y el
+  remitente de un mensaje es el dueño del certificado de la conexión, no un campo del
+  mensaje. `codec::decode` no reserva memoria por una longitud o una cuenta que llega de
+  la red. El hilo del grupo sincroniza antes de enviar y se para si no puede.
   Un cambio en el buffer manager, lo mismo con
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-storage --test buffer_sim`, y uno en
   el B+tree (o en el buffer manager) también con `--test btree_sim`. Un cambio en

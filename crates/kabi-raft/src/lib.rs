@@ -24,9 +24,14 @@
 //! - **Cambios de miembros de uno en uno** (tesis, §4), con réplicas que no votan: la
 //!   configuración va en el log y vale desde que se escribe.
 //!
-//! Pendiente: lecturas linealizables sin pasar por el log, traspaso de liderazgo y
-//! multi-Raft.
+//! - **Lecturas linealizables sin escribir** (ReadIndex, §6.4) con [`Raft::read`], y
+//!   **ceder el liderazgo** con [`Raft::transfer`] (ver "Diseño del hito 22").
+//!
+//! Los mensajes viajan entre nodos con el formato de [`codec`].
+//!
+//! Pendiente: multi-Raft.
 
+pub mod codec;
 mod log_store;
 
 pub use log_store::{LogStore, Recovered};
