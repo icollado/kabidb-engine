@@ -60,13 +60,68 @@ use crate::TxnId;
 use crate::lock::{Acquire, LockManager, LockMode};
 use kabi_env::Disk;
 use kabi_storage::{
-    BTree, Error, KeyId, NO_KEY, PageId, Store, Tamper, TreeError, btree::MAX_VALUE,
+    BTree, Error, KeyId, KeyState, PageId, Store, Tamper, TreeError, btree::MAX_VALUE,
 };
 use std::collections::BTreeMap;
 use std::fmt;
 
+mod repl;
+
+pub use repl::{Applied, Confirmed, Outcome, ReplicateError, Replicator, node_of};
+
 /// Timestamp de commit o de lectura.
 pub type Ts = u64;
+
+/// Nombre de un árbol, el mismo en todos los nodos de un clúster. Cada nodo guarda en
+/// qué página suya está la raíz (como el `object_id` de SQL Server frente a la
+/// dirección de una página): lo que se replica nunca nombra una página.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TreeId(u64);
+
+impl TreeId {
+    /// El árbol de sistema número `n` (desde 1): los que [`TxnManager::create_table`]
+    /// crea fuera de toda transacción, en el mismo orden en todos los nodos.
+    pub const fn system(n: u64) -> Self {
+        assert!(
+            n >= 1 && n < (1 << NODE_BITS),
+            "árbol de sistema fuera de rango"
+        );
+        Self(n)
+    }
+
+    /// Reconstruye un identificador de su forma guardada. `None` si no es válido.
+    pub fn from_raw(raw: u64) -> Option<Self> {
+        (raw != 0 && raw != META_SPACE).then_some(Self(raw))
+    }
+
+    /// Forma guardada.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TreeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Nombre de una clave de esquema, el mismo en todos los nodos. Cada nodo tiene la suya
+/// propia, envuelta con su clave maestra: ninguna clave sale del nodo.
+pub type KeyRef = u64;
+
+/// Sin clave de esquema: la del sistema.
+pub const NO_KEY_REF: KeyRef = 0;
+
+/// Bits bajos de todo lo que sale del reloj (transacciones, timestamps,
+/// identificadores) que llevan el número del nodo: lo de un nodo no choca nunca con lo
+/// de otro.
+pub const NODE_BITS: u32 = 12;
+/// Mayor número de nodo. El 0 es el de un nodo sin clúster.
+pub const MAX_NODE: u16 = (1 << NODE_BITS) - 1;
+/// Mayor tamaño de un lote: una transacción que escribe más no se puede replicar en
+/// una entrada (como `group_replication_transaction_size_limit`).
+pub const MAX_BATCH: usize = 16 << 20;
 
 /// Raíz del árbol de estado de transacciones.
 pub const STATUS_ROOT: PageId = PageId::new(0, 1);
@@ -78,6 +133,22 @@ pub const META_SPACE: u64 = u64::MAX;
 
 const CLOCK_KEY: &[u8] = b"clock";
 const HORIZON_KEY: &[u8] = b"horizon";
+/// Número del nodo. Ninguna clave fija del árbol de estado mide 8 bytes: esas son los
+/// estados de las transacciones.
+const NODE_KEY: &[u8] = b"node";
+/// Versión del formato de lo que este gestor guarda.
+const FORMAT_KEY: &[u8] = b"format";
+/// La 2 nombra árboles y claves con identificadores que valen en todos los nodos; un
+/// almacén anterior (sin versión) los nombraba por su página.
+pub const FORMAT: u32 = 2;
+/// Última entrada aplicada: `índice u64 | término u64 | timestamp u64`.
+const APPLIED_KEY: &[u8] = b"applied";
+/// Prefijo de `árbol → raíz u64 | clave local u32`.
+const TREE_PREFIX: u8 = b'r';
+/// Prefijo de `árbol liberado → clave local u32`, para saber si su clave ya se destruyó.
+const GONE_PREFIX: u8 = b'x';
+/// Prefijo de `clave de esquema → clave local u32`.
+const KEY_PREFIX: u8 = b'k';
 /// Prefijo de las muestras instante → timestamp en el árbol de estado.
 const TIME_PREFIX: u8 = b't';
 /// Intervalo mínimo entre muestras de tiempo, en milisegundos.
@@ -116,6 +187,27 @@ pub enum TxnError {
         /// Horizonte de purga actual.
         horizon: Ts,
     },
+    /// El árbol no existe en este nodo (nunca existió o ya se liberó).
+    NoTree(TreeId),
+    /// Este nodo no es el líder de su grupo: aquí no se escribe. Repetir en el líder.
+    ReadOnly,
+    /// No se sabe si el commit llegó a los demás nodos. La transacción queda preparada,
+    /// con sus bloqueos, hasta que el log la confirma o la descarta;
+    /// [`TxnManager::commit_ts`] lo dice después.
+    InDoubt(TxnId),
+    /// Otro nodo tomó el relevo mientras la transacción estaba viva: se ha abortado.
+    Fenced(TxnId),
+    /// La transacción escribe más de lo que cabe en un lote ([`MAX_BATCH`]).
+    TooBig {
+        /// Lo que ocuparía el lote, al menos.
+        size: usize,
+    },
+    /// El almacén lo escribió una versión del motor con otro formato: esta no lo abre
+    /// (ni lo toca). `None`: una anterior a que el formato tuviera número.
+    Format(Option<u32>),
+    /// Lo que llega del log no encaja con lo que este nodo tiene: no se aplica nada más.
+    /// El nodo tiene que pararse.
+    Replica(&'static str),
     /// Error del almacén. Si es de E/S, el nodo debe reiniciar y recuperar.
     Storage(TreeError),
 }
@@ -130,6 +222,28 @@ impl fmt::Display for TxnError {
                 f,
                 "instantánea demasiado antigua: se pidió {asked} y el horizonte de purga es {horizon}"
             ),
+            TxnError::NoTree(t) => write!(f, "el árbol {t} no existe en este nodo"),
+            TxnError::ReadOnly => write!(f, "este nodo no es el líder: aquí no se escribe"),
+            TxnError::InDoubt(t) => write!(
+                f,
+                "no se sabe si la transacción {t} se confirmó: queda preparada hasta que el log lo diga"
+            ),
+            TxnError::Fenced(t) => {
+                write!(f, "la transacción {t} se abortó: otro nodo tomó el relevo")
+            }
+            TxnError::TooBig { size } => write!(
+                f,
+                "la transacción escribe {size} bytes o más y un lote admite {MAX_BATCH}"
+            ),
+            TxnError::Format(v) => {
+                let found = v.map_or("anterior".to_string(), |v| v.to_string());
+                write!(
+                    f,
+                    "los datos son de otra versión del motor (formato {found}; esta usa el {FORMAT}): \
+                     no se abren ni se cambian. Hay que abrirlos con la versión que los escribió"
+                )
+            }
+            TxnError::Replica(why) => write!(f, "réplica inconsistente: {why}"),
             TxnError::Storage(e) => e.fmt(f),
         }
     }
@@ -179,6 +293,16 @@ pub struct TxnStats {
     pub trees_freed: u64,
     /// Vueltas a un punto de guardado.
     pub savepoint_rollbacks: u64,
+    /// Lotes de otros nodos (o de antes de reiniciar) escritos aquí.
+    pub replayed: u64,
+    /// Lotes propios confirmados por el camino corto.
+    pub confirmed: u64,
+    /// Lotes rechazados por su timestamp.
+    pub rejected: u64,
+    /// Transacciones abortadas porque otro nodo tomó el relevo.
+    pub fenced: u64,
+    /// Restos de una transacción deshechos antes de volver a aplicar su lote.
+    pub leftovers: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +320,9 @@ struct Active {
     /// Posición del punto de guardado más reciente: una fila cuya entrada es anterior
     /// necesita otra al reescribirla.
     mark: u32,
+    /// Preparada: su lote ya salió hacia los demás nodos con este timestamp. No admite
+    /// nada más hasta que el log diga qué fue de ella.
+    prepared: Option<Ts>,
 }
 
 /// Punto de guardado de una transacción: la posición de su conjunto de escritura.
@@ -269,21 +396,21 @@ fn version_key(txn: TxnId, seq: u32) -> Vec<u8> {
 enum Entry {
     /// La transacción escribió `key` en `table`; `before` es la versión anterior.
     Row {
-        table: PageId,
+        table: TreeId,
         key: Vec<u8>,
         before: Option<Vec<u8>>,
     },
-    /// La transacción creó el árbol: se libera si aborta.
-    CreateTree(PageId),
+    /// La transacción creó el árbol bajo esa clave de esquema: se libera si aborta.
+    CreateTree(TreeId, KeyRef),
     /// La transacción borró el árbol: se libera cuando la purga la alcanza.
-    DropTree(PageId),
+    DropTree(TreeId),
     /// La transacción borró el árbol sin retención: se libera en la primera purga tras
     /// el commit.
-    FreeTree(PageId),
+    FreeTree(TreeId),
     /// La transacción creó la clave de esquema: se retira si aborta.
-    CreateKey(KeyId),
+    CreateKey(KeyRef),
     /// La transacción retiró la clave de esquema: se retira cuando la purga la alcanza.
-    DropKey(KeyId),
+    DropKey(KeyRef),
     /// Fila de una tabla cuya clave ya se destruyó: ilegible, solo queda borrarla.
     Dead,
 }
@@ -293,9 +420,10 @@ enum Entry {
 fn encode_entry(e: &Entry) -> Vec<u8> {
     let mut out = Vec::new();
     match e {
-        Entry::CreateTree(root) => {
+        Entry::CreateTree(root, parent) => {
             out.push(ENTRY_CREATE_TREE);
             out.extend_from_slice(&root.raw().to_le_bytes());
+            out.extend_from_slice(&parent.to_le_bytes());
         }
         Entry::DropTree(root) => {
             out.push(ENTRY_DROP_TREE);
@@ -320,10 +448,41 @@ fn encode_entry(e: &Entry) -> Vec<u8> {
 
 /// Datos autenticados de una entrada de fila: su clave en el almacén de versiones y su
 /// tabla, para que no se pueda mover a otra posición ni a otra tabla.
-fn row_aad(vk: &[u8], table: PageId) -> Vec<u8> {
+fn row_aad(vk: &[u8], table: TreeId) -> Vec<u8> {
     let mut a = vk.to_vec();
     a.extend_from_slice(&table.raw().to_le_bytes());
     a
+}
+
+/// Clave de un identificador en el árbol de estado: `prefijo | id` (big-endian, para
+/// recorrerlos en orden).
+fn slot(prefix: u8, id: u64) -> [u8; 9] {
+    let mut k = [prefix; 9];
+    k[1..].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+fn u32_of(v: &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(
+        v.try_into().map_err(|_| corrupt_entry())?,
+    ))
+}
+
+/// Valor de un árbol en el árbol de estado: `raíz u64 | clave local u32`.
+fn tree_slot(root: PageId, key: KeyId) -> [u8; 12] {
+    let mut v = [0; 12];
+    v[..8].copy_from_slice(&root.raw().to_le_bytes());
+    v[8..].copy_from_slice(&key.to_le_bytes());
+    v
+}
+
+fn open_tree_slot(v: &[u8]) -> Result<(PageId, KeyId)> {
+    if v.len() != 12 {
+        return Err(corrupt_entry());
+    }
+    let root = PageId::from_raw(u64::from_le_bytes(v[..8].try_into().expect("8")))
+        .ok_or_else(corrupt_entry)?;
+    Ok((root, u32_of(&v[8..])?))
 }
 
 fn corrupt_entry() -> TxnError {
@@ -336,9 +495,12 @@ pub struct TxnManager<D> {
     store: Store<D>,
     status: BTree,
     versions: BTree,
-    tables: BTreeMap<PageId, BTree>,
-    /// Clave de cada árbol abierto.
-    keys: BTreeMap<PageId, KeyId>,
+    /// Árboles ya buscados en el árbol de estado, con su clave local.
+    tables: BTreeMap<TreeId, (BTree, KeyId)>,
+    /// Número de este nodo: los bits bajos de todo lo que sale del reloj.
+    node: u16,
+    /// Lo que hace de este nodo una réplica de un grupo. `None`: un nodo solo.
+    repl: Option<repl::Repl>,
     clock: u64,
     reserved: u64,
     last_commit: Ts,
@@ -353,14 +515,24 @@ pub struct TxnManager<D> {
 
 impl<D: Disk> TxnManager<D> {
     /// Prepara un almacén vacío: crea los árboles del sistema y reserva el reloj.
-    pub fn create(mut store: Store<D>) -> Result<Self> {
+    pub fn create(store: Store<D>) -> Result<Self> {
+        Self::create_as(store, 0)
+    }
+
+    /// Como [`TxnManager::create`], para el nodo número `node` de un clúster (de 1 a
+    /// [`MAX_NODE`]; 0 es un nodo solo). El número no cambia nunca y no lo puede tener
+    /// otro nodo del grupo: es lo que hace únicos sus identificadores.
+    pub fn create_as(mut store: Store<D>, node: u16) -> Result<Self> {
+        assert!(node <= MAX_NODE, "número de nodo fuera de rango");
         let status = BTree::create(&mut store, 0)?;
         let versions = BTree::create(&mut store, 0)?;
         assert_eq!(
             (status.root(), versions.root()),
             (STATUS_ROOT, VERSIONS_ROOT)
         );
-        let mut m = Self::with(store, status, versions, 1, 0);
+        status.insert(&mut store, FORMAT_KEY, &FORMAT.to_le_bytes())?;
+        status.insert(&mut store, NODE_KEY, &node.to_le_bytes())?;
+        let mut m = Self::with(store, status, versions, 1, 0, node);
         m.reserve()?;
         Ok(m)
     }
@@ -371,25 +543,51 @@ impl<D: Disk> TxnManager<D> {
         let status = BTree::open(&store, STATUS_ROOT);
         let versions = BTree::open(&store, VERSIONS_ROOT);
         let u64_of = |v: Vec<u8>| u64::from_le_bytes(v.as_slice().try_into().expect("u64"));
+        match status.get(&mut store, FORMAT_KEY)? {
+            Some(v) if v == FORMAT.to_le_bytes() => {}
+            Some(v) => return Err(TxnError::Format(u32_of(&v).ok())),
+            None => return Err(TxnError::Format(None)),
+        }
         let clock = status
             .get(&mut store, CLOCK_KEY)?
             .map(u64_of)
             .expect("almacén sin reloj: usar TxnManager::create");
         let horizon = status.get(&mut store, HORIZON_KEY)?.map_or(0, u64_of);
-        Ok(Self::with(store, status, versions, clock, horizon))
+        let node = match status.get(&mut store, NODE_KEY)? {
+            Some(v) => u16::from_le_bytes(v.as_slice().try_into().map_err(|_| corrupt_entry())?),
+            None => return Err(corrupt_entry()),
+        };
+        let applied = status.get(&mut store, APPLIED_KEY)?;
+        let mut m = Self::with(store, status, versions, clock, horizon, node);
+        if let Some(v) = applied {
+            let r = repl::Repl::decode(&v).ok_or_else(corrupt_entry)?;
+            // Una réplica sabe exactamente hasta dónde aplicó: una instantánea suya no
+            // puede ver un lote que aún no ha llegado.
+            m.last_commit = r.last_ts();
+            m.repl = Some(r);
+        }
+        Ok(m)
     }
 
-    fn with(store: Store<D>, status: BTree, versions: BTree, clock: u64, horizon: Ts) -> Self {
+    fn with(
+        store: Store<D>,
+        status: BTree,
+        versions: BTree,
+        clock: u64,
+        horizon: Ts,
+        node: u16,
+    ) -> Self {
         Self {
             store,
             status,
             versions,
             tables: BTreeMap::new(),
-            keys: BTreeMap::new(),
+            node,
+            repl: None,
             clock,
             reserved: clock,
             // Todo lo confirmado antes de una caída tiene timestamp menor que la reserva.
-            last_commit: clock - 1,
+            last_commit: (clock << NODE_BITS) - 1,
             horizon,
             now_ms: 0,
             last_sample_ms: None,
@@ -400,10 +598,16 @@ impl<D: Disk> TxnManager<D> {
         }
     }
 
+    /// Número de este nodo.
+    pub fn node(&self) -> u16 {
+        self.node
+    }
+
     /// Reserva un bloque del reloj de forma duradera (como las secuencias con caché de
     /// Oracle), para no reutilizar identificadores ni timestamps tras una caída.
     fn reserve(&mut self) -> Result<()> {
         let upto = self.clock + CLOCK_BLOCK;
+        assert!(upto < 1 << (64 - NODE_BITS), "reloj agotado");
         self.status
             .insert(&mut self.store, CLOCK_KEY, &upto.to_le_bytes())?;
         self.store.sync()?;
@@ -411,12 +615,25 @@ impl<D: Disk> TxnManager<D> {
         Ok(())
     }
 
+    /// Siguiente valor del reloj, con el número del nodo en los bits bajos.
     fn tick(&mut self) -> Result<u64> {
         if self.clock >= self.reserved {
             self.reserve()?;
         }
         self.clock += 1;
-        Ok(self.clock - 1)
+        Ok(((self.clock - 1) << NODE_BITS) | u64::from(self.node))
+    }
+
+    /// Adelanta el reloj hasta `to` (el de otro nodo): lo que salga después es mayor que
+    /// todo lo que aquel repartió antes.
+    fn advance(&mut self, to: u64) -> Result<()> {
+        if to > self.clock {
+            self.clock = to;
+            if self.clock >= self.reserved {
+                self.reserve()?;
+            }
+        }
+        Ok(())
     }
 
     /// Informa del instante actual, en milisegundos (el gestor no lee relojes: es una
@@ -445,38 +662,73 @@ impl<D: Disk> TxnManager<D> {
         Ok(best)
     }
 
-    /// Crea una tabla vacía fuera de toda transacción y devuelve su raíz. Es duradera al
-    /// volver. Para el catálogo, usar [`TxnManager::create_tree`].
-    pub fn create_table(&mut self) -> Result<PageId> {
-        let tree = BTree::create(&mut self.store, 0)?;
+    /// Crea un árbol de sistema vacío fuera de toda transacción y devuelve su nombre:
+    /// [`TreeId::system`] de 1, 2... en el orden en que se crean. Es duradero al volver.
+    /// Solo vale al preparar un nodo, antes de replicar nada: todos los nodos de un
+    /// grupo crean los mismos, en el mismo orden. Para el catálogo, usar
+    /// [`TxnManager::create_tree`].
+    pub fn create_table(&mut self) -> Result<TreeId> {
+        let last = self
+            .status
+            .scan(
+                &mut self.store,
+                &slot(TREE_PREFIX, 0),
+                Some(&slot(TREE_PREFIX, 1 << NODE_BITS)),
+                usize::MAX,
+            )?
+            .last()
+            .map_or(0, |(k, _)| {
+                u64::from_be_bytes(k[1..9].try_into().expect("8"))
+            });
+        let id = TreeId::system(last + 1);
+        let status = self.status.clone();
+        let (tree, key) = self.store.atomic(|s| {
+            let tree = BTree::create(s, 0)?;
+            let key = s.system_key();
+            status.insert(
+                s,
+                &slot(TREE_PREFIX, id.raw()),
+                &tree_slot(tree.root(), key),
+            )?;
+            Ok::<_, TreeError>((tree, key))
+        })?;
         self.store.sync()?;
-        let root = tree.root();
-        self.tables.insert(root, tree);
-        Ok(root)
+        self.tables.insert(id, (tree, key));
+        Ok(id)
     }
 
-    /// Crea una clave de esquema (envuelta con la clave maestra) dentro de `txn`: si la
-    /// transacción aborta, se retira. Sin cifrado devuelve [`NO_KEY`].
-    pub fn create_key(&mut self, txn: TxnId) -> Result<KeyId> {
-        self.check_active(txn)?;
-        if !self.store.encrypted() {
-            return Ok(NO_KEY);
-        }
+    /// Crea una clave de esquema dentro de `txn`: si la transacción aborta, se retira.
+    /// Cada nodo crea la suya, envuelta con su clave maestra. Sin cifrado también se
+    /// reparte el nombre, aunque no haya clave detrás: un nodo cifrado del mismo grupo
+    /// sí la crea.
+    pub fn create_key(&mut self, txn: TxnId) -> Result<KeyRef> {
+        self.check_writer(txn)?;
+        let id = self.tick()?;
+        self.new_key(txn, id)?;
+        Ok(id)
+    }
+
+    fn new_key(&mut self, txn: TxnId, id: KeyRef) -> Result<()> {
         let vk = self.next_version_key(txn);
-        let versions = self.versions.clone();
-        let key = self.store.atomic(|s| {
-            let key = s.create_key(None)?;
-            versions.insert(s, &vk, &encode_entry(&Entry::CreateKey(key)))?;
-            Ok::<_, TreeError>(key)
+        let (versions, status) = (self.versions.clone(), self.status.clone());
+        self.store.atomic(|s| {
+            let local = s.create_key(None)?;
+            status.insert(s, &slot(KEY_PREFIX, id), &local.to_le_bytes())?;
+            versions.insert(s, &vk, &encode_entry(&Entry::CreateKey(id)))?;
+            Ok::<_, TreeError>(())
         })?;
-        Ok(key)
+        Ok(())
     }
 
     /// Retira la clave de esquema `key` dentro de `txn`. Cuando la purga alcanza el
     /// commit, la clave se destruye en cuanto no le quede ningún árbol.
-    pub fn drop_key(&mut self, txn: TxnId, key: KeyId) -> Result<()> {
-        self.check_active(txn)?;
-        if key == NO_KEY {
+    pub fn drop_key(&mut self, txn: TxnId, key: KeyRef) -> Result<()> {
+        self.check_writer(txn)?;
+        self.retire(txn, key)
+    }
+
+    fn retire(&mut self, txn: TxnId, key: KeyRef) -> Result<()> {
+        if key == NO_KEY_REF {
             return Ok(());
         }
         let vk = self.next_version_key(txn);
@@ -485,39 +737,85 @@ impl<D: Disk> TxnManager<D> {
         Ok(())
     }
 
-    /// Clave del árbol `root`.
-    pub fn tree_key(&mut self, root: PageId) -> Result<KeyId> {
-        if let Some(&k) = self.keys.get(&root) {
-            return Ok(k);
+    /// Clave local que corresponde a la clave de esquema `key`, si este nodo la conoce.
+    fn local_key(&mut self, key: KeyRef) -> Result<Option<KeyId>> {
+        if key == NO_KEY_REF {
+            return Ok(Some(self.store.system_key()));
         }
-        let k = self.tree(root).key(&mut self.store)?;
-        self.keys.insert(root, k);
-        Ok(k)
+        match self.status.get(&mut self.store, &slot(KEY_PREFIX, key))? {
+            Some(v) => Ok(Some(u32_of(&v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Estado, en este nodo, de la clave de esquema `key`: sirve para saber si un
+    /// borrado ya es irreversible aquí.
+    pub fn key_state(&mut self, key: KeyRef) -> Result<KeyState> {
+        Ok(
+            match self.status.get(&mut self.store, &slot(KEY_PREFIX, key))? {
+                Some(v) => self.store.key_state(u32_of(&v)?),
+                None => KeyState::None,
+            },
+        )
+    }
+
+    /// Estado, en este nodo, de la clave propia del árbol `tree`, siga vivo o no.
+    pub fn tree_key_state(&mut self, tree: TreeId) -> Result<KeyState> {
+        if let Some((_, key)) = self.tree(tree)? {
+            return Ok(self.store.key_state(key));
+        }
+        Ok(
+            match self
+                .status
+                .get(&mut self.store, &slot(GONE_PREFIX, tree.raw()))?
+            {
+                Some(v) => self.store.key_state(u32_of(&v)?),
+                None => KeyState::None,
+            },
+        )
     }
 
     /// Crea un árbol dentro de `txn`, con su propia clave hija de `parent` (la clave
     /// del esquema): si la transacción aborta, el árbol se libera y su clave se
     /// destruye. La creación y su entrada van en una sola mini-transacción.
-    pub fn create_tree(&mut self, txn: TxnId, parent: KeyId) -> Result<PageId> {
-        self.check_active(txn)?;
+    pub fn create_tree(&mut self, txn: TxnId, parent: KeyRef) -> Result<TreeId> {
+        self.check_writer(txn)?;
+        let id = TreeId(self.tick()?);
+        self.new_tree(txn, id, parent)?;
+        Ok(id)
+    }
+
+    fn new_tree(&mut self, txn: TxnId, id: TreeId, parent: KeyRef) -> Result<()> {
+        let local = self.local_key(parent)?.ok_or(TxnError::Replica(
+            "árbol bajo una clave que este nodo no tiene",
+        ))?;
         let vk = self.next_version_key(txn);
-        let versions = self.versions.clone();
-        let root = self.store.atomic(|s| {
-            let tree = BTree::create_keyed(s, 0, parent)?;
-            versions.insert(s, &vk, &encode_entry(&Entry::CreateTree(tree.root())))?;
-            Ok::<_, TreeError>(tree.root())
+        let (versions, status) = (self.versions.clone(), self.status.clone());
+        let made = self.store.atomic(|s| {
+            let tree = BTree::create_keyed(s, 0, local)?;
+            let key = tree.key(s)?;
+            status.insert(
+                s,
+                &slot(TREE_PREFIX, id.raw()),
+                &tree_slot(tree.root(), key),
+            )?;
+            versions.insert(s, &vk, &encode_entry(&Entry::CreateTree(id, parent)))?;
+            Ok::<_, TreeError>((tree, key))
         })?;
-        self.tables.insert(root, BTree::open(&self.store, root));
-        Ok(root)
+        self.tables.insert(id, made);
+        Ok(())
     }
 
     /// Borra el árbol `root` dentro de `txn`. Con `retain`, sus páginas se liberan
     /// cuando la purga alcanza el commit, y hasta entonces las lecturas `AS OF`
     /// anteriores lo ven; sin `retain`, en la primera purga tras el commit. Quien llama
-    /// garantiza que nadie más lo usa (bloqueo de metadatos exclusivo) y, sin `retain`,
-    /// que todas las transacciones que escribieron en él ya se purgaron.
-    pub fn drop_tree(&mut self, txn: TxnId, root: PageId, retain: bool) -> Result<()> {
-        self.check_active(txn)?;
+    /// garantiza que nadie más lo usa (bloqueo de metadatos exclusivo).
+    pub fn drop_tree(&mut self, txn: TxnId, root: TreeId, retain: bool) -> Result<()> {
+        self.check_writer(txn)?;
+        self.unlink(txn, root, retain)
+    }
+
+    fn unlink(&mut self, txn: TxnId, root: TreeId, retain: bool) -> Result<()> {
         let vk = self.next_version_key(txn);
         let e = if retain {
             Entry::DropTree(root)
@@ -536,17 +834,45 @@ impl<D: Disk> TxnManager<D> {
         version_key(txn, seq)
     }
 
-    /// `true` si una fila con esa clave y ese valor cabe en la tabla. Los valores grandes
-    /// desbordan; lo que limita es la clave.
-    pub fn fits(&self, table: PageId, key_len: usize, value_len: usize) -> bool {
-        key_len <= self.tree(table).max_key()
+    /// `true` si una fila con esa clave y ese valor cabe en una tabla. Los valores
+    /// grandes desbordan; lo que limita es la clave. Todos los árboles son de la misma
+    /// clase de página, así que el límite es el mismo en todos.
+    pub fn fits(&self, key_len: usize, value_len: usize) -> bool {
+        key_len <= self.status.max_key()
             && value_len <= MAX_VALUE - REC_HDR - key_len - ROW_ENTRY_OVERHEAD
     }
 
-    /// Registra una tabla existente.
-    pub fn open_table(&mut self, root: PageId) {
-        let tree = BTree::open(&self.store, root);
-        self.tables.insert(root, tree);
+    /// Deja buscado el árbol `root`, si existe.
+    pub fn open_table(&mut self, root: TreeId) -> Result<()> {
+        self.tree(root).map(|_| ())
+    }
+
+    /// Página raíz del árbol en este nodo, si existe: para comprobaciones.
+    pub fn tree_root(&mut self, tree: TreeId) -> Result<Option<PageId>> {
+        Ok(self.tree(tree)?.map(|(t, _)| t.root()))
+    }
+
+    /// Clave local con la que este nodo cifra el árbol, si lo tiene: para
+    /// comprobaciones. No vale fuera de este nodo.
+    pub fn tree_key(&mut self, tree: TreeId) -> Result<Option<KeyId>> {
+        Ok(self.tree(tree)?.map(|(_, k)| k))
+    }
+
+    /// Todos los árboles que este nodo tiene, con su raíz.
+    pub fn trees(&mut self) -> Result<Vec<(TreeId, PageId)>> {
+        let rows = self.status.scan(
+            &mut self.store,
+            &[TREE_PREFIX],
+            Some(&[TREE_PREFIX + 1]),
+            usize::MAX,
+        )?;
+        rows.into_iter()
+            .map(|(k, v)| {
+                let id = u64::from_be_bytes(k[1..9].try_into().map_err(|_| corrupt_entry())?);
+                let (root, _) = open_tree_slot(&v)?;
+                Ok((TreeId(id), root))
+            })
+            .collect()
     }
 
     /// Empieza una transacción con una instantánea de todo lo confirmado hasta ahora.
@@ -558,6 +884,7 @@ impl<D: Disk> TxnManager<D> {
                 read_ts: self.last_commit,
                 next_seq: 1,
                 mark: 0,
+                prepared: None,
             },
         );
         Ok(id)
@@ -574,9 +901,10 @@ impl<D: Disk> TxnManager<D> {
     }
 
     /// Timestamp de commit de `txn`, si se confirmó. Sirve para saber, tras un commit que
-    /// falló (un `fsync` que no volvió) y una caída, si la transacción quedó o no, sin
-    /// repetirla a ciegas. Responde `None` si abortó, si no llegó a confirmarse o si la
-    /// purga ya la olvidó (su commit es anterior al horizonte).
+    /// falló (un `fsync` que no volvió, o un commit en duda) y una caída, si la
+    /// transacción quedó o no, sin repetirla a ciegas. Responde `None` si abortó, si no
+    /// llegó a confirmarse (o aún no se sabe) o si la purga ya la olvidó (su commit es
+    /// anterior al horizonte).
     pub fn commit_ts(&mut self, txn: TxnId) -> Result<Option<Ts>> {
         Ok(match self.txn_status(txn)? {
             Status::Committed(ts) => Some(ts),
@@ -615,8 +943,8 @@ impl<D: Disk> TxnManager<D> {
         self.status.check(&mut self.store)?;
         self.versions.check(&mut self.store)?;
         let mut n = 0;
-        for tree in self.tables.values() {
-            n += tree.check(&mut self.store)?;
+        for (_, root) in self.trees()? {
+            n += BTree::open(&self.store, root).check(&mut self.store)?;
         }
         Ok(n)
     }
@@ -639,8 +967,8 @@ impl<D: Disk> TxnManager<D> {
 
     /// `true` si todas las filas físicas de `table` están selladas y ninguna es un
     /// borrado: lo que debe quedar tras una purga completa sin transacciones vivas.
-    pub fn fully_purged(&mut self, table: PageId) -> Result<bool> {
-        let tree = self.tree(table);
+    pub fn fully_purged(&mut self, table: TreeId) -> Result<bool> {
+        let tree = self.tree_of(table)?;
         Ok(tree
             .scan(&mut self.store, &[], None, usize::MAX)?
             .iter()
@@ -650,11 +978,29 @@ impl<D: Disk> TxnManager<D> {
             }))
     }
 
-    fn tree(&self, table: PageId) -> BTree {
-        self.tables
-            .get(&table)
-            .cloned()
-            .unwrap_or_else(|| BTree::open(&self.store, table))
+    /// El árbol `table` y su clave local, si este nodo lo tiene.
+    fn tree(&mut self, table: TreeId) -> Result<Option<(BTree, KeyId)>> {
+        if let Some(t) = self.tables.get(&table) {
+            return Ok(Some(t.clone()));
+        }
+        let Some(v) = self
+            .status
+            .get(&mut self.store, &slot(TREE_PREFIX, table.raw()))?
+        else {
+            return Ok(None);
+        };
+        let (root, key) = open_tree_slot(&v)?;
+        let t = (BTree::open(&self.store, root), key);
+        self.tables.insert(table, t.clone());
+        Ok(Some(t))
+    }
+
+    /// El árbol `table`, o [`TxnError::NoTree`].
+    fn tree_of(&mut self, table: TreeId) -> Result<BTree> {
+        match self.tree(table)? {
+            Some((t, _)) => Ok(t),
+            None => Err(TxnError::NoTree(table)),
+        }
     }
 
     /// Estado de una transacción según el árbol de estado (o la caché).
@@ -687,12 +1033,12 @@ impl<D: Disk> TxnManager<D> {
     /// Versión visible de `key` para `me` con timestamp de lectura `read_ts`.
     fn visible(
         &mut self,
-        table: PageId,
+        table: TreeId,
         key: &[u8],
         me: TxnId,
         read_ts: Ts,
     ) -> Result<Option<Vec<u8>>> {
-        let tree = self.tree(table);
+        let tree = self.tree_of(table)?;
         let Some(mut rec) = tree.get(&mut self.store, key)? else {
             return Ok(None);
         };
@@ -735,15 +1081,27 @@ impl<D: Disk> TxnManager<D> {
         }
     }
 
+    /// Instantánea de `txn`, si está viva y no está preparada.
     fn check_active(&self, txn: TxnId) -> Result<Ts> {
-        self.active
-            .get(&txn)
-            .map(|a| a.read_ts)
-            .ok_or(TxnError::NotActive(txn))
+        match self.active.get(&txn) {
+            Some(a) if a.prepared.is_some() => Err(TxnError::InDoubt(txn)),
+            Some(a) => Ok(a.read_ts),
+            None => Err(TxnError::NotActive(txn)),
+        }
+    }
+
+    /// Como [`Self::check_active`], para algo que escribe o bloquea filas: en un grupo,
+    /// solo en el líder.
+    fn check_writer(&self, txn: TxnId) -> Result<Ts> {
+        let ts = self.check_active(txn)?;
+        if self.repl.as_ref().is_some_and(|r| !r.leading()) {
+            return Err(TxnError::ReadOnly);
+        }
+        Ok(ts)
     }
 
     /// Lectura de la instantánea, sin bloqueos.
-    pub fn get(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let read_ts = self.check_active(txn)?;
         self.visible(table, key, txn, read_ts)
     }
@@ -752,7 +1110,7 @@ impl<D: Disk> TxnManager<D> {
     pub fn scan(
         &mut self,
         txn: TxnId,
-        table: PageId,
+        table: TreeId,
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
@@ -767,7 +1125,7 @@ impl<D: Disk> TxnManager<D> {
         &mut self,
         txn: TxnId,
         ts: Ts,
-        table: PageId,
+        table: TreeId,
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
@@ -782,7 +1140,7 @@ impl<D: Disk> TxnManager<D> {
         &mut self,
         txn: TxnId,
         ts: Ts,
-        table: PageId,
+        table: TreeId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         self.check_active(txn)?;
@@ -805,12 +1163,12 @@ impl<D: Disk> TxnManager<D> {
         &mut self,
         txn: TxnId,
         read_ts: Ts,
-        table: PageId,
+        table: TreeId,
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let tree = self.tree(table);
+        let tree = self.tree_of(table)?;
         let mut out = Vec::new();
         for (k, mut rec) in tree.scan(&mut self.store, lo, hi, usize::MAX)? {
             if out.len() >= limit {
@@ -825,7 +1183,7 @@ impl<D: Disk> TxnManager<D> {
 
     /// Última versión confirmada (o propia) de `key`, sin bloquear: la lectura
     /// confirmada de InnoDB. Sirve para el catálogo, protegido por bloqueos de metadatos.
-    pub fn get_latest(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get_latest(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.check_active(txn)?;
         self.visible(table, key, txn, Ts::MAX)
     }
@@ -835,7 +1193,7 @@ impl<D: Disk> TxnManager<D> {
     pub fn scan_latest(
         &mut self,
         txn: TxnId,
-        table: PageId,
+        table: TreeId,
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
@@ -880,7 +1238,7 @@ impl<D: Disk> TxnManager<D> {
         self.tick()
     }
 
-    fn lock(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<()> {
+    fn lock(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<()> {
         self.lock_mode(txn, (table.raw(), key.to_vec()), LockMode::Exclusive)
     }
 
@@ -901,8 +1259,8 @@ impl<D: Disk> TxnManager<D> {
 
     /// Bloquea la fila y devuelve su cabecera actual tras revertir versiones abortadas
     /// que hubiera encima (ADR: revert lógico bajo demanda).
-    fn current_head(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let tree = self.tree(table);
+    fn current_head(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let tree = self.tree_of(table)?;
         loop {
             let Some(rec) = tree.get(&mut self.store, key)? else {
                 return Ok(None);
@@ -920,7 +1278,7 @@ impl<D: Disk> TxnManager<D> {
     }
 
     /// Quita la versión de cabeza (abortada) y restaura la anterior.
-    fn revert_one(&mut self, table: PageId, key: &[u8], h: Header) -> Result<()> {
+    fn revert_one(&mut self, table: TreeId, key: &[u8], h: Header) -> Result<()> {
         let (t, s) = h.roll.expect("versión abortada sin entrada");
         let vk = version_key(t, s);
         let entry = self
@@ -936,8 +1294,12 @@ impl<D: Disk> TxnManager<D> {
     /// Vuelve a poner `before` en cabeza de `key` (o borra la fila si no había versión
     /// anterior). Un borrado ya sellado por debajo del horizonte no se restaura: la
     /// purga de su autora ya pasó y nadie lo volvería a quitar.
-    fn restore(&mut self, table: PageId, key: &[u8], before: Option<&[u8]>) -> Result<()> {
-        let tree = self.tree(table);
+    ///
+    /// Si el árbol ya no existe en este nodo no hay nada que restaurar.
+    fn restore(&mut self, table: TreeId, key: &[u8], before: Option<&[u8]>) -> Result<()> {
+        let Some((tree, _)) = self.tree(table)? else {
+            return Ok(());
+        };
         let purged_tombstone = before.is_some_and(|b| {
             let h = decode_header(b);
             h.tombstone && matches!(h.writer, Writer::Committed(ts) if ts <= self.horizon)
@@ -955,10 +1317,10 @@ impl<D: Disk> TxnManager<D> {
     pub fn get_for_update(
         &mut self,
         txn: TxnId,
-        table: PageId,
+        table: TreeId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        self.check_active(txn)?;
+        self.check_writer(txn)?;
         self.lock(txn, table, key)?;
         let Some(rec) = self.current_head(txn, table, key)? else {
             return Ok(None);
@@ -970,21 +1332,33 @@ impl<D: Disk> TxnManager<D> {
     fn write(
         &mut self,
         txn: TxnId,
-        table: PageId,
+        table: TreeId,
         key: &[u8],
         payload: Option<&[u8]>,
     ) -> Result<bool> {
-        self.check_active(txn)?;
-        if !self.fits(table, key.len(), payload.map_or(0, <[u8]>::len)) {
+        self.check_writer(txn)?;
+        if !self.fits(key.len(), payload.map_or(0, <[u8]>::len)) {
             return Err(TxnError::Storage(TreeError::TooLarge));
         }
         self.lock(txn, table, key)?;
+        self.write_locked(txn, table, key, payload)
+    }
+
+    /// Escribe la fila sin pedir su bloqueo: quien llama ya lo tiene, o es un lote que
+    /// llega del log, que no compite con nadie.
+    fn write_locked(
+        &mut self,
+        txn: TxnId,
+        table: TreeId,
+        key: &[u8],
+        payload: Option<&[u8]>,
+    ) -> Result<bool> {
         let head = self.current_head(txn, table, key)?;
         let existed = head.as_ref().is_some_and(|r| !decode_header(r).tombstone);
         if payload.is_none() && !existed {
             return Ok(false);
         }
-        let tree = self.tree(table);
+        let tree = self.tree_of(table)?;
         let mark = self.active[&txn].mark;
         let roll = match &head {
             // Ya escrita por la transacción después del último punto de guardado: su
@@ -1039,17 +1413,23 @@ impl<D: Disk> TxnManager<D> {
 
     /// Inserta o sustituye la fila. Puede devolver [`TxnError::Wait`] o
     /// [`TxnError::Deadlock`] antes de modificar nada.
-    pub fn put(&mut self, txn: TxnId, table: PageId, key: &[u8], value: &[u8]) -> Result<()> {
+    pub fn put(&mut self, txn: TxnId, table: TreeId, key: &[u8], value: &[u8]) -> Result<()> {
         self.write(txn, table, key, Some(value)).map(|_| ())
     }
 
     /// Borra la fila. Devuelve si existía (en la última versión confirmada o propia).
-    pub fn delete(&mut self, txn: TxnId, table: PageId, key: &[u8]) -> Result<bool> {
+    pub fn delete(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<bool> {
         self.write(txn, table, key, None)
     }
 
     /// Confirma: registra el timestamp en la tabla de estado y sincroniza el log. Si la
     /// sincronización falla, la transacción queda en duda hasta la recuperación.
+    ///
+    /// En un grupo, el commit es que el lote de la transacción quede confirmado en el
+    /// log ([`Replicator`]); el almacén propio no se sincroniza, porque lo que se pierda
+    /// en una caída se vuelve a aplicar desde el log. Puede devolver
+    /// [`TxnError::ReadOnly`] (no llegó al log: la transacción sigue viva),
+    /// [`TxnError::InDoubt`] o [`TxnError::Fenced`].
     pub fn commit(&mut self, txn: TxnId) -> Result<Ts> {
         self.check_active(txn)?;
         let has_writes = self.active[&txn].next_seq > 1;
@@ -1058,7 +1438,19 @@ impl<D: Disk> TxnManager<D> {
             self.locks.release_all(txn);
             return Ok(self.last_commit);
         }
+        if self.repl.is_some() {
+            return self.commit_through_log(txn);
+        }
         let ts = self.tick()?;
+        self.mark_committed(txn, ts)?;
+        self.store.sync()?;
+        self.committed(txn, ts);
+        Ok(ts)
+    }
+
+    /// Escribe el estado `txn → ts` y, como mucho una vez por segundo, la muestra
+    /// instante → timestamp.
+    fn mark_committed(&mut self, txn: TxnId, ts: Ts) -> Result<()> {
         let mut v = vec![COMMITTED];
         v.extend_from_slice(&ts.to_le_bytes());
         self.status
@@ -1073,13 +1465,27 @@ impl<D: Disk> TxnManager<D> {
                 .insert(&mut self.store, &k, &self.now_ms.to_le_bytes())?;
             self.last_sample_ms = Some(self.now_ms);
         }
-        self.store.sync()?;
+        Ok(())
+    }
+
+    /// Lo que cambia en memoria cuando `txn` queda confirmada con `ts`.
+    fn committed(&mut self, txn: TxnId, ts: Ts) {
         self.last_commit = ts;
         self.active.remove(&txn);
         self.finished.insert(txn, Status::Committed(ts));
         self.locks.release_all(txn);
         self.stats.commits += 1;
-        Ok(ts)
+    }
+
+    /// `true` si la última versión de la fila la escribió `txn`. Si el árbol ya no
+    /// existe en este nodo, no.
+    fn heads(&mut self, txn: TxnId, table: TreeId, key: &[u8]) -> Result<bool> {
+        let Some((tree, _)) = self.tree(table)? else {
+            return Ok(false);
+        };
+        Ok(tree
+            .get(&mut self.store, key)?
+            .is_some_and(|rec| decode_header(&rec).writer == Writer::Txn(txn)))
     }
 
     /// Punto de guardado en la posición actual de `txn`.
@@ -1114,19 +1520,16 @@ impl<D: Disk> TxnManager<D> {
         for (vk, v) in raw.into_iter().rev() {
             match self.open_entry(&vk, &v)? {
                 Entry::Row { table, key, before } => {
-                    let tree = self.tree(table);
-                    if let Some(rec) = tree.get(&mut self.store, &key)?
-                        && decode_header(&rec).writer == Writer::Txn(txn)
-                    {
+                    if self.heads(txn, table, &key)? {
                         self.restore(table, &key, before.as_deref())?;
                     }
                     self.versions.delete(&mut self.store, &vk)?;
                 }
-                Entry::CreateTree(root) => {
-                    self.free_tree_with(root, &vk)?;
+                Entry::CreateTree(root, _) => {
+                    self.free_tree_with(root, &vk, false)?;
                     self.locks.release_space(txn, root.raw());
                 }
-                Entry::CreateKey(k) => self.retire_key_with(k, &vk)?,
+                Entry::CreateKey(k) => self.retire_key_with(k, &vk, true)?,
                 Entry::DropTree(_) | Entry::FreeTree(_) | Entry::DropKey(_) | Entry::Dead => {
                     self.versions.delete(&mut self.store, &vk)?;
                 }
@@ -1140,7 +1543,18 @@ impl<D: Disk> TxnManager<D> {
     /// Aborta: revierte sus filas, libera los árboles que creó, borra sus entradas y
     /// suelta sus bloqueos. No guarda nada en la tabla de estado: una transacción sin
     /// estado está abortada, y si la caída corta el rollback, la purga lo termina.
+    ///
+    /// Una transacción preparada no se puede abortar a mano ([`TxnError::InDoubt`]):
+    /// puede que su lote ya esté confirmado en otros nodos.
     pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
+        if self.active.get(&txn).is_some_and(|a| a.prepared.is_some()) {
+            return Err(TxnError::InDoubt(txn));
+        }
+        self.abort(txn)
+    }
+
+    /// Aborta `txn`, esté preparada o no.
+    fn abort(&mut self, txn: TxnId) -> Result<()> {
         let Some(a) = self.active.remove(&txn) else {
             return Err(TxnError::NotActive(txn));
         };
@@ -1161,11 +1575,11 @@ impl<D: Disk> TxnManager<D> {
     fn seal_entry(
         &mut self,
         vk: &[u8],
-        table: PageId,
+        table: TreeId,
         key: &[u8],
         before: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let k = self.tree_key(table)?;
+        let (_, k) = self.tree(table)?.ok_or(TxnError::NoTree(table))?;
         let mut plain = Vec::with_capacity(3 + key.len() + before.map_or(0, <[u8]>::len));
         plain.extend_from_slice(&(key.len() as u16).to_le_bytes());
         plain.extend_from_slice(key);
@@ -1188,10 +1602,11 @@ impl<D: Disk> TxnManager<D> {
     /// Lee una entrada del almacén de versiones guardada con la clave `vk`.
     fn open_entry(&mut self, vk: &[u8], b: &[u8]) -> Result<Entry> {
         let bad = corrupt_entry;
-        let pid = |at: usize| -> Result<PageId> {
+        let u64_at = |at: usize| -> Result<u64> {
             let raw = b.get(at..at + 8).ok_or_else(bad)?;
-            PageId::from_raw(u64::from_le_bytes(raw.try_into().expect("8"))).ok_or_else(bad)
+            Ok(u64::from_le_bytes(raw.try_into().expect("8")))
         };
+        let pid = |at: usize| -> Result<TreeId> { TreeId::from_raw(u64_at(at)?).ok_or_else(bad) };
         let key_at = |at: usize| -> Result<KeyId> {
             let raw = b.get(at..at + 4).ok_or_else(bad)?;
             Ok(u32::from_le_bytes(raw.try_into().expect("4")))
@@ -1214,11 +1629,11 @@ impl<D: Disk> TxnManager<D> {
                 };
                 Entry::Row { table, key, before }
             }
-            ENTRY_CREATE_TREE => Entry::CreateTree(pid(1)?),
+            ENTRY_CREATE_TREE => Entry::CreateTree(pid(1)?, u64_at(9)?),
             ENTRY_DROP_TREE => Entry::DropTree(pid(1)?),
             ENTRY_FREE_TREE => Entry::FreeTree(pid(1)?),
-            ENTRY_CREATE_KEY => Entry::CreateKey(key_at(1)?),
-            ENTRY_DROP_KEY => Entry::DropKey(key_at(1)?),
+            ENTRY_CREATE_KEY => Entry::CreateKey(u64_at(1)?),
+            ENTRY_DROP_KEY => Entry::DropKey(u64_at(1)?),
             _ => return Err(bad()),
         })
     }
@@ -1246,10 +1661,7 @@ impl<D: Disk> TxnManager<D> {
         for (vk, e) in &entries {
             match e {
                 Entry::Row { table, key, before } => {
-                    let tree = self.tree(*table);
-                    if let Some(rec) = tree.get(&mut self.store, key)?
-                        && decode_header(&rec).writer == Writer::Txn(txn)
-                    {
+                    if self.heads(txn, *table, key)? {
                         self.restore(*table, key, before.as_deref())?;
                         self.stats.reverted_by_purge += 1;
                     }
@@ -1263,7 +1675,7 @@ impl<D: Disk> TxnManager<D> {
         }
         for (vk, e) in &entries {
             match e {
-                Entry::CreateTree(root) => self.free_tree_with(*root, vk)?,
+                Entry::CreateTree(root, _) => self.free_tree_with(*root, vk, false)?,
                 Entry::DropTree(_) | Entry::FreeTree(_) | Entry::DropKey(_) => {
                     self.versions.delete(&mut self.store, vk)?;
                 }
@@ -1273,36 +1685,57 @@ impl<D: Disk> TxnManager<D> {
         // Las claves al final: sus árboles ya se liberaron.
         for (vk, e) in &entries {
             if let Entry::CreateKey(k) = e {
-                self.retire_key_with(*k, vk)?;
+                self.retire_key_with(*k, vk, true)?;
             }
         }
         self.status.delete(&mut self.store, &txn.to_be_bytes())?;
         Ok(())
     }
 
-    /// Retira la clave `key` y borra la entrada `vk` en una sola mini-transacción.
-    fn retire_key_with(&mut self, key: KeyId, vk: &[u8]) -> Result<()> {
-        let versions = self.versions.clone();
+    /// Retira la clave `key` y borra la entrada `vk` en una sola mini-transacción. Con
+    /// `forget` (quien la creó abortó) el nodo olvida también su nombre; si no, lo
+    /// conserva para poder decir después si ya se destruyó.
+    fn retire_key_with(&mut self, key: KeyRef, vk: &[u8], forget: bool) -> Result<()> {
+        let local = match self.status.get(&mut self.store, &slot(KEY_PREFIX, key))? {
+            Some(v) => Some(u32_of(&v)?),
+            None => None,
+        };
+        let (versions, status) = (self.versions.clone(), self.status.clone());
         self.store.atomic(|s| {
-            s.retire_key(key)?;
+            if let Some(local) = local {
+                s.retire_key(local)?;
+                if forget {
+                    status.delete(s, &slot(KEY_PREFIX, key))?;
+                }
+            }
             versions.delete(s, vk)?;
             Ok::<_, TreeError>(())
         })?;
         Ok(())
     }
 
-    /// Libera el árbol `root` y borra la entrada `vk` en una sola mini-transacción.
-    fn free_tree_with(&mut self, root: PageId, vk: &[u8]) -> Result<()> {
-        let versions = self.versions.clone();
-        let tree = BTree::open(&self.store, root);
+    /// Libera el árbol `root` y borra la entrada `vk` en una sola mini-transacción. Si
+    /// el árbol ya no está (el paso se repite tras una caída) solo borra la entrada. Con
+    /// `remember` (un borrado confirmado) el nodo apunta qué clave tenía, para poder
+    /// decir después si ya se destruyó.
+    fn free_tree_with(&mut self, root: TreeId, vk: &[u8], remember: bool) -> Result<()> {
+        let found = self.tree(root)?;
+        let (versions, status) = (self.versions.clone(), self.status.clone());
         self.store.atomic(|s| {
-            tree.free(s)?;
+            if let Some((tree, key)) = found.clone() {
+                tree.free(s)?;
+                status.delete(s, &slot(TREE_PREFIX, root.raw()))?;
+                if remember {
+                    status.insert(s, &slot(GONE_PREFIX, root.raw()), &key.to_le_bytes())?;
+                }
+            }
             versions.delete(s, vk)?;
             Ok::<_, TreeError>(())
         })?;
         self.tables.remove(&root);
-        self.keys.remove(&root);
-        self.stats.trees_freed += 1;
+        if found.is_some() {
+            self.stats.trees_freed += 1;
+        }
         Ok(())
     }
 
@@ -1370,7 +1803,7 @@ impl<D: Disk> TxnManager<D> {
                         self.cleanout(t, ts, table, &key)?;
                         self.versions.delete(&mut self.store, &vk)?;
                     }
-                    Entry::CreateTree(_) | Entry::CreateKey(_) | Entry::Dead => {
+                    Entry::CreateTree(..) | Entry::CreateKey(_) | Entry::Dead => {
                         self.versions.delete(&mut self.store, &vk)?;
                     }
                     Entry::DropTree(root) | Entry::FreeTree(root) => trees.push((root, vk)),
@@ -1387,11 +1820,11 @@ impl<D: Disk> TxnManager<D> {
             }
         }
         for (root, vk) in trees {
-            self.free_tree_with(root, &vk)?;
+            self.free_tree_with(root, &vk, true)?;
         }
         // Las claves retiradas, después de liberar sus árboles.
         for (k, vk) in keys {
-            self.retire_key_with(k, &vk)?;
+            self.retire_key_with(k, &vk, false)?;
         }
         for &(t, _) in &committed {
             self.status.delete(&mut self.store, &t.to_be_bytes())?;
@@ -1403,8 +1836,12 @@ impl<D: Disk> TxnManager<D> {
     }
 
     /// Sella la cabeza de `key` si la escribió `t`, o la elimina si es un borrado.
-    fn cleanout(&mut self, t: TxnId, ts: Ts, table: PageId, key: &[u8]) -> Result<()> {
-        let tree = self.tree(table);
+    fn cleanout(&mut self, t: TxnId, ts: Ts, table: TreeId, key: &[u8]) -> Result<()> {
+        // Un árbol borrado sin retención puede haberse liberado antes de que la purga
+        // alcance a quien escribió en él: no queda nada que sellar.
+        let Some((tree, _)) = self.tree(table)? else {
+            return Ok(());
+        };
         let Some(rec) = tree.get(&mut self.store, key)? else {
             return Ok(());
         };
@@ -1485,7 +1922,7 @@ mod tests {
         }
     }
 
-    fn manager() -> (TxnManager<MemDisk>, PageId) {
+    fn manager() -> (TxnManager<MemDisk>, TreeId) {
         let cfg = BufferConfig {
             base_page_size: 1024,
             classes: 1,
@@ -1522,7 +1959,8 @@ mod tests {
         let schema = m.create_key(w).unwrap();
         let tree = m.create_tree(w, schema).unwrap();
         m.put(w, tree, b"x", b"y").unwrap();
-        let key = m.tree_key(tree).unwrap();
+        let key = m.tree_key(tree).unwrap().unwrap();
+        let schema_key = m.local_key(schema).unwrap().unwrap();
         // Otra transacción sigue viendo lo confirmado.
         let r = m.begin().unwrap();
         assert_eq!(
@@ -1533,10 +1971,14 @@ mod tests {
         assert_eq!(m.get(w, t, b"a").unwrap().as_deref(), Some(&b"dos"[..]));
         assert_eq!(m.store.key_state(key), KeyState::Pending, "árbol liberado");
         assert_eq!(
-            m.store.key_state(schema),
+            m.store.key_state(schema_key),
             KeyState::Pending,
             "clave retirada"
         );
+        // Quien las creó no llegó a confirmar: el nodo olvida sus nombres.
+        assert_eq!(m.key_state(schema).unwrap(), KeyState::None);
+        assert_eq!(m.tree_key_state(tree).unwrap(), KeyState::None);
+        assert_eq!(m.tree_root(tree).unwrap(), None);
         // Volver dos veces al mismo punto, con escrituras entre medias.
         m.put(w, t, b"a", b"cinco").unwrap();
         m.rollback_to(w, sp2).unwrap();
@@ -1585,17 +2027,29 @@ mod tests {
         let (mut m, _) = manager();
         let w = m.begin().unwrap();
         let sp = m.savepoint(w).unwrap();
-        let schema = m.store.system_key();
-        let tree = m.create_tree(w, schema).unwrap();
+        let tree = m.create_tree(w, NO_KEY_REF).unwrap();
+        let root = m.tree_root(tree).unwrap();
         m.put(w, tree, b"x", b"1").unwrap();
         m.rollback_to(w, sp).unwrap();
+        assert!(
+            !m.locks.holds_any(w),
+            "bloqueos de un árbol que ya no existe"
+        );
         // Otra transacción reutiliza la página como raíz de su árbol y escribe la misma
-        // clave sin esperar a `w`, que sigue viva.
+        // clave sin esperar a `w`, que sigue viva. El árbol es otro: su nombre no se
+        // repite aunque la página sí.
         let o = m.begin().unwrap();
-        let again = m.create_tree(o, schema).unwrap();
-        assert_eq!(again, tree, "la página liberada se reutiliza");
+        let again = m.create_tree(o, NO_KEY_REF).unwrap();
+        assert_ne!(again, tree);
+        assert_eq!(
+            m.tree_root(again).unwrap(),
+            root,
+            "la página liberada se reutiliza"
+        );
         m.put(o, again, b"x", b"2").unwrap();
         m.commit(o).unwrap();
+        // El árbol liberado ya no existe para nadie.
+        assert!(matches!(m.put(w, tree, b"x", b"3"), Err(TxnError::NoTree(t)) if t == tree));
         m.commit(w).unwrap();
     }
 
@@ -1654,7 +2108,10 @@ mod tests {
         m.put(setup, a, b"k", b"VALOR-ANTERIOR-SECRETO").unwrap();
         m.put(setup, b, b"k", b"otro").unwrap();
         m.commit(setup).unwrap();
-        let (ka, kb) = (m.tree_key(a).unwrap(), m.tree_key(b).unwrap());
+        let (ka, kb) = (
+            m.tree_key(a).unwrap().unwrap(),
+            m.tree_key(b).unwrap().unwrap(),
+        );
         assert!(ka != kb && ka != m.store.system_key());
         let w = m.begin().unwrap();
         m.put(w, a, b"k", b"nuevo").unwrap();

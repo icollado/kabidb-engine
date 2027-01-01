@@ -48,6 +48,22 @@ de `kabi-env`.
   `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-catalog --test catalog_sim`, y si
   toca el DML o las claves foráneas, también con `--test fk_sim`.
   Si se cambia el simulador, comprobar que sigue detectando fallos inyectados a mano.
+- Réplicas (`kabi-txn/src/local/repl.rs`, `batch.rs`): lo que se replica es el lote de
+  cada transacción, nunca páginas ni claves de un nodo. Por encima de `kabi-txn` un
+  árbol se nombra con `TreeId` y una clave de esquema con `KeyRef`; nada que se guarde
+  en una fila puede nombrar una página (`PageId`) ni una clave local (`KeyId`), porque
+  esa fila llega a otros nodos. Todo identificador sale de `TxnManager::tick`, que le
+  pone el número del nodo. `apply` recibe todas las entradas confirmadas, en orden; el
+  índice aplicado va en la misma mini-transacción que el estado de la transacción; una
+  réplica escribe con el identificador de la transacción de origen y antes deshace lo
+  que de ella hubiera quedado a medias. La primera entrada de un término nuevo aborta
+  lo local (`fence`). Un lote llega de otros nodos: `Batch::decode` no reserva memoria
+  por una longitud sin comprobar. Toda escritura nueva del gestor tiene que salir en
+  el lote (`batch_of`) y aplicarse en `replay`. Un cambio aquí:
+  `KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test repl_sim`, además de la
+  `txn_sim`, y `cargo test -p kabi-catalog --test replication`.
+- Un cambio en lo que el gestor de transacciones guarda en disco sube `local::FORMAT`:
+  un almacén de otro formato no se abre ni se toca.
 - En cada pieza de diseño, partir de la mejor estrategia conocida de Oracle, SQL Server,
   MySQL/InnoDB e IBM Db2 (y de la investigación reciente), y dejar escrito de dónde viene.
 - Diseñar la base de datos que Claude habría querido usar: errores que dicen qué pasó y

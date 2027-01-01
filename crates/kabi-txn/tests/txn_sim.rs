@@ -38,24 +38,24 @@
 use kabi_sim::{Rng, SimDisk};
 use kabi_storage::{BTree, BufferConfig, PageId, Store};
 use kabi_txn::local::{STATUS_ROOT, VERSIONS_ROOT};
-use kabi_txn::{Savepoint, Ts, TxnError, TxnId, TxnManager};
+use kabi_txn::{NO_KEY_REF, Savepoint, TreeId, Ts, TxnError, TxnId, TxnManager};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: usize = 2000;
 const SECTOR: usize = 64;
 
-type Key = (PageId, Vec<u8>);
+type Key = (TreeId, Vec<u8>);
 type Map = BTreeMap<Key, Vec<u8>>;
 /// Lo que una transacción ha escrito: `None` es un borrado.
 type Own = BTreeMap<Key, Option<Vec<u8>>>;
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Put(PageId, Vec<u8>, Vec<u8>),
-    Del(PageId, Vec<u8>),
-    ForUpdate(PageId, Vec<u8>),
+    Put(TreeId, Vec<u8>, Vec<u8>),
+    Del(TreeId, Vec<u8>),
+    ForUpdate(TreeId, Vec<u8>),
     /// Borra la fila marcadora de un árbol y, si existía, el árbol.
-    DropTree(PageId),
+    DropTree(TreeId),
 }
 
 #[derive(Debug, Default)]
@@ -65,7 +65,7 @@ struct Session {
     own: BTreeMap<Key, Option<Vec<u8>>>,
     pending: Option<Pending>,
     /// Árboles creados por la transacción (solo ella escribe en ellos).
-    own_trees: Vec<PageId>,
+    own_trees: Vec<TreeId>,
     /// Puntos de guardado, del más viejo al más nuevo, con lo que la transacción había
     /// escrito y cuántos árboles había creado en ese punto.
     savepoints: Vec<(Savepoint, Own, usize)>,
@@ -152,7 +152,7 @@ impl Totals {
 }
 
 /// Clave de la fila marcadora del árbol `root`.
-fn marker(root: PageId) -> Vec<u8> {
+fn marker(root: TreeId) -> Vec<u8> {
     let mut k = vec![b'T'];
     k.extend_from_slice(&root.raw().to_be_bytes());
     k
@@ -197,7 +197,7 @@ struct Sim {
     cfg: BufferConfig,
     crypt_keys: Keys,
     m: Option<TxnManager<SimDisk>>,
-    tables: Vec<PageId>,
+    tables: Vec<TreeId>,
     keys: u64,
     sessions: Vec<Session>,
     /// Estado confirmado tras cada commit, por timestamp.
@@ -374,7 +374,7 @@ impl Sim {
                 // sentencia atómica: si la marcadora espera (la tiene bloqueada quien
                 // liberó un árbol con esa misma raíz al volver a un punto de guardado),
                 // la sentencia se deshace entera.
-                let parent = self.m().store_mut().system_key();
+                let parent = NO_KEY_REF;
                 let sp = self.m().savepoint(txn)?;
                 let root = self.m().create_tree(txn, parent)?;
                 let t0 = self.tables[0];
@@ -412,12 +412,12 @@ impl Sim {
             96..97 => {
                 // Borra un árbol confirmado por otra transacción.
                 let t0 = self.tables[0];
-                let live: Vec<PageId> = self
+                let live: Vec<TreeId> = self
                     .latest()
                     .keys()
                     .filter(|(t, k)| *t == t0 && k.first() == Some(&b'T'))
                     .map(|(_, k)| {
-                        PageId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
+                        TreeId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
                             .expect("raíz")
                     })
                     .collect();
@@ -531,26 +531,30 @@ impl Sim {
         }
         // Cada página, en un solo sitio: árboles vivos o lista de libres.
         let t0 = self.tables[0];
-        let mut roots = vec![STATUS_ROOT, VERSIONS_ROOT];
-        roots.extend(&tables);
-        roots.extend(
+        let mut trees: Vec<TreeId> = tables.clone();
+        trees.extend(
             self.latest()
                 .keys()
                 .filter(|(t, k)| *t == t0 && k.first() == Some(&b'T'))
                 .map(|(_, k)| {
-                    PageId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
-                        .expect("raíz")
+                    TreeId::from_raw(u64::from_be_bytes(k[1..9].try_into().expect("8")))
+                        .expect("árbol")
                 }),
         );
+        // El gestor tiene exactamente los árboles que el modelo cree vivos.
+        let known: BTreeSet<TreeId> = self.m().trees()?.into_iter().map(|(t, _)| t).collect();
+        assert_eq!(known, trees.iter().copied().collect(), "árboles del nodo");
         // Cada árbol creado en una transacción tiene su clave, y no queda ninguna más:
         // las de los árboles liberados (purgados o abortados) se destruyeron.
         let system = self.m().store_mut().system_key();
         let mut tree_keys = BTreeSet::new();
-        for &root in &roots {
-            let k = self.m().tree_key(root)?;
-            if !(root == STATUS_ROOT || root == VERSIONS_ROOT || tables.contains(&root)) {
+        let mut roots = vec![STATUS_ROOT, VERSIONS_ROOT];
+        for &tree in &trees {
+            let k = self.m().tree_key(tree)?.expect("árbol vivo");
+            if !tables.contains(&tree) {
                 assert!(k == system || tree_keys.insert(k), "clave {k} repetida");
             }
+            roots.push(self.m().tree_root(tree)?.expect("árbol vivo"));
         }
         if self.m().store_mut().encrypted() {
             assert!(!tree_keys.contains(&system));
@@ -697,7 +701,7 @@ impl Sim {
         .unwrap_or_else(|e| panic!("la recuperación falla: {e}"));
         let mut m = TxnManager::open(store).unwrap_or_else(|e| panic!("abrir tras caída: {e}"));
         for &t in &self.tables {
-            m.open_table(t);
+            m.open_table(t).expect("tabla tras recuperar");
         }
         m.check().expect("estructura tras recuperar");
         let txn = m.begin().expect("begin tras recuperar");

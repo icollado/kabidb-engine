@@ -23,8 +23,10 @@ use crate::def::{
 };
 use kabi_env::Disk;
 use kabi_expr::{Ctx, EvalError, Expr};
-use kabi_storage::{KeyId, KeyState, PageId, Store, TreeError};
-use kabi_txn::{LockMode, META_SPACE, Savepoint, Ts, TxnError, TxnId, TxnManager, TxnStats};
+use kabi_storage::{KeyState, Store, TreeError};
+use kabi_txn::{
+    KeyRef, LockMode, META_SPACE, Savepoint, TreeId, Ts, TxnError, TxnId, TxnManager, TxnStats,
+};
 use kabi_types::{ColumnType, TypeError, Value, key, row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -42,7 +44,7 @@ pub use stats::{
 
 /// Raíz del árbol del catálogo: la tercera página fija, tras las del gestor de
 /// transacciones (como el `bootstrap$` de Oracle o la página de arranque de SQL Server).
-pub const CATALOG_ROOT: PageId = PageId::new(0, 3);
+pub const CATALOG_ROOT: TreeId = TreeId::system(1);
 
 const NAME: u8 = b'N';
 const SCHEMA: u8 = b'S';
@@ -380,7 +382,20 @@ impl DbError {
             DbError::Txn(TxnError::Deadlock) => 1213,
             DbError::Txn(TxnError::NotActive(_)) => 1180,
             DbError::Txn(TxnError::SnapshotTooOld { .. }) => 1412,
-            DbError::Txn(TxnError::Storage(_)) | DbError::Corrupt(_) => 1030,
+            // Como un servidor con `super_read_only` en un grupo de MySQL.
+            DbError::Txn(TxnError::ReadOnly) => 1290,
+            DbError::Txn(TxnError::InDoubt(_)) => 1180,
+            // `ER_TRANSACTION_ROLLBACK_DURING_COMMIT`, el de Group Replication.
+            DbError::Txn(TxnError::Fenced(_)) => 3101,
+            // `ER_TRANS_CACHE_FULL`: la transacción no cabe en lo que se replica.
+            DbError::Txn(TxnError::TooBig { .. }) => 1197,
+            DbError::Txn(
+                TxnError::Storage(_)
+                | TxnError::NoTree(_)
+                | TxnError::Replica(_)
+                | TxnError::Format(_),
+            )
+            | DbError::Corrupt(_) => 1030,
             DbError::AccountExists(_) | DbError::NoSuchAccount(_) => 1396,
             DbError::NoSuchGrant(_) => 1141,
             DbError::Type { error, .. } => match error {
@@ -666,19 +681,15 @@ pub struct PurgeStatus {
     pub table: String,
     /// Índice (vacío salvo para un índice).
     pub index: String,
-    /// Claves destruidas o por destruir.
-    pub keys: Vec<KeyId>,
+    /// Lo que se destruye: la clave del esquema, o los árboles de la tabla o el índice
+    /// (cada uno con su clave). Son nombres que valen en todos los nodos; el estado es
+    /// el de este.
+    pub keys: Vec<u64>,
     /// Estado.
     pub state: PurgeState,
 }
 
-fn encode_purged(
-    kind: PurgeKind,
-    schema: &str,
-    table: &str,
-    index: &str,
-    keys: &[KeyId],
-) -> Vec<u8> {
+fn encode_purged(kind: PurgeKind, schema: &str, table: &str, index: &str, keys: &[u64]) -> Vec<u8> {
     let mut v = vec![match kind {
         PurgeKind::Schema => b'S',
         PurgeKind::Table => b'T',
@@ -720,8 +731,8 @@ fn decode_purged(k: &[u8], v: &[u8]) -> Result<PurgeStatus> {
     at += 2;
     let keys = (0..n)
         .map(|i| {
-            let b = v.get(at + 4 * i..at + 4 * i + 4).ok_or_else(bad)?;
-            Ok(u32::from_le_bytes(b.try_into().map_err(|_| bad())?))
+            let b = v.get(at + 8 * i..at + 8 * i + 8).ok_or_else(bad)?;
+            Ok(u64::from_le_bytes(b.try_into().map_err(|_| bad())?))
         })
         .collect::<Result<Vec<_>>>()?;
     let index = parts.pop().expect("3");
@@ -738,10 +749,11 @@ fn decode_purged(k: &[u8], v: &[u8]) -> Result<PurgeStatus> {
     })
 }
 
-/// Clave del esquema guardada en su registro del catálogo: `id u64 | clave u32`.
-fn schema_record_key(v: &[u8]) -> Result<KeyId> {
-    let b = v.get(8..12).ok_or_else(|| corrupt("esquema"))?;
-    Ok(u32::from_le_bytes(b.try_into().expect("4")))
+/// Clave del esquema guardada en su registro del catálogo: `id u64 | clave u64`. Es
+/// su nombre en el grupo, no la clave de un nodo.
+fn schema_record_key(v: &[u8]) -> Result<KeyRef> {
+    let b = v.get(8..16).ok_or_else(|| corrupt("esquema"))?;
+    Ok(u64::from_le_bytes(b.try_into().expect("8")))
 }
 
 /// Resultado de [`Database::purge_to`].
@@ -918,10 +930,13 @@ fn corrupt(what: &str) -> DbError {
 impl<D: Disk> Database<D> {
     /// Prepara un almacén vacío.
     pub fn create(store: Store<D>) -> Result<Self> {
-        let mut tm = TxnManager::create(store)?;
-        let root = tm.create_table()?;
-        assert_eq!(root, CATALOG_ROOT);
-        let mut db = Self::with(tm);
+        Self::found(TxnManager::create(store)?)
+    }
+
+    /// Prepara la base de datos sobre un gestor recién creado. En un grupo lo hace el
+    /// primer nodo, ya como líder: la primera cuenta viaja a los demás en su lote.
+    pub fn found(tm: TxnManager<D>) -> Result<Self> {
+        let mut db = Self::attach(tm)?;
         // La primera cuenta: sin contraseña, solo desde la propia máquina y con todo.
         let txn = db.tm.begin()?;
         db.create_account(
@@ -945,11 +960,20 @@ impl<D: Disk> Database<D> {
         Ok(db)
     }
 
+    /// Prepara un nodo vacío que va a recibir la base de datos de su grupo: solo crea
+    /// el árbol del catálogo, que se llama igual en todos los nodos. Todo lo demás llega
+    /// por el log.
+    pub fn attach(mut tm: TxnManager<D>) -> Result<Self> {
+        let root = tm.create_table()?;
+        assert_eq!(root, CATALOG_ROOT);
+        Ok(Self::with(tm))
+    }
+
     /// Abre un almacén preparado (por ejemplo, tras una caída) y registra los árboles de
     /// todas las tablas.
     pub fn open(store: Store<D>) -> Result<Self> {
         let mut tm = TxnManager::open(store)?;
-        tm.open_table(CATALOG_ROOT);
+        tm.open_table(CATALOG_ROOT)?;
         let mut db = Self::with(tm);
         let txn = db.tm.begin()?;
         let recs = db
@@ -958,7 +982,7 @@ impl<D: Disk> Database<D> {
         db.tm.commit(txn)?;
         for d in group(recs)? {
             for i in std::iter::once(&d.primary).chain(&d.secondary) {
-                db.tm.open_table(i.root);
+                db.tm.open_table(i.root)?;
             }
         }
         Ok(db)
@@ -1123,7 +1147,7 @@ impl<D: Disk> Database<D> {
     }
 
     /// Bloquea el esquema en modo compartido, comprueba que existe y devuelve su clave.
-    fn use_schema(&mut self, txn: TxnId, schema: &str) -> Result<KeyId> {
+    fn use_schema(&mut self, txn: TxnId, schema: &str) -> Result<KeyRef> {
         self.lock_schema(txn, schema, LockMode::Shared)?;
         match self.tm.get_latest(txn, CATALOG_ROOT, &schema_key(schema))? {
             None => Err(DbError::NoSuchSchema(schema.to_string())),
@@ -1137,7 +1161,7 @@ impl<D: Disk> Database<D> {
         txn: TxnId,
         kind: PurgeKind,
         names: [&str; 3],
-        keys: &[KeyId],
+        keys: &[u64],
     ) -> Result<()> {
         let seq = self.tm.allocate_id()?;
         let mut k = vec![PURGED];
@@ -1147,13 +1171,12 @@ impl<D: Disk> Database<D> {
         Ok(())
     }
 
-    /// Claves de los árboles de una tabla.
-    fn table_keys(&mut self, d: &TableDef) -> Result<Vec<KeyId>> {
-        let mut keys = Vec::new();
-        for i in std::iter::once(&d.primary).chain(&d.secondary) {
-            keys.push(self.tm.tree_key(i.root)?);
-        }
-        Ok(keys)
+    /// Árboles de una tabla: cada uno tiene su clave.
+    fn table_keys(d: &TableDef) -> Vec<u64> {
+        std::iter::once(&d.primary)
+            .chain(&d.secondary)
+            .map(|i| i.root.raw())
+            .collect()
     }
 
     /// Vista del estado de los borrados: cada esquema, tabla o índice eliminado de
@@ -1170,11 +1193,16 @@ impl<D: Disk> Database<D> {
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             let mut p = decode_purged(&k, &v)?;
-            let states: Vec<KeyState> = p
-                .keys
-                .iter()
-                .map(|&k| self.tm.store_mut().key_state(k))
-                .collect();
+            let mut states = Vec::with_capacity(p.keys.len());
+            for &k in &p.keys {
+                states.push(match p.kind {
+                    PurgeKind::Schema => self.tm.key_state(k)?,
+                    PurgeKind::Table | PurgeKind::Index => match TreeId::from_raw(k) {
+                        Some(tree) => self.tm.tree_key_state(tree)?,
+                        None => return Err(corrupt("borrado")),
+                    },
+                });
+            }
             p.state = if states.iter().all(|s| *s == KeyState::None) {
                 PurgeState::NotEncrypted
             } else if states
@@ -1284,7 +1312,7 @@ impl<D: Disk> Database<D> {
         let before = old.map(def::records).unwrap_or_default();
         let after = new.map(def::records).unwrap_or_default();
         for (k, v) in &after {
-            if !self.tm.fits(CATALOG_ROOT, k.len(), v.len()) {
+            if !self.tm.fits(k.len(), v.len()) {
                 return Err(DbError::TooLarge);
             }
         }
@@ -2025,7 +2053,7 @@ impl<D: Disk> Database<D> {
         self.mods.remove(&d.id);
         self.too_big.remove(&d.id);
         self.drop_stats(txn, d.id)?;
-        let keys = self.table_keys(d)?;
+        let keys = Self::table_keys(d);
         for i in std::iter::once(&d.primary).chain(&d.secondary) {
             self.tm.drop_tree(txn, i.root, retain)?;
         }
@@ -2249,7 +2277,7 @@ impl<D: Disk> Database<D> {
         &mut self,
         txn: TxnId,
         d: &TableDef,
-        key: KeyId,
+        key: KeyRef,
         name: &str,
         unique: bool,
         columns: Vec<(u16, bool)>,
@@ -2286,7 +2314,7 @@ impl<D: Disk> Database<D> {
         idx.id = self.tm.allocate_id()?;
         idx.root = self.tm.create_tree(txn, key)?;
         for (k, pk) in &entries {
-            if !self.tm.fits(idx.root, k.len(), pk.len()) {
+            if !self.tm.fits(k.len(), pk.len()) {
                 return Err(DbError::TooLarge);
             }
         }
@@ -2339,7 +2367,7 @@ impl<D: Disk> Database<D> {
         }
         self.save(txn, Some(&old), Some(&d))?;
         // Retenido: las lecturas `AS OF` anteriores al commit aún pueden usarlo.
-        let key = self.tm.tree_key(gone.root)?;
+        let key = gone.root.raw();
         self.tm.drop_tree(txn, gone.root, true)?;
         self.record_purge(txn, PurgeKind::Index, [schema, name, &gone.name], &[key])?;
         Ok(())
@@ -2759,7 +2787,7 @@ impl<D: Disk> Database<D> {
     }
 
     /// Entradas de los índices secundarios para una fila.
-    fn entries(d: &TableDef, phys: &[Value], pk: &[u8]) -> Vec<(PageId, Vec<u8>)> {
+    fn entries(d: &TableDef, phys: &[Value], pk: &[u8]) -> Vec<(TreeId, Vec<u8>)> {
         let types = d.types();
         d.secondary
             .iter()
@@ -2798,7 +2826,7 @@ impl<D: Disk> Database<D> {
         txn: TxnId,
         d: &TableDef,
         phys: &[Value],
-        entries: &[(PageId, Vec<u8>)],
+        entries: &[(TreeId, Vec<u8>)],
         allowed: &[&[u8]],
     ) -> Result<()> {
         let types = d.types();
@@ -2812,17 +2840,9 @@ impl<D: Disk> Database<D> {
         Ok(())
     }
 
-    fn check_fits(
-        &self,
-        d: &TableDef,
-        pk: &[u8],
-        value: &[u8],
-        entries: &[(PageId, Vec<u8>)],
-    ) -> Result<()> {
-        let ok = self.tm.fits(d.primary.root, pk.len(), value.len())
-            && entries
-                .iter()
-                .all(|(root, k)| self.tm.fits(*root, k.len(), pk.len()));
+    fn check_fits(&self, pk: &[u8], value: &[u8], entries: &[(TreeId, Vec<u8>)]) -> Result<()> {
+        let ok = self.tm.fits(pk.len(), value.len())
+            && entries.iter().all(|(_, k)| self.tm.fits(k.len(), pk.len()));
         if ok { Ok(()) } else { Err(DbError::TooLarge) }
     }
 
@@ -2839,7 +2859,7 @@ impl<D: Disk> Database<D> {
             encode_columns(&d.primary, &d.types(), &phys)
         };
         let entries = Self::entries(d, &phys, &pk);
-        self.check_fits(d, &pk, &value, &entries)?;
+        self.check_fits(&pk, &value, &entries)?;
         if self.tm.get_for_update(txn, d.primary.root, &pk)?.is_some() {
             return Err(DbError::DuplicateKey("PRIMARY".into()));
         }
@@ -2938,7 +2958,7 @@ impl<D: Disk> Database<D> {
             encode_columns(&d.primary, &d.types(), &new_phys)
         };
         let new_entries = Self::entries(d, &new_phys, &new_pk);
-        self.check_fits(d, &new_pk, &value, &new_entries)?;
+        self.check_fits(&new_pk, &value, &new_entries)?;
         let Some(bytes) = self.tm.get_for_update(txn, d.primary.root, pk)? else {
             return Ok(None);
         };

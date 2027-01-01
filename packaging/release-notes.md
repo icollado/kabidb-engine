@@ -53,3 +53,8 @@ hace desde «Preparar un servidor en este equipo».
 Para usarlo, instala el cliente de escritorio o conéctate con cualquier cliente de
 MySQL 8.4 por TLS. Al actualizar desde una versión anterior, instala encima: los datos
 del nodo no se tocan.
+
+**Esta versión cambia el formato de los datos.** Un nodo creado con una versión anterior
+no se abre con esta: el servicio no arranca y `kabid.log` dice por qué. Sus datos siguen
+intactos y la versión que los escribió los sigue abriendo. Todavía no hay conversión:
+para usar esta versión hay que crear el nodo de nuevo en una carpeta vacía (`kabid init`).

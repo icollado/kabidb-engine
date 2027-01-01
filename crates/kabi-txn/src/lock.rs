@@ -143,6 +143,11 @@ impl LockManager {
         }
     }
 
+    /// `true` si `txn` tiene algún bloqueo.
+    pub fn holds_any(&self, txn: TxnId) -> bool {
+        self.by_txn.get(&txn).is_some_and(|keys| !keys.is_empty())
+    }
+
     /// Suelta todo lo de `txn` y borra las esperas hacia ella y desde ella: quienes la
     /// esperaban repetirán su petición.
     pub fn release_all(&mut self, txn: TxnId) {

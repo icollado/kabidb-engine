@@ -128,7 +128,11 @@ fn a_savepoint_undoes_ddl_too() {
     db.create_table(txn, "app", "gone", &spec()).unwrap();
     insert(&mut db, txn, "gone", 1);
     let gone = db.table(txn, "app", "gone").unwrap();
-    let key = db.txn_manager().tree_key(gone.primary.root).unwrap();
+    let key = db
+        .txn_manager()
+        .tree_key(gone.primary.root)
+        .unwrap()
+        .expect("árbol vivo");
     db.drop_table(txn, "app", "keep", false).unwrap();
     db.rollback_to_savepoint(txn, "s").unwrap();
     assert!(matches!(

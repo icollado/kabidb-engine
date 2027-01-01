@@ -1687,7 +1687,7 @@ fn export_each<'a>(
 mod tests {
     use super::*;
     use crate::def::Column;
-    use kabi_storage::PageId;
+    use kabi_txn::TreeId;
 
     fn col(name: &str, ty: ColumnType, nullable: bool, default: Option<Value>) -> Column {
         Column {
@@ -1712,7 +1712,7 @@ mod tests {
         let idx = |id, name: &str, unique, columns| Index {
             id,
             name: name.into(),
-            root: PageId::new(0, 9),
+            root: TreeId::system(9),
             created_by: 1,
             unique,
             columns,
@@ -2076,7 +2076,7 @@ mod tests {
             primary: Index {
                 id: 10,
                 name: "PRIMARY".into(),
-                root: PageId::new(0, 9),
+                root: TreeId::system(9),
                 created_by: 1,
                 unique: true,
                 columns: vec![(0, false)],

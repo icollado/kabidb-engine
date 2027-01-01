@@ -2626,10 +2626,10 @@ impl Sim {
         let db = self.db();
         let txn = db.begin().map_err(unwrap_txn)?;
         assert_eq!(db.recycle_bin(txn).map_err(unwrap_txn)?, vec![], "papelera");
-        let mut roots = vec![CATALOG_ROOT, STATUS_ROOT, VERSIONS_ROOT];
+        let mut trees = vec![CATALOG_ROOT];
         for (schema, name) in db.tables(txn).map_err(unwrap_txn)? {
             let d = db.table(txn, &schema, &name).map_err(unwrap_txn)?;
-            roots.extend(
+            trees.extend(
                 std::iter::once(&d.primary)
                     .chain(&d.secondary)
                     .map(|i| i.root),
@@ -2645,8 +2645,9 @@ impl Sim {
         if tm.store_mut().encrypted() {
             use kabi_storage::KeyState;
             let mut tree_keys = BTreeSet::new();
-            for &root in &roots[3..] {
-                assert!(tree_keys.insert(tm.tree_key(root)?), "clave compartida");
+            for &tree in &trees[1..] {
+                let k = tm.tree_key(tree)?.expect("árbol vivo");
+                assert!(tree_keys.insert(k), "clave compartida");
             }
             let live = tm.store_mut().live_keys();
             assert!(tree_keys.is_subset(&live), "árbol sin clave viva");
@@ -2673,9 +2674,9 @@ impl Sim {
         let waiting = |p: &kabi_catalog::PurgeStatus, tm: &mut kabi_txn::TxnManager<SimDisk>| {
             p.kind == kabi_catalog::PurgeKind::Schema
                 && p.state == PurgeState::PendingPurge
-                && p.keys
-                    .iter()
-                    .all(|&k| tm.store_mut().key_state(k) == kabi_storage::KeyState::Retired)
+                && p.keys.iter().all(|&k| {
+                    tm.key_state(k).expect("estado de la clave") == kabi_storage::KeyState::Retired
+                })
         };
         for p in &purged {
             assert!(
@@ -2709,8 +2710,15 @@ impl Sim {
         let db = self.db();
         let tm = db.txn_manager();
         assert_eq!(tm.residue()?, (0, 0), "versiones sin purgar");
-        for &root in &roots[3..] {
-            assert!(tm.fully_purged(root)?, "tabla {root:?} sin limpiar");
+        for &tree in &trees[1..] {
+            assert!(tm.fully_purged(tree)?, "tabla {tree:?} sin limpiar");
+        }
+        // El nodo tiene exactamente los árboles que el catálogo nombra.
+        let known: BTreeSet<_> = tm.trees()?.into_iter().map(|(t, _)| t).collect();
+        assert_eq!(known, trees.iter().copied().collect(), "árboles del nodo");
+        let mut roots = vec![STATUS_ROOT, VERSIONS_ROOT];
+        for &tree in &trees {
+            roots.push(tm.tree_root(tree)?.expect("árbol vivo"));
         }
         let store = tm.store_mut();
         let mut owner: BTreeMap<PageId, PageId> = BTreeMap::new();

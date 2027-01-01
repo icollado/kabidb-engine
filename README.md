@@ -177,7 +177,7 @@ El cliente de escritorio es **KabiDB**, que vive en un repositorio aparte.
 | `kabi-types` | Tipos, collations y `sql_mode` de MySQL 8.4 |
 | `kabi-storage` | Buffer manager, B+tree, MVCC, checkpoints |
 | `kabi-raft` | Multi-Raft, colocación de réplicas, cambios de membresía |
-| `kabi-txn` | HLC, intenciones, commits en paralelo, bloqueos |
+| `kabi-txn` | Transacciones MVCC, bloqueos y el lote de escritura que se replica |
 | `kabi-expr` | Expresiones de MySQL 8.4: análisis, enlace, evaluación y serialización |
 | `kabi-catalog` | Catálogo transaccional, tablas, índices, `CHECK`, claves foráneas y exportación de DDL |
 | `kabi-sql` | Analizador, optimizador por coste y ejecución de sentencias |
@@ -397,6 +397,50 @@ Entonces no debe quedar ninguna versión, y ninguna página debe perderse.
 ```bash
 cargo test -p kabi-txn --test txn_sim
 KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test txn_sim
+```
+
+### Lo que una transacción deja para los demás nodos
+
+El almacén se replica por **lo que escribe cada transacción**, no por sus páginas (como
+Galera, MySQL Group Replication o CockroachDB, y no como el redo físico de Aurora o de
+los grupos de disponibilidad de SQL Server). Cada nodo conserva sus páginas, su log y
+sus claves; lo que comparten es el contenido confirmado. `kabid` todavía no lo usa: es
+la pieza que lo permitirá.
+
+- **Un lote por transacción.** Al confirmar, el líder saca de su conjunto de escritura
+  el valor final de cada fila y los árboles y claves que creó o borró, y lo entrega al
+  grupo de Raft. No viajan las intenciones, ni lo abortado, ni las vueltas a un punto de
+  guardado. Un lote de más de 16 MiB no se confirma.
+- **Nombres que valen en todos los nodos.** Un árbol y una clave de esquema se nombran
+  igual en todo el grupo, y cada nodo sabe en qué página o en qué clave suya caen.
+  Todo lo que sale del reloj de un nodo lleva su número: dos nodos no reparten nunca el
+  mismo identificador.
+- **Ninguna clave sale de su nodo.** Cada réplica crea las suyas, envueltas con su
+  propia clave maestra. Un grupo puede mezclar nodos cifrados y sin cifrar, y borrar
+  una tabla destruye su clave en cada nodo cifrado.
+- **Aplicar en orden, una vez.** El índice aplicado se guarda en la misma
+  mini-transacción que el commit del lote. Tras una caída, lo que quedó a medias se
+  deshace antes de repetirlo. El commit no espera al disco del nodo: lo que se pierda
+  se vuelve a aplicar desde el log de Raft.
+- **Relevo sin restos.** La primera entrada de un término nuevo aborta lo que el nodo
+  tenía a medias de cuando mandaba, y el nodo no vuelve a escribir hasta que es líder y
+  ha aplicado su propia primera entrada.
+- **Commit en duda.** Si el líder no llega a saber si su lote quedó confirmado, la
+  transacción queda preparada, con sus bloqueos, hasta que el log lo dice.
+  `commit_ts` responde después.
+- **Un nodo que no manda no escribe** (error 1290, como un servidor de MySQL de solo
+  lectura), pero lee su instantánea, que es exactamente la de lo último que aplicó.
+
+La simulación pone tres nodos (unos cifrados y otros no) a aplicar el log de un líder
+con relevos, caídas a media aplicación, lotes que se pierden o que quedan en duda,
+purgas y lectores en cualquier nodo. Comprueba que cada nodo tiene, en cada punto del
+log, las filas del modelo; que la instantánea de un lector no cambia mientras el nodo
+aplica; y que al final los nodos tienen los mismos árboles y las mismas filas, sin
+versiones pendientes, sin páginas perdidas y con las claves justas.
+
+```bash
+cargo test -p kabi-txn --test repl_sim
+KABI_SIM_SEEDS=10000 cargo test --release -p kabi-txn --test repl_sim
 ```
 
 El catálogo y las tablas (`kabi-catalog`) se prueban con sesiones que intercalan DDL

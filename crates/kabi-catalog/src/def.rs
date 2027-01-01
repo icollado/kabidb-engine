@@ -5,7 +5,7 @@
 //! versión.
 
 use kabi_expr::{Expr, Typed};
-use kabi_storage::PageId;
+use kabi_txn::TreeId;
 use kabi_types::{Collation, ColumnType, Date, DateTime, Decimal, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -48,7 +48,7 @@ pub struct Index {
     /// Nombre (`PRIMARY` para el primario).
     pub name: String,
     /// Raíz de su B+tree.
-    pub root: PageId,
+    pub root: TreeId,
     /// Transacción que lo creó: una instantánea que no la ve no puede leer por él.
     pub created_by: u64,
     /// Único.
@@ -787,7 +787,7 @@ impl Reader<'_> {
     fn index(&mut self) -> Option<Index> {
         let id = self.u64()?;
         let name = self.str()?;
-        let root = PageId::from_raw(self.u64()?)?;
+        let root = TreeId::from_raw(self.u64()?)?;
         let created_by = self.u64()?;
         let unique = self.u8()? != 0;
         let n = self.u16()?;
@@ -846,7 +846,7 @@ mod tests {
             primary: Index {
                 id: 43,
                 name: "PRIMARY".into(),
-                root: PageId::new(0, 7),
+                root: TreeId::system(7),
                 created_by: 40,
                 unique: true,
                 columns: vec![(0, false)],
@@ -854,7 +854,7 @@ mod tests {
             secondary: vec![Index {
                 id: 44,
                 name: "k_1".into(),
-                root: PageId::new(0, 8),
+                root: TreeId::system(8),
                 created_by: 41,
                 unique: false,
                 columns: vec![(1, true)],
